@@ -679,6 +679,99 @@ test_std_sync_tests_an_arcs_into_inner_takes_its_value_only_from_the_last_strong
 		std_panic(__FILE__, __LINE__, 0, "into_inner dropped the value", sizeof("into_inner dropped the value") - 1);
 }
 
+/* std_sync_tests_guarded_t is a poison case's frame: its lock and a guard of it, while live. */
+typedef struct std_sync_tests_guarded_t
+{
+	StdRwLock	lock;
+	StdRwLockWriteGuard guard;
+	bool		guard_live;
+} std_sync_tests_guarded_t;
+
+/* std_sync_tests_taken_body takes the lock's guard and panics with it held. */
+static void
+std_sync_tests_taken_body(void *frame_)
+{
+	std_sync_tests_guarded_t *frame = frame_;
+
+	(void) std_rw_lock_write(&frame->lock, frame, &frame->guard);
+	frame->guard_live = true;
+	std_panic(__FILE__, __LINE__, 0, "a panic with the guard held", sizeof("a panic with the guard held") - 1);
+}
+
+/* std_sync_tests_dropped_pad drops the guard the body held, while the panic unwinds. */
+static void
+std_sync_tests_dropped_pad(void *frame_)
+{
+	std_sync_tests_guarded_t *frame = frame_;
+
+	if (frame->guard_live)
+		std_RwLockWriteGuard_drop(&frame->guard);
+	frame->guard_live = false;
+}
+
+/* std_sync_tests_dropped_while_unwinding is the first case's panic: the guard dropped by its landing's pad. */
+static void
+std_sync_tests_dropped_while_unwinding(void *frame)
+{
+	std_landing(frame, std_sync_tests_taken_body, std_sync_tests_dropped_pad);
+}
+
+/* std_sync_tests_panicking_body panics with no guard held. */
+static void
+std_sync_tests_panicking_body(void *frame_)
+{
+	std_panic(__FILE__, __LINE__, 0, "a panic before the guard", sizeof("a panic before the guard") - 1);
+}
+
+/* std_sync_tests_taken_pad takes the lock's guard while the panic unwinds and keeps it past the catch. */
+static void
+std_sync_tests_taken_pad(void *frame_)
+{
+	std_sync_tests_guarded_t *frame = frame_;
+
+	(void) std_rw_lock_write(&frame->lock, frame, &frame->guard);
+	frame->guard_live = true;
+}
+
+/* std_sync_tests_taken_while_unwinding is the second case's panic: the guard taken by its landing's pad. */
+static void
+std_sync_tests_taken_while_unwinding(void *frame)
+{
+	std_landing(frame, std_sync_tests_panicking_body, std_sync_tests_taken_pad);
+}
+
+/*
+ * test_std_sync_tests_a_guard_poisons_its_lock_only_when_dropped_by_a_panic_it_was_taken_before:
+ * bugs row 510's readings of thread::panicking. A write guard taken before a
+ * panic and dropped while it unwinds poisons its lock; one taken while a
+ * panic unwinds and dropped after the panic is caught doesn't.
+ */
+void
+test_std_sync_tests_a_guard_poisons_its_lock_only_when_dropped_by_a_panic_it_was_taken_before(void)
+{
+	std_sync_tests_guarded_t before = {0};
+	std_sync_tests_guarded_t during = {0};
+	StdCaught	caught;
+
+	std_rw_lock_new(&before.lock);
+	if (std_catch_unwind(std_sync_tests_dropped_while_unwinding, &before, &caught))
+		std_panic(__FILE__, __LINE__, 0, "the first case didn't panic", sizeof("the first case didn't panic") - 1);
+	std_Caught_drop(&caught);
+	if (!std_AtomicBool_load_relaxed(&before.lock.poisoned))
+		std_panic(__FILE__, __LINE__, 0, "a guard dropped while unwinding didn't poison its lock",
+				  sizeof("a guard dropped while unwinding didn't poison its lock") - 1);
+	std_rw_lock_new(&during.lock);
+	if (std_catch_unwind(std_sync_tests_taken_while_unwinding, &during, &caught))
+		std_panic(__FILE__, __LINE__, 0, "the second case didn't panic", sizeof("the second case didn't panic") - 1);
+	std_Caught_drop(&caught);
+	if (!during.guard_live)
+		std_panic(__FILE__, __LINE__, 0, "the pad took no guard", sizeof("the pad took no guard") - 1);
+	std_RwLockWriteGuard_drop(&during.guard);
+	if (std_AtomicBool_load_relaxed(&during.lock.poisoned))
+		std_panic(__FILE__, __LINE__, 0, "a guard taken while unwinding poisoned its lock after the catch",
+				  sizeof("a guard taken while unwinding poisoned its lock after the catch") - 1);
+}
+
 #endif							/* DOLTGRES_TEST_HOST */
 
 /*

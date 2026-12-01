@@ -33,6 +33,13 @@ extern const HostSharedProcSlotsOps TXN_MEMTABLE_PINS_PINS_PROC_SLOTS_OPS;
 #define TXN_MEMTABLE_PINS_CHUNK_PIN 3
 #define TXN_MEMTABLE_PINS_IDENTITY_PIN 4
 
+/*
+ * TXN_MEMTABLE_PINS_TAKE_PIN is the word of a process's slot of pins that
+ * pins the memtable a spill's take-out of versions reads, of any kind, from
+ * before the take-out's window to after it (bugs row 484).
+ */
+#define TXN_MEMTABLE_PINS_TAKE_PIN 5
+
 extern bool txn_memtable_pins_pinned(size_t word, uint64 memtable, bool *result, HostError *error);
 extern void txn_memtable_pins_pin(const HostSharedMine *mine, size_t word, uint64 memtable);
 extern void txn_memtable_pins_unpin(const HostSharedMine *mine, size_t word);

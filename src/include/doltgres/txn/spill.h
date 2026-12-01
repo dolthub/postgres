@@ -137,6 +137,8 @@ typedef struct TxnSpillChain
 /* TXN_SPILL_PENDING_PROC_SLOTS_OPS is Pending's ProcSlots: each process's slot naming its one spill no manifest lists yet. */
 extern const HostSharedProcSlotsOps TXN_SPILL_PENDING_PROC_SLOTS_OPS;
 
+extern bool txn_spill_pended(const TxnSpillHomeOps *home, HostSharedRecord state, const HostStorage *storage,
+							 StdVec *result, HostError *error);
 extern bool txn_spill_listed(const TxnSpillHomeOps *home, HostIoIo *io, HostSharedRecord record,
 							 const HostStorage *storage, txn_TupleVecFileU64_t *result, HostError *error);
 extern uint64 txn_spill_threshold(void);
@@ -164,12 +166,15 @@ extern bool txn_spill_carried(HostIoIo *io, const HostSharedHeld *held, const ui
 							  void *captures, HostError *error);
 extern bool txn_spill_versions(const TxnSpillHomeOps *home, HostIoIo *io, const HostDeltaHold *hold,
 							   HostSharedRecord state, TxnRunsKind kind, const uint8 *key, size_t key_len,
-							   uint64 *listed, StdVec *result, HostError *error);
-extern bool txn_spill_ordered(HostIoIo *io, StdVec *chain, StdVec *spilled, HostError *error);
+							   uint64 *listed, StdVec *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
+extern bool txn_spill_ordered(HostIoIo *io, StdVec *chain, StdVec *spilled, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_spill_next(const TxnSpillHomeOps *home, HostIoIo *io, const HostDeltaHold *hold, HostSharedRecord state,
 						   TxnRunsKind kind, bool has_after, const uint8 *after, size_t after_len,
 						   TxnMemtableTableDirection way, uint64 *listed, bool *some, txn_TupleVecU8VecVersion_t *result,
-						   HostError *error);
+						   HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_spill_taken(const TxnSpillHomeOps *home, HostIoIo *io, HostSharedRecord record,
 							bool (*read) (void *captures, uint64 *listed, HostError *error),
 							void (*dropped) (void *captures), void *captures, HostError *error);
@@ -179,15 +184,10 @@ extern uint64 txn_spill_generation(const TxnSpillHomeOps *home, HostSharedRecord
 extern bool txn_spill_newest_value(HostIoIo *io, HostSharedRecord state, uint32 id, bool *some,
 								   TxnMemtableMapEntry *result, HostError *error);
 extern bool txn_spill_settle_pending(HostIoIo *io, HostError *error);
-extern bool txn_spill_take_settled(HostIoIo *io, HostError *error);
 extern bool txn_spill_rolling(HostIoIo *io, HostSharedRecord record, bool *marked, HostError *error);
 extern bool txn_spill_rolled(HostIoIo *io, HostSharedRecord record, HostError *error);
 extern bool txn_spill_wrote(HostIoIo *io, uint64 top, uint64 bytes, HostError *error);
 extern bool txn_spill_unwrote(HostIoIo *io, bool has_bytes, uint64 bytes, HostError *error);
-extern bool txn_spill_aborted(HostIoIo *io, uint64 xid, const HostStorage *storages, size_t storages_len,
-							  HostLsn end, HostError *error);
-extern bool txn_spill_spilled_free(HostIoIo *io, uint64 xid, HostError *error);
-extern bool txn_spill_redo_aborted(HostIoIo *io, uint64 xid, HostLsn end, HostError *error);
 extern bool txn_spill_redo_prepared(HostIoIo *io, bool (*ended) (void *captures, HostIoIo *io, uint64 top,
 																 bool *result, HostError *error),
 									void *ended_captures, HostError *error);
@@ -203,7 +203,8 @@ extern bool txn_spill_identity_applies(HostIoIo *io, HostSharedRecord deltas, Ho
 extern bool txn_spill_identity_folded(HostIoIo *io, HostSharedRecord deltas, HostLsn point, bool *took,
 									  HostError *error);
 extern bool txn_spill_chunk_versions(HostIoIo *io, const HostDeltaHold *hold, HostSharedRecord deltas, const uint8 *key,
-									 size_t key_len, StdVec *result, HostError *error);
+									 size_t key_len, StdVec *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_spill_chunk(HostIoIo *io, HostSharedRecord deltas, const uint8 *key, size_t key_len, bool *some,
 							StdVec *result, HostError *error);
 extern bool txn_spill_removed(const TxnSpillHomeOps *home, HostIoIo *io, HostSharedRecord record,
@@ -227,7 +228,8 @@ extern bool txn_spill_chunks_ended_of(HostIoIo *io, const uint32 *repositories, 
 extern bool txn_spill_named(const TxnSpillHomeOps *home, HostIoIo *io, HostSharedRecord state,
 							const HostStorage *storage, HostLsn redo, StdVec *result, HostError *error);
 extern bool txn_spill_tuple_key(HostIoIo *io, const HostDeltaHold *hold, HostSharedRecord state, HostRow tid,
-								bool *some, StdVec *result, HostError *error);
+								bool *some, StdVec *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 
 #ifdef DOLTGRES_TEST_TXN
 extern void test_txn_spill_tests_a_merges_rewrite_and_another_transactions_listing_lose_nothing(void);
@@ -279,6 +281,15 @@ extern void test_txn_spill_tests_reads_trim_to_their_bound_in_reading_order(void
 extern void test_txn_spill_tests_a_reads_allocations_are_the_reads_heaps(void);
 extern void test_txn_spill_tests_a_panic_inside_the_reads_heap_puts_the_port_heap_back(void);
 extern void test_txn_spill_tests_a_filter_check_through_a_fresh_read_opens_nothing(void);
+extern void test_txn_spill_tests_a_manifests_damaged_line_names_its_file_and_offset(void);
+extern void test_txn_spill_tests_a_kept_strides_lookups_walk_only_as_far_as_their_keys(void);
+extern void test_txn_spill_tests_a_take_out_reads_above_a_spilled_version_it_names(void);
+extern void test_txn_spill_tests_a_spill_after_a_start_numbers_past_a_passed_over_residual(void);
+extern void test_txn_spill_tests_a_start_passes_over_a_lone_residual_unread(void);
+extern void test_txn_spill_tests_a_frozen_version_reads_beneath_a_spilled_version_whatever_its_lsn(void);
+extern void test_txn_spill_tests_a_spills_write_leaves_its_bytes_unsynced(void);
+extern void test_txn_spill_tests_a_spill_a_checkpoint_names_survives_a_power_loss(void);
+extern void test_txn_spill_tests_a_spilled_run_passes_over_an_aborted_version_to_its_commit_order(void);
 #endif
 
 #endif							/* DOLTGRES_TXN_SPILL_H */

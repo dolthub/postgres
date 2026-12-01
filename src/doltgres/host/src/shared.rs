@@ -77,8 +77,8 @@ pub struct Limits {
 
 /// Pool is a shape the server keeps a pool of records of.
 pub trait Pool: Shape {
-    /// NAME names the pool's records in the error of a pool with every record in use.
-    const NAME: &'static str;
+    /// HINT is the hint of the error of a pool with every record in use, naming the setting its count derives from.
+    const HINT: &'static str;
 
     /// count returns how many records the pool holds.
     fn count(limits: &Limits) -> usize;
@@ -396,7 +396,7 @@ pub fn make<S: Pool>(io: &mut Io) -> Result<Owned<S>, Error> {
         if !S::reclaim(io)? {
             return match host.shared_make(&doors(io), &Kind::pool::<S>())? {
                 Some(place) => Ok(Owned { host, place, shape: PhantomData }),
-                None => Err(Error::fork(b"XX000", format!("every {} record is in use", S::NAME))),
+                None => Err(Error::hinted(b"53200", "out of shared memory", S::HINT)),
             };
         }
         host.check_interrupts(&doors(io))?;

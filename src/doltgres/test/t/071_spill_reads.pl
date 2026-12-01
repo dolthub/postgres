@@ -482,6 +482,103 @@ for my $name ('update', 'delete', 'lock')
 		"$named by tuple id held across a fold that applied its rows changes every row"
 	);
 }
+
+# Bugs row 533: a fetch by tuple id of a row whose key's frame of a committed
+# spill's file, in its third stride, is damaged fails with XX001 naming the
+# file's path under the data directory, with '/' between its parts on every
+# platform, and the frame's offset. Bugs row 542: a fetch by tuple id of the
+# row two keys before it, whose two lookups of its key walk the stride only
+# as far as the key, answers.
+$node->safe_psql('postgres',
+	"CREATE TABLE damaged_spill (id int4 PRIMARY KEY, v text); INSERT INTO damaged_spill SELECT g, repeat('d', 1000) FROM generate_series(1, 2000) g"
+);
+my $damaged_database = $node->safe_psql('postgres',
+	"SELECT oid FROM pg_database WHERE datname = 'postgres'");
+my $damaged_relation = $node->safe_psql('postgres',
+	"SELECT pg_relation_filenode('damaged_spill')");
+my $spills = "pg_versioned/$damaged_database/delta/spill";
+
+# The storage's spills' manifest lists each file on a line of its own, whose
+# first word is the file's transaction's xid and whose third is its number;
+# of the rows files it lists, the lowest numbered holds the lowest keys.
+my %listed = map { my @words = split / /; ("$words[0]-$words[2]" => 1) }
+  split /\n/,
+  slurp_file($node->data_dir . "/$spills/spills-0-$damaged_relation");
+opendir(my $listing, $node->data_dir . "/$spills")
+  or die "could not list \"$spills\": $!";
+my ($damaged_name) =
+  sort { ($a =~ /-(\d+)$/)[0] <=> ($b =~ /-(\d+)$/)[0] }
+  grep { /^rows-\d+-$damaged_relation-(\d+-\d+)$/ && $listed{$1} }
+  readdir($listing);
+closedir($listing);
+my $damaged_path = $node->data_dir . "/$spills/$damaged_name";
+open(my $spill_in, '<:raw', $damaged_path)
+  or die "could not read \"$damaged_path\": $!";
+my $spill_bytes = do { local $/; <$spill_in> };
+close($spill_in);
+
+# varint reads the varint at a place of the spill's bytes, returning it and
+# the place past it.
+sub varint
+{
+	my ($at) = @_;
+	my ($value, $shift) = (0, 0);
+	while (1)
+	{
+		my $byte = ord(substr($spill_bytes, $at++, 1));
+		$value |= ($byte & 0x7f) << $shift;
+		return ($value, $at) if $byte < 0x80;
+		$shift += 7;
+	}
+}
+
+# Past the magic and the header frame, each key frame is its record's length,
+# the record, which starts with its key's length and its key, an int4's four
+# bytes big-endian with the sign bit flipped last, and an xxh3; the first
+# frame that starts past two and a half strides of 32 kB is in the third
+# stride.
+my ($header_len, $first) = varint(8);
+my $at = $first + $header_len + 8;
+my ($len, $record);
+while (1)
+{
+	($len, $record) = varint($at);
+	last if $at >= 8 + 2.5 * 32768;
+	$at = $record + $len + 8;
+}
+my ($key_len, $key_at) = varint($record);
+my $damaged_id =
+  unpack('N', substr($spill_bytes, $key_at + $key_len - 4, 4)) ^ 0x80000000;
+my $damaged_tid = $node->safe_psql('postgres',
+	"SELECT ctid FROM damaged_spill WHERE id = $damaged_id");
+my $before_tid = $node->safe_psql('postgres',
+	"SELECT ctid FROM damaged_spill WHERE id = $damaged_id - 2");
+my $changed_bytes = $spill_bytes;
+substr($changed_bytes, $record + $len - 1, 1) =
+  chr(ord(substr($changed_bytes, $record + $len - 1, 1)) ^ 1);
+open(my $spill_out, '>:raw', $damaged_path)
+  or die "could not write \"$damaged_path\": $!";
+print $spill_out $changed_bytes;
+close($spill_out);
+is( $node->safe_psql(
+		'postgres',
+		"SELECT length(v) FROM damaged_spill WHERE ctid = '$before_tid'"),
+	'1000',
+	'a fetch by tuple id of the key two frames before a damaged frame answers'
+);
+my ($damaged_ret, $damaged_out, $damaged_err) = $node->psql(
+	'postgres',
+	"SELECT length(v) FROM damaged_spill WHERE ctid = '$damaged_tid'",
+	extra_params => [ '-v', 'VERBOSITY=verbose' ]);
+like(
+	$damaged_err,
+	qr{ERROR:  XX001: \Qfile "$spills/$damaged_name" is damaged at offset $at, a frame's xxh3 doesn't match\E},
+	"a fetch of the damaged frame's key names the file and the frame's offset"
+);
+open($spill_out, '>:raw', $damaged_path)
+  or die "could not write \"$damaged_path\": $!";
+print $spill_out $spill_bytes;
+close($spill_out);
 $node->stop;
 
 done_testing();

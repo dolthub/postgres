@@ -288,7 +288,10 @@ doltgres_entries_chained_closure_0_pad(void *frame_)
 	if (frame->versions_live)
 		txn_memtable_version_versions_drop(&frame->versions, 0);
 	if (frame->hold_live)
+	{
+		host_delta_Hold_held(&frame->hold);
 		host_delta_Hold_drop(&frame->hold);
+	}
 	if (frame->key_live)
 		std_vec_free_Checked(&frame->key, 1, 1);
 	frame->versions_live = frame->hold_live = frame->key_live = false;
@@ -297,6 +300,7 @@ doltgres_entries_chained_closure_0_pad(void *frame_)
 /* doltgres_entries_chained_closure_0_1 is chained's row: whether a version puts the row of a tuple id. */
 static bool
 doltgres_entries_chained_closure_0_1(uint64 tuple, TxnMemtableVersionVersion *version)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnVisibleRowVersion row;
 
@@ -306,6 +310,7 @@ doltgres_entries_chained_closure_0_1(uint64 tuple, TxnMemtableVersionVersion *ve
 /* doltgres_entries_chained_closure_0_2 is chained's ends: whether a version ends the row of a tuple id. */
 static bool
 doltgres_entries_chained_closure_0_2(uint64 tuple, const TxnMemtableVersionVersion *version)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableVersionRecord record = txn_memtable_version_Version_record(version);
 	TxnMemtableVersionOpRef op = txn_memtable_version_Record_op(&record);
@@ -322,6 +327,7 @@ doltgres_entries_chained_closure_0_2(uint64 tuple, const TxnMemtableVersionVersi
 			return op.u.update_row.f0.f0 == tuple;
 		case TXN_MEMTABLE_VERSION_OP_REF_DELETE_ROW:
 			return op.u.delete_row.f0.f0 == tuple;
+		case TXN_MEMTABLE_VERSION_OP_REF_TAKE_OUT:
 		default:
 			return false;
 	}
@@ -365,6 +371,8 @@ doltgres_entries_chained_closure_0_body(void *frame_)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	if (!txn_visible_versions(frame->io, &frame->hold, host_shared_Held_record(frame->held), frame->key.ptr,
 							  frame->key.len, folded, &frame->versions, frame->error))
 		return;
@@ -1302,7 +1310,7 @@ doltgres_entries_doltgres_relation_copy_for_cluster_closure_0_body(void *frame_)
 	doltgres_entries_doltgres_relation_copy_for_cluster_captures_t *c = frame->c;
 	TxnInsertPage page = doltgres_entries_page();
 	bool		has_point;
-	HostLsn		point;
+	TxnFoldPoint point;
 	bool		folded;
 	bool		some;
 	TxnBaseBase base;
@@ -1312,7 +1320,7 @@ doltgres_entries_doltgres_relation_copy_for_cluster_closure_0_body(void *frame_)
 		return;
 	std_vec_new(&frame->warned, sizeof(StdString), _Alignof(StdString));
 	frame->warned_live = true;
-	if (!txn_fold_fold_now(frame->io, frame->repo, c->reading, frame->held, c->order, c->keyless, has_point, point,
+	if (!txn_fold_fold_now(frame->io, frame->repo, c->reading, frame->held, c->order, c->keyless, has_point, &point,
 						   c->folding, &frame->warned, &page, NULL, false, &folded, frame->error))
 		return;
 	frame->warned_live = false;
@@ -1803,25 +1811,6 @@ doltgres_entries_MapCarried_drop(void *carried)
 }
 
 /*
- * doltgres_entries_carried_raised raises a storage's counter past the tuple id
- * of every map version a move or a key change carried into it, as Doltgrust's
- * replayed tuple does and their redo does, so an insert never places at a
- * fresh page a carried take holds, where its take answers RETRY (bugs row
- * 489). A carried row's take is carried with it, since one writer made both
- * and a fold applies both or neither. It runs after the carry, which no other
- * insert can precede: the move and the key change hold the table's
- * AccessExclusiveLock.
- */
-static void
-doltgres_entries_carried_raised(const HostSharedHeld *held, const TxnRecordMapCarried *spaces, size_t spaces_len)
-{
-	for (size_t i = 0; i < spaces_len; i++)
-		for (size_t v = 0; v < spaces[i].versions.len; v++)
-			txn_state_raised(host_shared_Held_record(held),
-							 STD_ADD(u64, STD_VEC_AT(&spaces[i].versions, TxnRecordCarriedTake, v).tuple.f0, 1, 0, 0));
-}
-
-/*
  * doltgres_entries_moved_base returns the base a move copies (the rewrite
  * text's section 5): the storage's newest base, as it is.
  */
@@ -1890,8 +1879,9 @@ doltgres_entries_moved_into_closure_0_pad(void *frame_)
 
 /*
  * doltgres_entries_moved_into_closure_0_body copies the base into the new
- * storage, carries the versions, and raises its counter past every carried
- * map version's tuple id (bugs row 489).
+ * storage and carries the versions, which raises its counter past every
+ * carried tuple id (bugs rows 489 and 603), then pauses at
+ * doltgres-move-carried.
  */
 static void
 doltgres_entries_moved_into_closure_0_body(void *frame_)
@@ -1941,9 +1931,9 @@ doltgres_entries_moved_into_closure_0_body(void *frame_)
 	store = repo_Repo_reader(frame->repo, HOST_CACHE_PLACEMENT_SERVER, c->reading);
 	if (!txn_rewrite_carried(frame->io, TREES_STORE_READER_NODE_STORE(&store), frame->held, c->spaces, c->spaces_len,
 							 c->carried, c->carried_len, c->logged, NULL, pg_calls_max_heap_tuples_per_page(),
-							 frame->error))
+							 frame->error) ||
+		!host_pause(HOST_SHARED_IO_PAUSES(frame->io), "doltgres-move-carried", frame->error))
 		return;
-	doltgres_entries_carried_raised(frame->held, c->spaces, c->spaces_len);
 	*frame->result = true;
 	frame->ok = true;
 }
@@ -2138,14 +2128,14 @@ doltgres_entries_doltgres_relation_copy_data_closure_0_body(void *frame_)
 	doltgres_entries_doltgres_relation_copy_data_captures_t *c = frame->c;
 	TxnInsertPage page = doltgres_entries_page();
 	bool		has_point;
-	HostLsn		point;
+	TxnFoldPoint point;
 	bool		folded;
 
 	if (!txn_fold_point(frame->io, &has_point, &point, frame->error))
 		return;
 	std_vec_new(&frame->warned, sizeof(StdString), _Alignof(StdString));
 	frame->warned_live = true;
-	if (!txn_fold_fold_now(frame->io, frame->repo, c->reading, frame->held, c->order, c->keyless, has_point, point,
+	if (!txn_fold_fold_now(frame->io, frame->repo, c->reading, frame->held, c->order, c->keyless, has_point, &point,
 						   c->folding, &frame->warned, &page, NULL, false, &folded, frame->error))
 		return;
 	frame->warned_live = false;
@@ -4286,7 +4276,6 @@ typedef struct doltgres_entries_doltgres_relation_vacuum_captures_t
 	bool		dead;
 	const HostSharedHeld *toast;
 	HostStorage toast_storage;
-	bool		left_aborted;
 } doltgres_entries_doltgres_relation_vacuum_captures_t;
 
 /*
@@ -4302,7 +4291,7 @@ doltgres_entries_doltgres_relation_vacuum_closure_0(void *captures, HostIoIo *io
 	TreesStoreReader store = repo_Repo_reader(repo, HOST_CACHE_PLACEMENT_SERVER, c->reading);
 
 	if (!txn_vacuum_never_held(io, TREES_STORE_READER_NODE_STORE(&store), held, c->page, c->horizon, result_0,
-							   &c->left_aborted, error))
+							   error))
 		return false;
 	*result_1 = doltgres_entries_blocks(c->rel, held);
 	return true;
@@ -4319,7 +4308,7 @@ doltgres_entries_doltgres_relation_vacuum_closure_1(void *captures, HostIoIo *io
 	return txn_vacuum_freed(io, TREES_STORE_READER_NODE_STORE(&store), held, c->toast, c->toast_storage,
 							doltgres_entries_storage(c->rel), pg_calls_rel_permanent(c->rel), c->page,
 							&STD_VEC_AT(c->tids, TxnVacuumFreed, c->range.start), c->range.end - c->range.start,
-							c->dead, result, error);
+							c->dead, 0, result, error);
 }
 
 /* doltgres_entries_doltgres_relation_vacuum_closure_2 is the vacuum's last lent call: the storage's blocks and rows. */
@@ -4330,6 +4319,24 @@ doltgres_entries_doltgres_relation_vacuum_closure_2(void *captures, HostIoIo *io
 {
 	*result_0 = doltgres_entries_blocks(captures, held);
 	*result_1 = txn_state_totals(held).rows;
+	return true;
+}
+
+/*
+ * doltgres_entries_doltgres_relation_vacuum_closure_3 is the vacuum's lent
+ * call per storage, the table's and each fork index's: the oldest top-level
+ * xid its versions a fold may apply name, the most for none (bugs row 104).
+ */
+static bool
+doltgres_entries_doltgres_relation_vacuum_closure_3(void *captures, HostIoIo *io, const RepoRepo *repo,
+													const HostSharedHeld *held, uint64 *result, HostError *error)
+{
+	bool		some;
+
+	if (!txn_fold_oldest(io, held, &some, result, error))
+		return false;
+	if (!some)
+		*result = PG_UINT64_MAX;
 	return true;
 }
 
@@ -4411,7 +4418,212 @@ doltgres_entries_vacuum_found(doltgres_entries_doltgres_relation_vacuum_frame_t 
 	return true;
 }
 
-/* doltgres_entries_doltgres_relation_vacuum_body frees the tids no layer maps, then writes the table's statistics. */
+/*
+ * doltgres_entries_vacuum_folds folds the table's storage and then each of
+ * its fork indexes' at their horizon-bounded points (design item 5), each
+ * through vacuum_fold under design item 6's terms, reading rolled-back
+ * subtransactions' versions, so the find that follows frees what heap's
+ * VACUUM frees (bugs rows 104 and 432).
+ */
+static bool
+doltgres_entries_vacuum_folds(doltgres_entries_doltgres_relation_vacuum_frame_t *frame, int32 indexes)
+{
+	const PgMayRaise *raise = pg_CatalogCaps_may_raise(frame->caps);
+	const PgCatalog *catalog = pg_CatalogCaps_catalog(frame->caps);
+	bool		folded;
+
+	if (!pg_calls_vacuum_fold(raise, catalog, frame->rel, -1, &folded, frame->error))
+		return false;
+	for (int32 i = 0; i < indexes; i++)
+	{
+		bool		forks;
+
+		if (!pg_calls_index_forks_at(raise, catalog, frame->rel, i, &forks, frame->error) ||
+			(forks && !pg_calls_vacuum_fold(raise, catalog, frame->rel, i, &folded, frame->error)))
+			return false;
+	}
+	return true;
+}
+
+/*
+ * doltgres_entries_vacuum_oldest answers the table's new relfrozenxid: the
+ * oldest top-level xid the versions a fold may apply name, of its storage and
+ * each of its fork indexes', capped at the OldestXmin vacuum_get_cutoffs gave
+ * before the folds (bugs row 104).
+ */
+static bool
+doltgres_entries_vacuum_oldest(doltgres_entries_doltgres_relation_vacuum_frame_t *frame, int32 indexes,
+							   uint32 oldest_xmin, uint32 *result)
+{
+	const PgMayRaise *raise = pg_CatalogCaps_may_raise(frame->caps);
+	const PgCatalog *catalog = pg_CatalogCaps_catalog(frame->caps);
+	const RepoRepo *repo = doltgres_entries_opened_repo(&frame->opened);
+	TxnStateFound found;
+	uint64		oldest;
+	uint64		storage;
+	HostError	failed;
+
+	if (!pg_calls_widened_xid(raise, oldest_xmin, &oldest, frame->error) ||
+		!doltgres_entries_making(frame->caps, &frame->io, frame->rel, &found, frame->error))
+		return false;
+	if (!txn_state_held_U64(&frame->io, repo, &frame->opened.reading, found,
+							doltgres_entries_doltgres_relation_vacuum_closure_3, NULL, NULL, &storage, &failed))
+	{
+		*frame->error = pghost_raised(&failed);
+		return false;
+	}
+	oldest = Min(oldest, storage);
+	for (int32 i = 0; i < indexes; i++)
+	{
+		bool		forks;
+		DgIndexStorage located;
+		HostStorage named;
+
+		if (!pg_calls_index_forks_at(raise, catalog, frame->rel, i, &forks, frame->error))
+			return false;
+		if (!forks)
+			continue;
+		if (!pg_calls_index_at(raise, catalog, frame->rel, i, &located, frame->error))
+			return false;
+		named.tablespace = located.storage.tablespace;
+		named.database = located.storage.database;
+		named.relation = located.storage.relation;
+		if (!doltgres_entries_index_found(&frame->io, named, doltgres_entries_persistence(frame->rel),
+										  pg_calls_rel_id(frame->rel), located.index, &found, frame->error))
+			return false;
+		if (!txn_state_held_U64(&frame->io, repo, &frame->opened.reading, found,
+								doltgres_entries_doltgres_relation_vacuum_closure_3, NULL, NULL, &storage, &failed))
+		{
+			*frame->error = pghost_raised(&failed);
+			return false;
+		}
+		oldest = Min(oldest, storage);
+	}
+	*result = (uint32) oldest;
+	return true;
+}
+
+/* REL_TRUNCATE_MINIMUM and REL_TRUNCATE_FRACTION are heap's vacuumlazy.c's: a tail worth cutting is this many blocks or this fraction. */
+#define DOLTGRES_ENTRIES_TRUNCATE_MINIMUM 1000
+#define DOLTGRES_ENTRIES_TRUNCATE_FRACTION 16
+
+/* doltgres_entries_vacuum_cut_t is the truncation's lent calls' captures: the reader, the page, and the blocks it cuts. */
+typedef struct doltgres_entries_vacuum_cut_t
+{
+	const HostSharedReader *reading;
+	const TxnInsertPage *page;
+	HostStorage storage;
+	bool		logged;
+	uint64		from;
+	uint64		to;
+} doltgres_entries_vacuum_cut_t;
+
+/* doltgres_entries_vacuum_counted is the truncation's lent count: the blocks the storage's counter reaches and those it keeps. */
+static bool
+doltgres_entries_vacuum_counted(void *captures, HostIoIo *io, const RepoRepo *repo, const HostSharedHeld *held,
+								uint64 *result_0, uint64 *result_1, HostError *error)
+{
+	const doltgres_entries_vacuum_cut_t *c = captures;
+	TreesStoreReader store = repo_Repo_reader(repo, HOST_CACHE_PLACEMENT_SERVER, c->reading);
+
+	return txn_vacuum_kept(io, TREES_STORE_READER_NODE_STORE(&store), held, c->page, result_0, result_1, error);
+}
+
+/* doltgres_entries_vacuum_cuts is the truncation's lent cut: each block from the last counted down to the first cut. */
+static bool
+doltgres_entries_vacuum_cuts(void *captures, HostIoIo *io, const RepoRepo *repo, const HostSharedHeld *held,
+							 HostError *error)
+{
+	const doltgres_entries_vacuum_cut_t *c = captures;
+	TreesStoreReader store = repo_Repo_reader(repo, HOST_CACHE_PLACEMENT_SERVER, c->reading);
+
+	for (uint64 block = c->from; block-- > c->to;)
+		if (!txn_vacuum_cut(io, TREES_STORE_READER_NODE_STORE(&store), held, &c->storage, c->logged, c->page,
+							(uint32) block, error))
+			return false;
+	return true;
+}
+
+/*
+ * doltgres_entries_vacuum_truncated cuts the table's empty tail as heap's
+ * lazy_truncate_heap does (bugs row 590): with truncation on and the
+ * failsafe off, a tail of REL_TRUNCATE_MINIMUM blocks or REL_TRUNCATE_FRACTION
+ * of the table is cut under AccessExclusiveLock, taken as heap takes it or
+ * given up; under the lock the tail is counted again, a table that grew
+ * isn't cut, and the free space map fork is cut first, at
+ * doltgres-vacuum-truncating, then each block, logged, and the lock released
+ * with heap's message before doltgres-vacuum-truncated.
+ */
+static bool
+doltgres_entries_vacuum_truncated(doltgres_entries_doltgres_relation_vacuum_frame_t *frame, const RepoRepo *repo,
+								  const TxnInsertPage *page)
+{
+	const PgMayRaise *raise = pg_CatalogCaps_may_raise(frame->caps);
+	doltgres_entries_vacuum_cut_t c = {.reading = &frame->opened.reading, .page = page,
+	.storage = doltgres_entries_storage(frame->rel), .logged = pg_calls_rel_permanent(frame->rel)};
+	TxnStateFound found;
+	uint64		counted;
+	uint64		kept;
+	uint64		recounted;
+	bool		locked;
+	HostError	failed;
+
+	if (!pg_calls_vacuum_truncating(frame->params))
+		return true;
+	if (!doltgres_entries_making(frame->caps, &frame->io, frame->rel, &found, frame->error))
+		return false;
+	if (!txn_state_held_TupleU64U64(&frame->io, repo, &frame->opened.reading, found, doltgres_entries_vacuum_counted,
+									&c, NULL, &counted, &kept, &failed))
+	{
+		*frame->error = pghost_raised(&failed);
+		return false;
+	}
+	if (kept >= counted ||
+		(counted - kept < DOLTGRES_ENTRIES_TRUNCATE_MINIMUM &&
+		 counted - kept < counted / DOLTGRES_ENTRIES_TRUNCATE_FRACTION))
+		return true;
+	if (!pg_calls_truncate_lock(raise, frame->rel, frame->params, &locked, frame->error))
+		return false;
+	if (!locked)
+		return true;
+	if (!doltgres_entries_making(frame->caps, &frame->io, frame->rel, &found, frame->error))
+		return false;
+	if (!txn_state_held_TupleU64U64(&frame->io, repo, &frame->opened.reading, found, doltgres_entries_vacuum_counted,
+									&c, NULL, &recounted, &kept, &failed))
+	{
+		*frame->error = pghost_raised(&failed);
+		return false;
+	}
+	if (recounted == counted && kept < counted)
+	{
+		c.from = counted;
+		c.to = kept;
+		if (!pg_calls_fsm_truncate(raise, frame->rel, (uint32) kept, frame->error))
+			return false;
+		if (!host_pause(HOST_SHARED_IO_PAUSES(&frame->io), "doltgres-vacuum-truncating", &failed) ||
+			!txn_state_held_call(&frame->io, repo, &frame->opened.reading, &found, doltgres_entries_vacuum_cuts, &c,
+								 NULL, &failed))
+		{
+			*frame->error = pghost_raised(&failed);
+			return false;
+		}
+	}
+	else
+		kept = counted;
+	if (!pg_calls_truncate_unlock(raise, frame->rel, frame->params, (uint32) counted, (uint32) kept, frame->error))
+		return false;
+	if (!host_pause(HOST_SHARED_IO_PAUSES(&frame->io), "doltgres-vacuum-truncated", &failed))
+	{
+		*frame->error = pghost_raised(&failed);
+		return false;
+	}
+	return true;
+}
+
+/*
+ * doltgres_entries_doltgres_relation_vacuum_body folds the table and its fork
+ * indexes, frees the tids no layer maps, then writes the table's statistics.
+ */
 static void
 doltgres_entries_doltgres_relation_vacuum_body(void *frame_)
 {
@@ -4428,7 +4640,8 @@ doltgres_entries_doltgres_relation_vacuum_body(void *frame_)
 	TxnStateFound found;
 	uint64		pages;
 	uint64		rows;
-	bool		folded;
+	uint64		cutoffs;
+	uint32		frozen;
 	HostError	failed;
 
 	if (!pg_calls_index_count(raise, catalog, frame->rel, &indexes, frame->error))
@@ -4437,16 +4650,17 @@ doltgres_entries_doltgres_relation_vacuum_body(void *frame_)
 		pg_calls_vacuum_index_cleanup(frame->params) != VACOPTVALUE_DISABLED && pg_calls_rel_local(frame->rel) &&
 		!pg_calls_warn_parallel_temporary(raise, frame->rel, frame->error))
 		return;
+	if (!pg_calls_vacuum_cutoffs(raise, frame->rel, frame->params, &cutoffs, frame->error) ||
+		!doltgres_entries_vacuum_folds(frame, indexes))
+		return;
 	frame->io = pghost_io(raise);
+	if (!host_pause(HOST_SHARED_IO_PAUSES(&frame->io), "doltgres-vacuum-folded", &failed))
+	{
+		*frame->error = pghost_raised(&failed);
+		return;
+	}
 	if (!doltgres_entries_vacuum_found(frame, &captures, &horizon, &found, &pages))
 		return;
-	if (captures.left_aborted)
-	{
-		doltgres_entries_doltgres_relation_vacuum_pad(frame);
-		if (!doltgres_entries_folded_now(frame->caps, frame->rel, frame->rel, true, &folded, frame->error) ||
-			!doltgres_entries_vacuum_found(frame, &captures, &horizon, &found, &pages))
-			return;
-	}
 	repo = doltgres_entries_opened_repo(&frame->opened);
 	if (pg_calls_rel_toast_id(frame->rel) != 0)
 	{
@@ -4485,7 +4699,8 @@ doltgres_entries_doltgres_relation_vacuum_body(void *frame_)
 	}
 	frame->runs_live = false;
 	std_vec_free_Checked(&frame->runs, sizeof(doltgres_entries_Freed), _Alignof(doltgres_entries_Freed));
-	if (!doltgres_entries_counted(frame->caps, &frame->io, repo, &frame->opened.reading, frame->rel, frame->rel, false,
+	if (!doltgres_entries_vacuum_truncated(frame, repo, &page) ||
+		!doltgres_entries_counted(frame->caps, &frame->io, repo, &frame->opened.reading, frame->rel, frame->rel, false,
 								  frame->error) ||
 		!doltgres_entries_making(frame->caps, &frame->io, frame->rel, &found, frame->error))
 		return;
@@ -4496,28 +4711,29 @@ doltgres_entries_doltgres_relation_vacuum_body(void *frame_)
 		*frame->error = pghost_raised(&failed);
 		return;
 	}
-	if (!pg_calls_vacuum_relstats(raise, catalog, frame->rel, pages > MaxBlockNumber ? MaxBlockNumber : (uint32) pages,
-								  (float8) rows, indexes > 0, frame->error))
+	if (!doltgres_entries_vacuum_oldest(frame, indexes, (uint32) cutoffs, &frozen) ||
+		!pg_calls_vacuum_relstats(raise, catalog, frame->rel, pages > MaxBlockNumber ? MaxBlockNumber : (uint32) pages,
+								  (float8) rows, indexes > 0, frozen, (uint32) (cutoffs >> 32), frame->error))
 		return;
 	frame->ok = pg_calls_report_vacuum(raise, frame->rel, (float8) rows, started, frame->error);
 }
 
 /*
- * doltgres_entries_doltgres_relation_vacuum is the fork's relation_vacuum,
- * its part before the fold (PLAN item 2's Freeing; bugs rows 44, 73, and
- * 101): it finds the tuple ids a free space take took that no layer maps,
+ * doltgres_entries_doltgres_relation_vacuum is the fork's relation_vacuum
+ * (PLAN item 2's Freeing; bugs rows 44, 73, 101, and 104): it folds the table
+ * and its fork indexes, pauses at doltgres-vacuum-folded, then finds the tuple
+ * ids a free space take took that no layer maps,
  * whose takers have ended, and whose rows' enders the relation's horizon has
  * passed, runs heap's index pass over them on the indexes of methods the fork
  * doesn't know, and frees them when that pass lets heap reuse its line
  * pointers, else gives back only their bytes, as heap's LP_DEAD (D5), logged
- * for a permanent relation. When its find leaves a tuple id only an aborted
- * writer's version maps, a rolled-back subtransaction's while its top runs
- * too, it folds the table, reading those writers, and finds again, so the
- * fold's logged decision has dropped them, as heap's VACUUM finds an aborted
- * inserter's tuple dead (bugs row 432). It warns
- * of a temporary table's parallel option as heap's dead_items_alloc does,
- * and ends as heap_vacuum_rel does, writing the table's pages and rows to
- * pg_class and counting the vacuum in the cumulative statistics.
+ * for a permanent relation. Its fold reads aborted writers' versions, a
+ * rolled-back subtransaction's while its top runs too, so the fold's logged
+ * decision has dropped them, as heap's VACUUM finds an aborted inserter's
+ * tuple dead (bugs row 432). It warns of a temporary table's parallel option
+ * as heap's dead_items_alloc does, and ends as heap_vacuum_rel does, writing
+ * the table's pages, rows, relfrozenxid, and relminmxid to pg_class and
+ * counting the vacuum in the cumulative statistics.
  */
 bool
 doltgres_entries_doltgres_relation_vacuum(const PgCatalogCaps *caps, const PgRel *rel, const PgVacuumParams *params,
@@ -7138,6 +7354,7 @@ doltgres_entries_pushed_closure_0_1_0(void *captures, HostIoIo *io, bool *result
 static bool
 doltgres_entries_pushed_closure_0_1(void *captures, HostIoIo *io, TxnMemtableVersionVersion *versions,
 									size_t versions_len, TxnChangeRead *result, void *stopped, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	doltgres_entries_pushed_captures_t *c = captures;
 
@@ -7932,6 +8149,7 @@ static bool
 doltgres_entries_doltgres_tuple_update_closure_1_3(void *captures, HostIoIo *io, TxnMemtableVersionVersion *versions,
 												   size_t versions_len, TxnChangeRead *result, void *stopped,
 												   HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	doltgres_entries_doltgres_tuple_update_captures_t *c = captures;
 
@@ -8619,11 +8837,13 @@ doltgres_entries_build_read(const PgCatalogCaps *caps, HostIoIo *io, const RepoR
 	while (scanned->scan != NULL)
 	{
 		HostOwnedHandle owned = doltgres_entries_handle(scanned->scan);
+		DoltgresScanRead read;
 		bool		more;
 
 		if (!doltgres_entries_serial(caps, io, repo, reading, scanned->scan, DOLTGRES_SCAN_DIRECTION_FORWARD,
-									 DOLTGRES_ENTRIES_READING_ALL, true, has_result, result, error))
+									 DOLTGRES_ENTRIES_READING_ALL, false, &read, result, error))
 			return false;
+		*has_result = read == DOLTGRES_SCAN_READ_ROW;
 		if (*has_result)
 			return true;
 		if (!doltgres_entries_next_unit(pg_CatalogCaps_may_raise(caps), io, scanned->scan, owned,
@@ -9565,7 +9785,7 @@ doltgres_entries_rekeyed_closure_0_body(void *frame_)
 	doltgres_entries_rekeyed_captures_t *c = frame->c;
 	TxnInsertPage page = doltgres_entries_page();
 	bool		has_point;
-	HostLsn		point;
+	TxnFoldPoint point;
 	bool		folded;
 	bool		some;
 	TxnBaseBase base;
@@ -9576,7 +9796,7 @@ doltgres_entries_rekeyed_closure_0_body(void *frame_)
 	std_vec_new(&frame->warned, sizeof(StdString), _Alignof(StdString));
 	frame->warned_live = true;
 	if (!txn_fold_fold_now(frame->io, frame->repo, c->reading, frame->held, c->old_order, c->old_keyless, has_point,
-						   point, c->folding, &frame->warned, &page, NULL, false, &folded, frame->error))
+						   &point, c->folding, &frame->warned, &page, NULL, false, &folded, frame->error))
 		return;
 	frame->warned_live = false;
 	std_vec_drop_Checked(&frame->warned, sizeof(StdString), _Alignof(StdString), std_String_drop);
@@ -9667,11 +9887,8 @@ doltgres_entries_rekeyed_closure_4(void *captures, HostIoIo *io, const RepoRepo 
 	if (!*result)
 		return true;
 	store = repo_Repo_reader(repo, HOST_CACHE_PLACEMENT_SERVER, c->reading);
-	if (!txn_rewrite_carried(io, TREES_STORE_READER_NODE_STORE(&store), held, spaces, c->spaces->len, carried,
-							 c->carried->len, c->logged, NULL, pg_calls_max_heap_tuples_per_page(), error))
-		return false;
-	doltgres_entries_carried_raised(held, spaces, c->spaces->len);
-	return true;
+	return txn_rewrite_carried(io, TREES_STORE_READER_NODE_STORE(&store), held, spaces, c->spaces->len, carried,
+							   c->carried->len, c->logged, NULL, pg_calls_max_heap_tuples_per_page(), error);
 }
 
 /* doltgres_entries_Rekeyed_carried_drop is a rekeyed version's drop glue: its key's and its op's. */

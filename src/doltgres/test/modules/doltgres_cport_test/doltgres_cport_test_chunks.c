@@ -423,6 +423,16 @@ static const CportTest CPORT_TESTS[] = {
 	test_chunks_trailer_tests_xxh3_digests_are_the_committed_table},
 	{"varint::tests::rejects_long_forms", test_chunks_varint_tests_rejects_long_forms},
 	{"varint::tests::round_trips", test_chunks_varint_tests_round_trips},
+	{"error::tests::a_paths_display_has_slashes_between_its_parts",
+	test_chunks_error_tests_a_paths_display_has_slashes_between_its_parts},
+	{"packs::check::tests::a_damaged_pack_tables_finding_shows_its_path_with_slashes",
+	test_chunks_packs_check_tests_a_damaged_pack_tables_finding_shows_its_path_with_slashes},
+	{"dead::tests::a_damaged_vectors_message_shows_its_path_with_slashes",
+	test_chunks_dead_tests_a_damaged_vectors_message_shows_its_path_with_slashes},
+	{"packs::view::tests::a_reopen_compares_each_run_it_shares_once",
+	test_chunks_packs_view_tests_a_reopen_compares_each_run_it_shares_once},
+	{"packs::view::tests::a_reopen_shares_every_run_still_listed_after_merges_and_a_removal",
+	test_chunks_packs_view_tests_a_reopen_shares_every_run_still_listed_after_merges_and_a_removal},
 };
 
 PG_FUNCTION_INFO_V1(doltgres_cport_test_chunks);

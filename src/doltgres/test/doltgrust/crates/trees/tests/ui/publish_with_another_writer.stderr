@@ -1,0 +1,31 @@
+error: lifetime may not live long enough
+  --> tests/ui/publish_with_another_writer.rs:18:5
+   |
+17 | fn mixed<'a, 'b>(io: &mut chunks::thread::Io, publisher: trees::Writer<'_, trees::Id<'a>>, held: trees::Held<'b>) -> trees::Published {
+   |          --  -- lifetime `'b` defined here
+   |          |
+   |          lifetime `'a` defined here
+18 |     publisher.publish(io, held).unwrap()
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^ argument requires that `'a` must outlive `'b`
+   |
+   = help: consider adding the following bound: `'a: 'b`
+   = note: requirement occurs because of the type `trees::Held<'_>`, which makes the generic argument `'_` invariant
+   = note: the struct `trees::Held<'id>` is invariant over the parameter `'id`
+   = help: see <https://doc.rust-lang.org/nomicon/subtyping.html> for more information about variance
+
+error: lifetime may not live long enough
+  --> tests/ui/publish_with_another_writer.rs:18:5
+   |
+17 | fn mixed<'a, 'b>(io: &mut chunks::thread::Io, publisher: trees::Writer<'_, trees::Id<'a>>, held: trees::Held<'b>) -> trees::Published {
+   |          --  -- lifetime `'b` defined here
+   |          |
+   |          lifetime `'a` defined here
+18 |     publisher.publish(io, held).unwrap()
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^ argument requires that `'b` must outlive `'a`
+   |
+   = help: consider adding the following bound: `'b: 'a`
+   = note: requirement occurs because of the type `Id<'_>`, which makes the generic argument `'_` invariant
+   = note: the struct `Id<'id>` is invariant over the parameter `'id`
+   = help: see <https://doc.rust-lang.org/nomicon/subtyping.html> for more information about variance
+
+help: `'a` and `'b` must be the same: replace one with the other

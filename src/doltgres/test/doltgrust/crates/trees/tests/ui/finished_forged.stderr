@@ -1,0 +1,10 @@
+error[E0624]: associated function `new` is private
+  --> tests/ui/finished_forged.rs:18:55
+   |
+18 |     trees::Holding::published(held, &trees::Finished::new())
+   |                                                       ^^^ private associated function
+   |
+  ::: src/published.rs
+   |
+   |     pub(crate) fn new() -> Self {
+   |     --------------------------- private associated function defined here

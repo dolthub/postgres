@@ -1772,6 +1772,12 @@ test_simc_tests_a_linked_delta_page_opens_reads_appends_seals_and_retires_as_the
 			   found == place, "the published record is found under the hold");
 	STD_ASSERT(__LINE__, 5, !host.ops->delta_wait(host.self, &raise, 0, &error), "a wait under a hold fails");
 	host_Error_drop(&error);
+	{
+		bool		waited = true;
+
+		STD_ASSERT(__LINE__, 5, host.ops->state_wait(host.self, &raise, &waited, &error) && !waited,
+				   "the simulation, with no fold launcher, waits no round of folds for a full pool");
+	}
 	host.ops->delta_release(host.self, held);
 	leaving.id = TEST_SIMC_TESTS_AGED.id;
 	leaving.location = location;

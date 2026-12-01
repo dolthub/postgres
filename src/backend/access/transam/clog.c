@@ -39,6 +39,7 @@
 #include "access/xlog.h"
 #include "access/xloginsert.h"
 #include "access/xlogutils.h"
+#include "doltgres/hooks.h"
 #include "miscadmin.h"
 #include "pg_trace.h"
 #include "pgstat.h"
@@ -1106,6 +1107,8 @@ clog_redo(XLogReaderState *record)
 		xl_clog_truncate xlrec;
 
 		memcpy(&xlrec, XLogRecGetData(record), sizeof(xl_clog_truncate));
+
+		xlrec.pageno = doltgres_clog_truncate(&xlrec.oldestXact, xlrec.pageno, CLOG_XACTS_PER_PAGE);
 
 		AdvanceOldestClogXid(xlrec.oldestXact);
 

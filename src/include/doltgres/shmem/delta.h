@@ -84,6 +84,8 @@ extern bool shmem_delta_wait(const PgMayRaise *raise, uint64 seen, PgPgError *er
 extern void shmem_delta_zero(uint64 pointer, uint64 len);
 extern void shmem_delta_ask_fold(void);
 extern uint64 shmem_delta_fold_asked(void);
+extern uint64 shmem_delta_fold_served(void);
+extern void shmem_delta_fold_served_set(uint64 served);
 extern void shmem_delta_launcher_started(void);
 extern bool shmem_delta_launcher_running(void);
 extern void shmem_delta_refuse(const char *detail, size_t detail_len);

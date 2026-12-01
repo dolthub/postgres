@@ -141,60 +141,82 @@ typedef struct HostDeltaListPages
 } HostDeltaListPages;
 
 extern const HostDeltaNamesOps HOST_DELTA_LIST_ENTRY_NAMES_OPS;
-extern const StdIteratorOps HOST_DELTA_LIST_PAGES_ITERATOR_OPS;
 
 extern size_t host_delta_list_wants(uint64 length, uint64 depth);
 extern size_t host_delta_list_pages(uint64 length);
 extern HostDeltaListListView host_delta_list_Guard_list(const HostSharedGuard *self,
-														const HostSharedShapeOps *s, size_t i);
+														const HostSharedShapeOps *s, size_t i)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool host_delta_list_Guard_closed(const HostSharedGuard *self, const HostSharedShapeOps *s,
-										 size_t i, HostDeltaListClosed *result);
+										 size_t i, HostDeltaListClosed *result)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool host_delta_list_Made_fill_list(const HostDeltaMade *self, const HostSharedShapeOps *s,
 										   size_t i, const uint64 *entries, size_t entries_len,
 										   StdVec *spare, StdVec *result, HostError *error);
 extern HostDeltaListListMut host_delta_list_GuardExclusive_list_mut(HostSharedGuard *self,
 																	const HostSharedShapeOps *s, size_t l,
-																	size_t i);
-extern uint64 host_delta_list_Entry_load(const HostDeltaListEntry *self);
-extern uint64 host_delta_list_ListView_len(const HostDeltaListListView *self);
-extern bool host_delta_list_ListView_is_empty(const HostDeltaListListView *self);
-extern size_t host_delta_list_ListView_wants(const HostDeltaListListView *self);
-extern size_t host_delta_list_ListView_reserving(const HostDeltaListListView *self, uint64 entries);
+																	size_t i)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
+extern uint64 host_delta_list_Entry_load(const HostDeltaListEntry *self)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
+extern uint64 host_delta_list_ListView_len(const HostDeltaListListView *self)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
+extern bool host_delta_list_ListView_is_empty(const HostDeltaListListView *self)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
+extern size_t host_delta_list_ListView_wants(const HostDeltaListListView *self)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
+extern size_t host_delta_list_ListView_reserving(const HostDeltaListListView *self, uint64 entries)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool host_delta_list_ListView_entry(const HostDeltaListListView *self,
 										   const HostDeltaHold *hold, uint64 index,
-										   HostDeltaListEntry *result, HostError *error);
+										   HostDeltaListEntry *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool host_delta_list_ListView_get(const HostDeltaListListView *self,
 										 const HostDeltaHold *hold, uint64 index, uint64 *result,
-										 HostError *error);
+										 HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool host_delta_list_ListView_get_at(const HostDeltaListListView *self, const HostDeltaHold *hold,
 											HostDeltaListCursor *cursor, uint64 index, uint64 *result,
-											HostError *error);
-extern HostDeltaListListView host_delta_list_ListMut_view(const HostDeltaListListMut *self);
+											HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
+extern HostDeltaListListView host_delta_list_ListMut_view(const HostDeltaListListMut *self)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool host_delta_list_ListMut_set(HostDeltaListListMut *self, const HostDeltaHold *hold,
-										uint64 index, uint64 value, HostError *error);
+										uint64 index, uint64 value, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool host_delta_list_ListMut_set_page(HostDeltaListListMut *self, const HostDeltaHold *hold,
 											 uint64 index, HostDeltaOwned *page,
-											 HostDeltaPagePage *result, HostError *error);
+											 HostDeltaPagePage *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool host_delta_list_ListMut_push(HostDeltaListListMut *self, const HostDeltaHold *hold,
-										 uint64 value, StdVec *spare, HostError *error);
+										 uint64 value, StdVec *spare, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool host_delta_list_ListMut_push_page(HostDeltaListListMut *self,
 											  const HostDeltaHold *hold, HostDeltaOwned *page,
 											  StdVec *spare, HostDeltaPagePage *result,
-											  HostError *error);
+											  HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool host_delta_list_ListMut_reserve(HostDeltaListListMut *self, const HostDeltaHold *hold,
-											uint64 entries, StdVec *spare, HostError *error);
+											uint64 entries, StdVec *spare, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool host_delta_list_ListMut_insert(HostDeltaListListMut *self, const HostDeltaHold *hold,
 										   uint64 index, uint64 value, StdVec *spare,
-										   HostError *error);
+										   HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool host_delta_list_ListMut_replace_with(HostDeltaListListMut *self,
 												 const HostDeltaHold *hold, uint64 index,
 												 const uint64 *values, StdVec *spare,
-												 HostError *error);
+												 HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool host_delta_list_ListMut_remove(HostDeltaListListMut *self, const HostDeltaHold *hold,
-										   uint64 index, HostError *error);
-extern HostDeltaListClosed host_delta_list_ListMut_close(HostDeltaListListMut *self);
+										   uint64 index, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
+extern HostDeltaListClosed host_delta_list_ListMut_close(HostDeltaListListMut *self)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern HostDeltaListPages host_delta_list_Closed_pages(const HostDeltaListClosed *self,
-													   const HostDeltaHold *hold);
-extern bool host_delta_list_Pages_Iterator_next(void *self, void *result);
+													   const HostDeltaHold *hold)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
+extern bool host_delta_list_Pages_Iterator_next(void *self, void *result)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 
 #endif							/* DOLTGRES_HOST_DELTA_LIST_H */

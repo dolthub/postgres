@@ -1203,7 +1203,7 @@ pghost_shared_location(uint64 place)
 uint64
 pghost_shared_placed_aged(uint32 aged, uint32 index)
 {
-	return pghost_shared_place(pghost_delta_kind_of(aged), index);
+	return pghost_shared_place(shmem_records_aged_kind(aged), index);
 }
 
 /* pghost_shared_live reports whether the pooled record at a location, which a slots array named, still has its slot. */

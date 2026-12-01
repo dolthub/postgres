@@ -234,9 +234,17 @@ is( $outputs->[-1],
 	"the refused insert's (0,3) is taken by the next insert");
 
 # D4's window case: a take still in its insert's window, paused after its row
-# change record and before its version, is left taken by a VACUUM that runs
-# meanwhile, so no other insert is handed its tuple id.
+# change record and before its version, is left taken by a VACUUM whose find
+# runs meanwhile, so no other insert is handed its tuple id. VACUUM's fold
+# waits for every such window to close (H1), so the VACUUM pauses after its
+# fold before the take enters its window (bugs row 104).
 made('windowed', '(k int4, v text)', "INSERT INTO % VALUES (1, 'v1')");
+$node->safe_psql('postgres',
+	"SELECT injection_points_attach('doltgres-vacuum-folded', 'wait')");
+my $folding = $node->background_psql('postgres');
+$folding->query_until(qr/start/,
+	"\\echo start\n" . written('windowed', 'vacuum') . ";\n");
+$node->wait_for_event('client backend', 'doltgres-vacuum-folded');
 my $writer = $node->background_psql('postgres');
 $writer->query_safe('SELECT injection_points_set_local()');
 $writer->query_safe(
@@ -246,7 +254,11 @@ $writer->query_until(qr/start/,
 	  . written('windowed', "INSERT INTO % VALUES (2, 'v2')")
 	  . ";\n");
 $node->wait_for_event('client backend', 'doltgres-insert-logged');
-$node->safe_psql('postgres', written('windowed', 'vacuum'));
+$node->safe_psql('postgres',
+	"SELECT injection_points_detach('doltgres-vacuum-folded'); SELECT injection_points_wakeup('doltgres-vacuum-folded')"
+);
+$folding->query_safe('SELECT 1');
+$folding->quit;
 $node->safe_psql('postgres',
 	"SELECT injection_points_wakeup('doltgres-insert-logged')");
 $writer->query_safe(
@@ -570,7 +582,7 @@ is_deeply(
 	"a read between a delete and an insert prunes heap's page, not the fork's (Differences row 45)"
 );
 
-# PRevPF 7's R2: a standby and a recovery replay a prune's removal of the dead
+# PRevPF 7's R2: a standby and a recovery replay a prune's take-out of the dead
 # version with its give-back, so after the prune, a VACUUM, and an insert, each
 # holds the primary's free space entry and ctids.
 made(
@@ -655,17 +667,31 @@ like(
 # finds the pruned version's tuple id unmapped and frees its offset alone, since
 # it reads the takes again and meets the prune's marker: the bytes come back
 # once, so block 0's entry keeps 916 free bytes after the update took 1036.
-made('raced', '(k int4 PRIMARY KEY, v text)',
-	$rows, "UPDATE % SET v = repeat('y', 1000) WHERE k = 1");
+# VACUUM takes its find's horizon after its fold (bugs row 104), so the rows
+# and the first update commit between the two, their takes and the version the
+# update ends unfolded but past the horizon. The table is the fork's own and
+# the VACUUM the command, whose PROC_IN_VACUUM keeps its snapshot out of the
+# prune's horizon, as in production.
+$node->safe_psql('postgres',
+	'CREATE TABLE raced (k int4 PRIMARY KEY, v text) USING heap');
 my $vacuumer = $node->background_psql('postgres');
 $vacuumer->query_safe('SELECT injection_points_set_local()');
 $vacuumer->query_safe(
+	"SELECT injection_points_attach('doltgres-vacuum-folded', 'wait')");
+$vacuumer->query_safe(
 	"SELECT injection_points_attach('doltgres-vacuum-found', 'wait')");
 $vacuumer->query_until(qr/start/,
-	"\\echo start\n" . written('raced', 'vacuum') . ";\n");
+	"\\echo start\nVACUUM raced;\n");
+$node->wait_for_event('client backend', 'doltgres-vacuum-folded');
+$node->safe_psql('postgres', $rows =~ s/%/raced/gr);
+$node->safe_psql('postgres',
+	"UPDATE raced SET v = repeat('y', 1000) WHERE k = 1");
+$node->safe_psql('postgres',
+	"SELECT injection_points_detach('doltgres-vacuum-folded'); SELECT injection_points_wakeup('doltgres-vacuum-folded')"
+);
 $node->wait_for_event('client backend', 'doltgres-vacuum-found');
 $node->safe_psql('postgres',
-	written('raced', "UPDATE % SET v = repeat('z', 1000) WHERE k = 3"));
+	"UPDATE raced SET v = repeat('z', 1000) WHERE k = 3");
 $node->safe_psql('postgres',
 	"SELECT injection_points_detach('doltgres-vacuum-found')");
 $node->safe_psql('postgres',
@@ -779,15 +805,15 @@ sub horizons
 	return [ map { /$pattern/ ? $1 : $_ } split /\n/, $records ];
 }
 
-# folded_on waits until a standby's own fold of a fork table has installed the
-# base its primary's fold made, so the free it replays next finds the fold's
-# point reached and does its take-outs at once.
+# folded_on waits until a standby has replayed every record its primary has
+# inserted, a VACUUM's free that no commit flushed included, and its own fold
+# of a fork table has installed the base its primary's fold made.
 sub folded_on
 {
 	my ($standby, $table) = @_;
 	my $sizes = $node->safe_psql('postgres',
 		"SELECT doltgres_test_base_sizes('$table')");
-	$node->wait_for_replay_catchup($standby);
+	$node->wait_for_catchup($standby, 'replay', $node->lsn('insert'));
 	$standby->poll_query_until('postgres',
 		"SELECT doltgres_test_base_sizes('$table')", $sizes)
 	  or die "the standby's fold of $table installed no base";
@@ -1205,8 +1231,6 @@ my $feed = sub {
 			  . 'DELETE FROM % WHERE k = 2')
 		  . '; SELECT pg_current_xact_id(); COMMIT');
 	my $ender = $lines[-1] % 2**32;
-	$node->safe_psql('postgres', "SELECT doltgres_test_fold('$table')")
-	  if $fork;
 	$node->safe_psql('postgres', written($table, 'vacuum'));
 	$node->safe_psql('postgres',
 		written($table, "INSERT INTO % VALUES (3, 'c')"));
@@ -1218,10 +1242,6 @@ my $feed = sub {
 	$node->poll_query_until('postgres',
 		"SELECT coalesce(backend_xmin::text::bigint > $ender, true) FROM pg_stat_replication WHERE application_name = 'fed_standby'"
 	) or die "the standby's feedback didn't pass the deleter";
-	# The fold VACUUM is to run before its free (PLAN item 2's Freeing, the
-	# fold's piece), where heap's VACUUM prunes.
-	$node->safe_psql('postgres', "SELECT doltgres_test_fold('$table')")
-	  if $fork;
 	$node->safe_psql('postgres', written($table, 'vacuum'));
 	$node->safe_psql('postgres',
 		written($table, "INSERT INTO % VALUES (4, 'd')"));
@@ -1384,54 +1404,60 @@ is( $bounded->safe_psql(
 );
 $bounded->stop;
 
-# Bugs row 289: a standby whose own fold hasn't reached its primary's fold's
-# point when it replays a free defers the free's take-outs to the read past
-# that point's record, which its fold does once installed. A standby made now
+# Bugs row 289's interleaving: a standby whose own fold hasn't reached its
+# primary's fold's point when it replays a free pushes the free's take-outs at
+# the record's end at once, which a fold at the primary's fold's point leaves
+# alone and a fold past the record applies (bugs row 557). A standby made now
 # holds its fold launcher at doltgres-fold-launch while the primary folds an
-# update and frees the row's old version: the version is still held after the
-# free's replay, and once the launcher goes on, the standby's fold reads past
-# the point and takes it out.
-$node->backup('deferred_backup');
-my $deferred = PostgreSQL::Test::Cluster->new('deferred_standby');
-$deferred->init_from_backup($node, 'deferred_backup', has_streaming => 1);
-$deferred->start;
-$node->safe_psql('postgres', 'CREATE TABLE deferred (k int4, v text)');
+# update and frees the row's old version: the version is taken out at the
+# free's replay, and once the launcher goes on, the standby folds at that
+# point and at a later fold's to its primary's roots.
+$node->backup('lagging_backup');
+my $lagging = PostgreSQL::Test::Cluster->new('lagging_standby');
+$lagging->init_from_backup($node, 'lagging_backup', has_streaming => 1);
+$lagging->start;
+$node->safe_psql('postgres', 'CREATE TABLE lagging (k int4, v text)');
 $node->safe_psql('postgres',
-	written('deferred', "INSERT INTO % VALUES (1, 'a'), (2, 'b')"));
+	written('lagging', "INSERT INTO % VALUES (1, 'a'), (2, 'b')"));
 $node->safe_psql('postgres',
-	written('deferred', "UPDATE % SET v = 'z' WHERE k = 1"));
-$node->wait_for_replay_catchup($deferred);
-$deferred->safe_psql('postgres',
+	written('lagging', "UPDATE % SET v = 'z' WHERE k = 1"));
+$node->wait_for_replay_catchup($lagging);
+$lagging->safe_psql('postgres',
 	"SELECT injection_points_attach('doltgres-fold-launch', 'wait')");
-ok( $deferred->poll_query_until(
+ok( $lagging->poll_query_until(
 		'postgres',
 		"SELECT count(*) = 1 FROM pg_stat_activity WHERE wait_event = 'doltgres-fold-launch'"
 	),
 	"a standby's fold launcher waits at its injection point");
-$node->safe_psql('postgres', "SELECT doltgres_test_fold('deferred')");
-$node->safe_psql('postgres', written('deferred', 'vacuum'));
-$node->wait_for_replay_catchup($deferred);
-is( $deferred->safe_psql(
-		'postgres', "SELECT doltgres_test_held('deferred', '(0,1)')"),
-	't',
-	"a standby whose fold hasn't reached its primary's fold's point still holds the freed row version after the free's replay"
+$node->safe_psql('postgres', "SELECT doltgres_test_fold('lagging')");
+$node->safe_psql('postgres', written('lagging', 'vacuum'));
+$node->wait_for_catchup($lagging, 'replay', $node->lsn('insert'));
+is( $lagging->safe_psql(
+		'postgres', "SELECT doltgres_test_held('lagging', '(0,1)')"),
+	'f',
+	"a standby whose fold hasn't reached its primary's fold's point takes the freed row version out at the free's replay"
 );
-$deferred->safe_psql('postgres',
+$lagging->safe_psql('postgres',
 	"SELECT injection_points_detach('doltgres-fold-launch'); SELECT injection_points_wakeup('doltgres-fold-launch')"
 );
-ok( $deferred->poll_query_until(
-		'postgres', "SELECT doltgres_test_held('deferred', '(0,1)')", 'f'),
-	"a standby's fold past its primary's fold's point does the take-outs the free's replay deferred"
+eval { folded_on($lagging, 'lagging') };
+$node->safe_psql('postgres',
+	written('lagging', "INSERT INTO % VALUES (3, 'c')"));
+$node->safe_psql('postgres', "SELECT doltgres_test_fold('lagging')");
+eval { folded_on($lagging, 'lagging') };
+unlike(
+	PostgreSQL::Test::Utils::slurp_file($lagging->logfile),
+	qr/does not match its primary/,
+	"the standby's folds at its primary's fold's point and past the free reach its primary's roots"
 );
-is( $deferred->safe_psql('postgres', reading('deferred', 1)),
-	$node->safe_psql('postgres', reading('deferred', 1)),
-	"the standby's rows agree with the primary's after its fold reads past the deferred free"
-);
-$deferred->stop;
+is( $lagging->safe_psql('postgres', reading('lagging', 1)),
+	$node->safe_psql('postgres', reading('lagging', 1)),
+	"and the standby's rows agree with the primary's");
+$lagging->stop;
 
 # Bugs row 294: a fork VACUUM running when a row's delete commits, held here
-# at its look at the block of its own table, whose rows are unfolded, keeps
-# every fold below the delete, since its snapshot may still read the row, so
+# after its own table's fold and before its find (bugs row 104), keeps every
+# fold below the delete, since its snapshot may still read the row, so
 # the fold applies nothing and VACUUM frees nothing; once the VACUUM ends, the
 # next fold drops the row and VACUUM frees its tuple id, logging the deleter
 # as its horizon. The fold launcher is held through the case, so no fold
@@ -1453,11 +1479,11 @@ for my $table ('vacuuming', 'held_by')
 $node->safe_psql('postgres', "SELECT doltgres_test_fold('held_by')");
 my $vacuuming = $node->background_psql('postgres', on_error_stop => 0);
 $vacuuming->query_safe(
-	"SELECT injection_points_set_local(); SELECT injection_points_attach('doltgres-vacuum-found', 'wait')"
+	"SELECT injection_points_set_local(); SELECT injection_points_attach('doltgres-vacuum-folded', 'wait')"
 );
 $vacuuming->query_until(qr/vacuuming/,
 	"\\echo vacuuming\n" . written('vacuuming', 'vacuum') . ";\n");
-$node->wait_for_event('client backend', 'doltgres-vacuum-found');
+$node->wait_for_event('client backend', 'doltgres-vacuum-folded');
 my $deleter = (
 	split /\n/,
 	$node->safe_psql(
@@ -1475,7 +1501,7 @@ is( $held_fold . ' / ' . join(',', @{ horizons('held_by', $from) }),
 	"a VACUUM running when a delete commits keeps the fold below the delete, so VACUUM frees nothing"
 );
 $node->safe_psql('postgres',
-	"SELECT injection_points_detach('doltgres-vacuum-found'); SELECT injection_points_wakeup('doltgres-vacuum-found')"
+	"SELECT injection_points_detach('doltgres-vacuum-folded'); SELECT injection_points_wakeup('doltgres-vacuum-folded')"
 );
 $vacuuming->query_safe('SELECT 1');
 $vacuuming->quit;
@@ -1492,6 +1518,543 @@ is( $freed_fold . ' / '
 );
 $node->safe_psql('postgres',
 	"SELECT injection_points_detach('doltgres-fold-launch'); SELECT injection_points_wakeup('doltgres-fold-launch')"
+);
+
+# Bugs row 545: PRevPF 7's R1 with a fold between the prune's marker and its
+# removal, which drops the dead version the marker claims: VACUUM still
+# leaves the tuple id, whose prune's transaction runs, the bytes come back
+# once, and a later VACUUM frees the offset alone.
+made('claimed_folded', '(k int4 PRIMARY KEY, v text)',
+	$rows, "UPDATE % SET v = repeat('y', 1000) WHERE k = 1");
+my $folded_pruner = $node->background_psql('postgres');
+$folded_pruner->query_safe('SET client_min_messages = warning');
+$folded_pruner->query_safe('SELECT injection_points_set_local()');
+$folded_pruner->query_safe(
+	"SELECT injection_points_attach('doltgres-prune-marked', 'wait')");
+$folded_pruner->query_until(
+	qr/start/,
+	"\\echo start\n"
+	  . written('claimed_folded',
+		"UPDATE % SET v = repeat('z', 1000) WHERE k = 3")
+	  . ";\n");
+$node->wait_for_event('client backend', 'doltgres-prune-marked');
+$node->safe_psql('postgres', "SELECT doltgres_test_fold('claimed_folded')");
+$node->safe_psql('postgres', written('claimed_folded', 'vacuum'));
+unlike(
+	$node->safe_psql(
+		'postgres', "SELECT doltgres_test_free_space('claimed_folded', 0)"),
+	qr/\{1,/,
+	"a VACUUM after a fold during the prune leaves the claimed tuple id taken"
+);
+$node->safe_psql(
+	'postgres',
+	written(
+		'claimed_folded', "UPDATE % SET v = repeat('w', 1000) WHERE k = 4"));
+$node->safe_psql('postgres',
+	"SELECT injection_points_wakeup('doltgres-prune-marked')");
+$folded_pruner->query_safe(
+	"SELECT injection_points_detach('doltgres-prune-marked')");
+$folded_pruner->quit;
+is( $node->safe_psql(
+		'postgres', "SELECT doltgres_test_fold('claimed_folded')"),
+	't',
+	"the fold after the prune's commit applies the marker the fold during it kept"
+);
+is( step(
+		"SELECT doltgres_test_standing('claimed_folded', 'SELECT ctid::text FROM claimed_folded WHERE k IN (3, 4) ORDER BY k')"
+	),
+	"(2,2)\n(0,8)",
+	"after the fold the bytes still came back once");
+$node->safe_psql('postgres', written('claimed_folded', 'vacuum'));
+like(
+	$node->safe_psql(
+		'postgres', "SELECT doltgres_test_free_space('claimed_folded', 0)"),
+	qr/\{1,/,
+	'a later VACUUM frees the offset alone after the fold');
+
+# Bugs row 545: a prune that fails at its marker inside a savepoint leaves the
+# marker with no removal (a cancel can't reach it there, the prune holding
+# interrupts), and the marker names the top-level transaction, which the
+# savepoint's abort leaves running; after a fold drops the dead version,
+# VACUUM leaves the tuple id while that transaction runs and frees it once it
+# ends.
+made('claimed_failed', '(k int4 PRIMARY KEY, v text)',
+	$rows, "UPDATE % SET v = repeat('y', 1000) WHERE k = 1");
+my $failed = $node->background_psql('postgres', on_error_stop => 0);
+$failed->query_safe('SET client_min_messages = warning');
+$failed->query_safe('SELECT injection_points_set_local()');
+$failed->query_safe(
+	"SELECT injection_points_attach('doltgres-prune-marked', 'error')");
+$failed->query_safe('BEGIN; SAVEPOINT failing');
+$failed->query(
+	written(
+		'claimed_failed', "UPDATE % SET v = repeat('z', 1000) WHERE k = 3"));
+$node->safe_psql('postgres', "SELECT doltgres_test_fold('claimed_failed')");
+$node->safe_psql('postgres', written('claimed_failed', 'vacuum'));
+unlike(
+	$node->safe_psql(
+		'postgres', "SELECT doltgres_test_free_space('claimed_failed', 0)"),
+	qr/\{1,/,
+	"VACUUM leaves a failed prune's claimed tuple id while its transaction runs"
+);
+$failed->query('ROLLBACK');
+$failed->quit;
+$node->safe_psql('postgres', written('claimed_failed', 'vacuum'));
+like(
+	$node->safe_psql(
+		'postgres', "SELECT doltgres_test_free_space('claimed_failed', 0)"),
+	qr/\{1,/,
+	"and frees it once the transaction ends");
+# Bugs row 104: VACUUM folds the table before its free, where heap's VACUUM
+# prunes, so a plain DELETE and a VACUUM give the next insert the freed tuple
+# id, as heap's twin's do.
+made(
+	'plain_delete',
+	'(k int4, v text)',
+	"INSERT INTO % VALUES (1, 'a'), (2, 'b')",
+	'DELETE FROM % WHERE k = 2',
+	'vacuum',
+	"INSERT INTO % VALUES (3, 'c')");
+is( $node->safe_psql('postgres', reading('plain_delete', 1)),
+	$node->safe_psql('postgres', reading('heap_plain_delete', 1)),
+	"a plain DELETE and a VACUUM give the next insert the freed tuple id, as heap's twin's do"
+);
+
+# Bugs row 545: a crash while a prune waits after its marker leaves its
+# pruner with no outcome, which recovery answers aborted, so the fold after
+# the restart applies the replayed marker, and the block's entry and rows
+# equal those of the same prune whose statement fails at its marker and rolls
+# back: the bytes come back once, and VACUUM frees the offset alone.
+made('crashed_prune', '(k int4 PRIMARY KEY, v text)',
+	$rows, "UPDATE % SET v = repeat('y', 1000) WHERE k = 1");
+made('failed_prune', '(k int4 PRIMARY KEY, v text)',
+	$rows, "UPDATE % SET v = repeat('y', 1000) WHERE k = 1");
+my $failing = $node->background_psql('postgres', on_error_stop => 0);
+$failing->query_safe('SET client_min_messages = warning');
+$failing->query_safe('SELECT injection_points_set_local()');
+$failing->query_safe(
+	"SELECT injection_points_attach('doltgres-prune-marked', 'error')");
+$failing->query(
+	written('failed_prune', "UPDATE % SET v = repeat('z', 1000) WHERE k = 3")
+);
+$failing->quit;
+my $crashing = $node->background_psql('postgres');
+$crashing->query_safe('SET client_min_messages = warning');
+$crashing->query_safe('SELECT injection_points_set_local()');
+$crashing->query_safe(
+	"SELECT injection_points_attach('doltgres-prune-marked', 'wait')");
+$crashing->query_until(
+	qr/start/,
+	"\\echo start\n"
+	  . written('crashed_prune',
+		"UPDATE % SET v = repeat('z', 1000) WHERE k = 3")
+	  . ";\n");
+$node->wait_for_event('client backend', 'doltgres-prune-marked');
+$node->safe_psql('postgres', 'CREATE TABLE prune_flush ()');
+$node->stop('immediate');
+eval { $crashing->quit };
+
+$node->start;
+for my $table ('crashed_prune', 'failed_prune')
+{
+	$node->safe_psql('postgres', "SELECT doltgres_test_fold('$table')");
+	$node->safe_psql('postgres', written($table, 'vacuum'));
+}
+is( $node->safe_psql(
+		'postgres', "SELECT doltgres_test_free_space('crashed_prune', 0)"),
+	$node->safe_psql(
+		'postgres', "SELECT doltgres_test_free_space('failed_prune', 0)"),
+	"after a crash during a prune the fold applies its marker, and the block's entry equals a failed prune's"
+);
+like(
+	$node->safe_psql(
+		'postgres', "SELECT doltgres_test_free_space('crashed_prune', 0)"),
+	qr/\{1,/,
+	'and VACUUM frees the offset alone after the crash');
+is( step(
+		"SELECT doltgres_test_standing('crashed_prune', 'SELECT k, ctid::text FROM crashed_prune ORDER BY k')"
+	),
+	step(
+		"SELECT doltgres_test_standing('failed_prune', 'SELECT k, ctid::text FROM failed_prune ORDER BY k')"
+	),
+	"the crashed prune's rows and ctids equal the failed prune's");
+
+# Bugs row 545: a standby that folds itself, holding none of its primary's
+# packs, decides a prune's marker as its primary's fold logged it: kept while
+# the pruner's transaction stays open after its update, and applied at the
+# fold after its commit, with the standby's entry and rows equal to its
+# primary's.
+$node->backup('pruned_backup');
+my $pruned_standby = PostgreSQL::Test::Cluster->new('pruned_standby');
+$pruned_standby->init_from_backup($node, 'pruned_backup', has_streaming => 1);
+$pruned_standby->start;
+made('standby_prune', '(k int4 PRIMARY KEY, v text)',
+	$rows, "UPDATE % SET v = repeat('y', 1000) WHERE k = 1");
+my $standby_pruner = $node->background_psql('postgres');
+$standby_pruner->query_safe('SET client_min_messages = warning');
+$standby_pruner->query_safe('BEGIN');
+$standby_pruner->query_safe(
+	written(
+		'standby_prune', "UPDATE % SET v = repeat('z', 1000) WHERE k = 3"));
+$node->safe_psql('postgres', "SELECT doltgres_test_fold('standby_prune')");
+folded_on($pruned_standby, 'standby_prune');
+is( $pruned_standby->safe_psql(
+		'postgres', "SELECT doltgres_test_free_space('standby_prune', 0)"),
+	$node->safe_psql(
+		'postgres', "SELECT doltgres_test_free_space('standby_prune', 0)"),
+	"a standby's fold while a pruner's transaction runs keeps its marker as its primary's did"
+);
+$standby_pruner->query_safe('COMMIT');
+$standby_pruner->quit;
+$node->safe_psql('postgres', "SELECT doltgres_test_fold('standby_prune')");
+folded_on($pruned_standby, 'standby_prune');
+is( $pruned_standby->safe_psql(
+		'postgres', "SELECT doltgres_test_free_space('standby_prune', 0)"),
+	$node->safe_psql(
+		'postgres', "SELECT doltgres_test_free_space('standby_prune', 0)"),
+	"a standby's fold after the pruner's commit applies its marker as its primary's did"
+);
+is( $pruned_standby->safe_psql(
+		'postgres',
+		"SELECT doltgres_test_standing('standby_prune', 'SELECT k, ctid::text FROM standby_prune ORDER BY k')"
+	),
+	$node->safe_psql(
+		'postgres',
+		"SELECT doltgres_test_standing('standby_prune', 'SELECT k, ctid::text FROM standby_prune ORDER BY k')"
+	),
+	"and the standby's rows and ctids equal its primary's");
+$pruned_standby->stop;
+
+# Bugs row 545: a checkpoint whose redo point lies between a fold's statuses
+# records and its base record, which logs a committed pruner as ended, waits
+# for the fold's drop before it saves (bugs row 432), so recovery after a crash
+# replays the base record without the statuses records over a delta the drop
+# already left: the block's entry and rows after the next fold and VACUUM
+# equal those of the same prune folded with no crash, the marker's bytes back
+# once.
+made(
+	'emptied_prune',
+	'(k int4 PRIMARY KEY, v text)',
+	$rows,
+	"UPDATE % SET v = repeat('y', 1000) WHERE k = 1",
+	"UPDATE % SET v = repeat('z', 1000) WHERE k = 3");
+made(
+	'unemptied_prune',
+	'(k int4 PRIMARY KEY, v text)',
+	$rows,
+	"UPDATE % SET v = repeat('y', 1000) WHERE k = 1",
+	"UPDATE % SET v = repeat('z', 1000) WHERE k = 3");
+$node->safe_psql('postgres', "SELECT doltgres_test_fold('unemptied_prune')");
+my $emptying = $node->background_psql('postgres', on_error_stop => 0);
+$emptying->query_safe('SET client_min_messages = warning');
+$emptying->query_safe('SELECT injection_points_set_local()');
+$emptying->query_safe(
+	"SELECT injection_points_attach('doltgres-fold-statuses-logged', 'wait')"
+);
+$emptying->query_until(qr/start/,
+	"\\echo start\nSELECT doltgres_test_fold('emptied_prune');\n");
+$node->wait_for_event('client backend', 'doltgres-fold-statuses-logged');
+my $statuses_end =
+  $node->safe_psql('postgres', 'SELECT pg_current_wal_insert_lsn()');
+my $checkpointing = $node->background_psql('postgres');
+$checkpointing->query_until(qr/start/, "\\echo start\nCHECKPOINT;\n");
+$node->wait_for_event('checkpointer', 'CheckpointDelayStart');
+$node->safe_psql('postgres',
+	"SELECT injection_points_wakeup('doltgres-fold-statuses-logged')");
+$node->poll_query_until('postgres',
+	"SELECT count(*) = 0 FROM pg_stat_activity WHERE query IN ('CHECKPOINT;', 'SELECT doltgres_test_fold(''emptied_prune'');') AND state = 'active'"
+) or die 'the fold or the checkpoint never finished';
+$emptying->quit;
+$checkpointing->quit;
+is( $node->safe_psql(
+		'postgres',
+		"SELECT redo_lsn >= '$statuses_end' AND redo_lsn < (SELECT min(start_lsn) FROM pg_get_wal_records_info('$statuses_end', pg_current_wal_flush_lsn()) WHERE record_type = 'BaseAdvanced' AND description ~ ('/' || pg_relation_filenode('emptied_prune') || '\\M')) FROM pg_control_checkpoint()"
+	),
+	't',
+	"the checkpoint's redo point lies between the fold's statuses records and its base record"
+);
+$node->stop('immediate');
+
+$node->start;
+for my $table ('emptied_prune', 'unemptied_prune')
+{
+	$node->safe_psql('postgres', "SELECT doltgres_test_fold('$table')");
+	$node->safe_psql('postgres', written($table, 'vacuum'));
+}
+is( $node->safe_psql(
+		'postgres', "SELECT doltgres_test_free_space('emptied_prune', 0)"),
+	$node->safe_psql(
+		'postgres', "SELECT doltgres_test_free_space('unemptied_prune', 0)"),
+	"after a crash past that checkpoint the block's entry equals a fold's with no crash"
+);
+is( step(
+		"SELECT doltgres_test_standing('emptied_prune', 'SELECT k, ctid::text FROM emptied_prune ORDER BY k')"
+	),
+	step(
+		"SELECT doltgres_test_standing('unemptied_prune', 'SELECT k, ctid::text FROM unemptied_prune ORDER BY k')"
+	),
+	"and its rows and ctids equal theirs");
+
+# Bugs row 545: a standby holding a fold point its own fold hasn't reached
+# keeps every restartpoint from passing where that point's statuses records
+# start, so a restart replays them and its fold logs the same pruners ended:
+# its fold launcher held, the primary's fold paused between its statuses
+# records and its base record, a WAL switch and a checkpoint there, a
+# restartpoint and a restart on the standby, and its fold reaching the point
+# leaves its entry and rows equal to its primary's.
+$node->backup('reached_backup');
+my $reached_standby = PostgreSQL::Test::Cluster->new('reached_standby');
+$reached_standby->init_from_backup($node, 'reached_backup',
+	has_streaming => 1);
+$reached_standby->start;
+made(
+	'reached_prune',
+	'(k int4 PRIMARY KEY, v text)',
+	$rows,
+	"UPDATE % SET v = repeat('y', 1000) WHERE k = 1",
+	"UPDATE % SET v = repeat('z', 1000) WHERE k = 3");
+$node->wait_for_replay_catchup($reached_standby);
+$reached_standby->safe_psql('postgres',
+	"SELECT injection_points_attach('doltgres-fold-launch', 'wait')");
+$reached_standby->poll_query_until('postgres',
+	"SELECT count(*) = 1 FROM pg_stat_activity WHERE wait_event = 'doltgres-fold-launch'"
+) or die "the standby's fold launcher never waited";
+my $reaching = $node->background_psql('postgres', on_error_stop => 0);
+$reaching->query_safe('SET client_min_messages = warning');
+$reaching->query_safe('SELECT injection_points_set_local()');
+$reaching->query_safe(
+	"SELECT injection_points_attach('doltgres-fold-statuses-logged', 'wait')"
+);
+$reaching->query_until(qr/start/,
+	"\\echo start\nSELECT doltgres_test_fold('reached_prune');\n");
+$node->wait_for_event('client backend', 'doltgres-fold-statuses-logged');
+$node->safe_psql('postgres', 'SELECT pg_switch_wal()');
+my $switching = $node->background_psql('postgres');
+$switching->query_until(qr/start/, "\\echo start\nCHECKPOINT;\n");
+$node->wait_for_event('checkpointer', 'CheckpointDelayStart');
+$node->safe_psql('postgres',
+	"SELECT injection_points_wakeup('doltgres-fold-statuses-logged')");
+$node->poll_query_until('postgres',
+	"SELECT count(*) = 0 FROM pg_stat_activity WHERE query IN ('CHECKPOINT;', 'SELECT doltgres_test_fold(''reached_prune'');') AND state = 'active'"
+) or die 'the fold or the checkpoint never finished';
+$reaching->quit;
+$switching->quit;
+$node->wait_for_replay_catchup($reached_standby);
+$reached_standby->safe_psql('postgres', 'CHECKPOINT');
+$reached_standby->stop('immediate');
+$reached_standby->start;
+eval { folded_on($reached_standby, 'reached_prune') };
+unlike(
+	PostgreSQL::Test::Utils::slurp_file($reached_standby->logfile),
+	qr/does not match its primary|from the WAL/,
+	"a standby restarted from a restartpoint after a fold's statuses records reaches the fold's point"
+);
+is( $reached_standby->safe_psql(
+		'postgres', "SELECT doltgres_test_free_space('reached_prune', 0)"),
+	$node->safe_psql(
+		'postgres', "SELECT doltgres_test_free_space('reached_prune', 0)"),
+	"and its block's entry equals its primary's");
+is( $reached_standby->safe_psql(
+		'postgres',
+		"SELECT doltgres_test_standing('reached_prune', 'SELECT k, ctid::text FROM reached_prune ORDER BY k')"
+	),
+	$node->safe_psql(
+		'postgres',
+		"SELECT doltgres_test_standing('reached_prune', 'SELECT k, ctid::text FROM reached_prune ORDER BY k')"
+	),
+	"and its rows and ctids equal its primary's");
+$reached_standby->stop('immediate');
+
+# Bugs row 557: a fold on the primary while a prune is held after its marker,
+# before the prune's take-out of the dead version in the same window, meets
+# the take-out on a standby at the same record, so the standby that folds
+# itself reaches its primary's roots at that fold and at the fold after the
+# pruner's commit.
+$node->backup('marked_backup');
+my $marked_standby = PostgreSQL::Test::Cluster->new('marked_standby');
+$marked_standby->init_from_backup($node, 'marked_backup', has_streaming => 1);
+$marked_standby->start;
+made('marked_prune', '(k int4 PRIMARY KEY, v text)',
+	$rows, "UPDATE % SET v = repeat('y', 1000) WHERE k = 1");
+my $marked_pruner = $node->background_psql('postgres');
+$marked_pruner->query_safe('SET client_min_messages = warning');
+$marked_pruner->query_safe('SELECT injection_points_set_local()');
+$marked_pruner->query_safe(
+	"SELECT injection_points_attach('doltgres-prune-marked', 'wait')");
+$marked_pruner->query_until(
+	qr/start/,
+	"\\echo start\n"
+	  . written('marked_prune',
+		"UPDATE % SET v = repeat('z', 1000) WHERE k = 3")
+	  . ";\n");
+$node->wait_for_event('client backend', 'doltgres-prune-marked');
+$node->safe_psql('postgres', "SELECT doltgres_test_fold('marked_prune')");
+eval { folded_on($marked_standby, 'marked_prune') };
+unlike(
+	PostgreSQL::Test::Utils::slurp_file($marked_standby->logfile),
+	qr/does not match its primary/,
+	"a standby's fold during a prune held at its marker reaches its primary's roots"
+);
+is( $marked_standby->safe_psql(
+		'postgres', "SELECT doltgres_test_free_space('marked_prune', 0)"),
+	$node->safe_psql(
+		'postgres', "SELECT doltgres_test_free_space('marked_prune', 0)"),
+	"and its block's entry equals its primary's");
+$node->safe_psql('postgres',
+	"SELECT injection_points_wakeup('doltgres-prune-marked')");
+$marked_pruner->query_safe(
+	"SELECT injection_points_detach('doltgres-prune-marked')");
+$marked_pruner->quit;
+$node->safe_psql('postgres', "SELECT doltgres_test_fold('marked_prune')");
+folded_on($marked_standby, 'marked_prune');
+is( $marked_standby->safe_psql(
+		'postgres', "SELECT doltgres_test_free_space('marked_prune', 0)"),
+	$node->safe_psql(
+		'postgres', "SELECT doltgres_test_free_space('marked_prune', 0)"),
+	"a standby's fold after the pruner's commit applies its take-out as its primary's did"
+);
+is( $marked_standby->safe_psql(
+		'postgres',
+		"SELECT doltgres_test_standing('marked_prune', 'SELECT k, ctid::text FROM marked_prune ORDER BY k')"
+	),
+	$node->safe_psql(
+		'postgres',
+		"SELECT doltgres_test_standing('marked_prune', 'SELECT k, ctid::text FROM marked_prune ORDER BY k')"
+	),
+	"and the standby's rows and ctids equal its primary's");
+$marked_standby->stop;
+
+# Bugs row 557: a fold after a prune sets the version the prune took out
+# aside, so it never goes pending with its heap bytes, and VACUUM after the
+# fold frees that tuple id alone: block 0 has 1952 free bytes, the 916 the
+# second update left and its old row's 1036, with offsets 1 and 3 free, as
+# before take-outs; the prune's 1036 bytes come back once.
+made(
+	'marked_twin',
+	'(k int4 PRIMARY KEY, v text)',
+	$rows,
+	"UPDATE % SET v = repeat('y', 1000) WHERE k = 1",
+	"UPDATE % SET v = repeat('z', 1000) WHERE k = 3");
+$node->safe_psql('postgres', "SELECT doltgres_test_fold('marked_twin')");
+$node->safe_psql('postgres', written('marked_twin', 'vacuum'));
+like(
+	$node->safe_psql(
+		'postgres', "SELECT doltgres_test_free_space('marked_twin', 0)"),
+	qr/^1952 \{1,3,9,/,
+	"a fold after a prune leaves its taken-out version's bytes to the prune, so VACUUM frees the tuple id alone"
+);
+
+# Bugs row 557: a prune that fails at its marker inside a savepoint keeps the
+# take-out its window pushed with the marker, as the standby's replay of its
+# record pushes it, so before any fold both servers read the dead tuple id
+# taken out, and a standby that folds itself reaches its primary's roots at
+# the fold while the transaction runs and at the fold after it ends.
+$node->backup('failed_backup');
+my $failed_standby = PostgreSQL::Test::Cluster->new('failed_standby');
+$failed_standby->init_from_backup($node, 'failed_backup', has_streaming => 1);
+$failed_standby->start;
+made('failed_marked', '(k int4 PRIMARY KEY, v text)',
+	$rows, "UPDATE % SET v = repeat('y', 1000) WHERE k = 1");
+my $failer = $node->background_psql('postgres', on_error_stop => 0);
+$failer->query_safe('SET client_min_messages = warning');
+$failer->query_safe('SELECT injection_points_set_local()');
+$failer->query_safe(
+	"SELECT injection_points_attach('doltgres-prune-marked', 'error')");
+$failer->query_safe('BEGIN; SAVEPOINT failing');
+$failer->query(
+	written(
+		'failed_marked', "UPDATE % SET v = repeat('z', 1000) WHERE k = 3"));
+$node->wait_for_catchup($failed_standby, 'replay', $node->lsn('insert'));
+
+for my $server ($node, $failed_standby)
+{
+	is( $server->safe_psql(
+			'postgres', "SELECT doltgres_test_held('failed_marked', '(0,1)')"
+		),
+		'f',
+		'the '
+		  . $server->name
+		  . " reads a failed prune's dead tuple id taken out before any fold"
+	);
+}
+$node->safe_psql('postgres', "SELECT doltgres_test_fold('failed_marked')");
+eval { folded_on($failed_standby, 'failed_marked') };
+unlike(
+	PostgreSQL::Test::Utils::slurp_file($failed_standby->logfile),
+	qr/does not match its primary/,
+	"a standby's fold while a failed prune's transaction runs reaches its primary's roots"
+);
+is( $failed_standby->safe_psql(
+		'postgres', "SELECT doltgres_test_free_space('failed_marked', 0)"),
+	$node->safe_psql(
+		'postgres', "SELECT doltgres_test_free_space('failed_marked', 0)"),
+	"and its block's entry equals its primary's");
+$failer->query('ROLLBACK');
+$failer->quit;
+$node->safe_psql('postgres', written('failed_marked', 'vacuum'));
+$node->safe_psql('postgres', "SELECT doltgres_test_fold('failed_marked')");
+folded_on($failed_standby, 'failed_marked');
+is( $failed_standby->safe_psql(
+		'postgres', "SELECT doltgres_test_free_space('failed_marked', 0)"),
+	$node->safe_psql(
+		'postgres', "SELECT doltgres_test_free_space('failed_marked', 0)"),
+	"a standby's fold after the transaction ends and VACUUM frees the tuple id equals its primary's"
+);
+is( $failed_standby->safe_psql(
+		'postgres',
+		"SELECT doltgres_test_standing('failed_marked', 'SELECT k, ctid::text FROM failed_marked ORDER BY k')"
+	),
+	$node->safe_psql(
+		'postgres',
+		"SELECT doltgres_test_standing('failed_marked', 'SELECT k, ctid::text FROM failed_marked ORDER BY k')"
+	),
+	"and the standby's rows and ctids equal its primary's");
+$failed_standby->stop;
+
+# Bugs row 564: a fold inside a prune's window, between its marker and its
+# take-out, pends the dead tuple id from its ended row and applies the marker,
+# whose prune gave the dead version's bytes back: VACUUM frees the tuple id
+# with no bytes and takes its row's out-of-line value down once, so the block
+# and the TOAST relation read as with no fold inside the window.
+my %freed;
+for my $table ('freed_inside', 'freed_after')
+{
+	made(
+		$table,
+		'(k int4 PRIMARY KEY, v text, t text)',
+		'ALTER TABLE % ALTER COLUMN t SET STORAGE EXTERNAL',
+		"INSERT INTO % SELECT k, repeat('x', 1000), repeat('t', 3000) FROM generate_series(1, 14) k",
+		"UPDATE % SET v = repeat('y', 1000), t = repeat('u', 3000) WHERE k = 1"
+	);
+	my $pruner = $node->background_psql('postgres');
+	$pruner->query_safe('SET client_min_messages = warning');
+	$pruner->query_safe('SELECT injection_points_set_local()');
+	$pruner->query_safe(
+		"SELECT injection_points_attach('doltgres-prune-marked', 'wait')");
+	$pruner->query_until(qr/start/,
+			"\\echo start\n"
+		  . written($table, "UPDATE % SET v = repeat('z', 1000) WHERE k = 3")
+		  . ";\n");
+	$node->wait_for_event('client backend', 'doltgres-prune-marked');
+	$node->safe_psql('postgres', "SELECT doltgres_test_fold('$table')")
+	  if $table eq 'freed_inside';
+	$node->safe_psql('postgres',
+		"SELECT injection_points_wakeup('doltgres-prune-marked')");
+	$pruner->query_safe(
+		"SELECT injection_points_detach('doltgres-prune-marked')");
+	$pruner->quit;
+	$node->safe_psql('postgres', "SELECT doltgres_test_fold('$table')");
+	$node->safe_psql('postgres', written($table, 'vacuum'));
+	my $toast = $node->safe_psql('postgres',
+		"SELECT reltoastrelid::regclass FROM pg_class WHERE relname = '$table'"
+	);
+	$freed{$table} = $node->safe_psql(
+		'postgres', qq{
+SELECT doltgres_test_free_space('$table', 0);
+SELECT split_part(doltgres_test_totals('$toast'), ' ', 2)});
+}
+is($freed{freed_inside}, $freed{freed_after},
+	"a fold inside a prune's window leaves VACUUM giving the dead version's bytes back and its value down once"
 );
 
 done_testing();

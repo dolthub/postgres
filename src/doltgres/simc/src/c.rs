@@ -493,6 +493,7 @@ pub(crate) fn wal_kind(kind: ffi::HostWalKind) -> WalKind {
         ffi::HostWalKind_HOST_WAL_KIND_DATABASE_CHANGE => WalKind::DatabaseChange,
         ffi::HostWalKind_HOST_WAL_KIND_CARRY_UNLISTED => WalKind::CarryUnlisted,
         ffi::HostWalKind_HOST_WAL_KIND_FOLD_STATUSES => WalKind::FoldStatuses,
+        ffi::HostWalKind_HOST_WAL_KIND_TIDS_TRUNCATED => WalKind::TidsTruncated,
         other => panic!("internal error: the simulation's host has no WAL record kind {other}"),
     }
 }

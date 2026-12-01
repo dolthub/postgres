@@ -66,7 +66,7 @@ foreach my $locks (100, 300)
 		"SELECT doltgres_test_states($repository, $count + 1)");
 	like(
 		$stderr,
-		qr/every storage state record is in use/,
+		qr/out of shared memory/,
 		"one state more than the relation locks is the pool's error");
 	$node->stop;
 }

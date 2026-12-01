@@ -898,12 +898,26 @@ impl Host for SimHost {
         Ok(())
     }
 
-    fn next_fork_record(&self, _: &MayRaise, from: Lsn, kinds: u32) -> Result<Option<host::ForkRecord>, Error> {
+    fn next_fork_record(
+        &self,
+        _: &MayRaise,
+        from: Lsn,
+        kinds: u32,
+        upto: Lsn,
+        _: u32,
+    ) -> Result<Option<host::ForkRecord>, Error> {
         crate::run::yield_point();
+        let start = |body: &Vec<u8>, end: Lsn| {
+            end - RECORD_HEADER - u64::try_from(body.len()).expect("a record's body fits a position")
+        };
         let logged = LOGGED.lock().unwrap_or_else(PoisonError::into_inner);
-        let found =
-            logged.iter().filter(|&&(kind, _, end)| end > from && kinds & 1 << kind != 0).min_by_key(|record| record.2);
-        Ok(found.map(|(kind, body, end)| (*kind, *end, body.clone())))
+        let found = logged
+            .iter()
+            .filter(|(kind, body, end)| {
+                *end > from && kinds & 1 << kind != 0 && (upto == 0 || start(body, *end) < upto)
+            })
+            .min_by_key(|record| record.2);
+        Ok(found.map(|(kind, body, end)| (*kind, *end, body.clone(), start(body, *end))))
     }
 
     fn delay_checkpoints(&self, _: &MayRaise, pauses: &[&'static CStr]) -> Result<(), Error> {
@@ -1684,5 +1698,22 @@ mod tests {
         assert!(host::pause!(io, c"doltgres-sim-unloaded").is_err_and(|error| error.sqlstate() == b"XX000"));
         window.finish();
         assert!(host::pause!(io, c"doltgres-sim-unloaded").is_ok());
+    }
+
+    /// A read of the fork's records up to a position finds only those that start before it, each with its start, as a
+    /// start's replay of a database's records from its behind record reads them (bugs row 549).
+    #[test]
+    fn a_bounded_read_of_the_fork_records_stops_at_its_position_and_gives_each_start() {
+        let mut test_io = io();
+        let io = &mut *test_io;
+        let kind = WalKind::RepositoryCreated;
+        let first = host::wal_insert(io, kind, b"first").unwrap();
+        let second = host::wal_insert(io, kind, b"second").unwrap();
+        let start = second - RECORD_HEADER - 6;
+        let found = host::next_fork_record(io, first, u32::MAX, 0, 0).unwrap();
+        assert_eq!(found, Some((kind.value(), second, b"second".to_vec(), start)));
+        assert_eq!(host::next_fork_record(io, first, u32::MAX, start, 1).unwrap(), None);
+        let bounded = host::next_fork_record(io, first, u32::MAX, start + 1, 1).unwrap();
+        assert_eq!(bounded.map(|record| record.3), Some(start));
     }
 }

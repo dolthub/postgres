@@ -130,6 +130,7 @@ txn_roots_step_drop(txn_roots_frame_0_t *frame)
 	}
 	if (frame->hold_live)
 	{
+		host_delta_Hold_held(&frame->hold);
 		frame->hold_live = false;
 		host_delta_Hold_drop(&frame->hold);
 	}
@@ -218,6 +219,7 @@ txn_roots_named(txn_roots_frame_0_t *frame, const uint8 *bytes, size_t bytes_len
 /* txn_roots_row_versions adds the addresses each of a row key's versions names. */
 static bool
 txn_roots_row_versions(txn_roots_frame_0_t *frame, const StdVec *versions, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	for (size_t k = 0; k < versions->len; k++)
 	{
@@ -259,6 +261,8 @@ txn_roots_rows_each(void *captures, HostIoIo *io, const uint8 *key, size_t key_l
 	if (!host_delta_hold(io, &frame->hold, error))
 		return false;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	if (!txn_memtable_table_versions(io, &frame->hold, host_shared_Held_record(&frame->held), key, key_len,
 									 &frame->versions, error))
 		return false;
@@ -272,6 +276,7 @@ txn_roots_rows_each(void *captures, HostIoIo *io, const uint8 *key, size_t key_l
 /* txn_roots_value_versions adds the blob root each of a value map key's versions' entry names. */
 static bool
 txn_roots_value_versions(txn_roots_frame_0_t *frame, const StdVec *versions, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	for (size_t k = 0; k < versions->len; k++)
 	{
@@ -307,6 +312,8 @@ txn_roots_values_each(void *captures, HostIoIo *io, const uint8 *key, size_t key
 	if (!host_delta_hold(io, &frame->hold, error))
 		return false;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	if (!txn_memtable_map_versions(&TXN_MEMTABLE_MAP_VALUES_TREE_OPS, io, &frame->hold,
 								   host_shared_Held_record(&frame->held), std_u32_from_be_bytes(key), &frame->versions,
 								   error))
@@ -332,6 +339,8 @@ txn_roots_state_spills(txn_roots_frame_0_t *frame, TxnRunsKind kind)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return false;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	for (;;)
 	{
 		bool		some;
@@ -486,6 +495,8 @@ txn_roots_chunk_spills(txn_roots_frame_0_t *frame)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return false;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	for (;;)
 	{
 		bool		some;
@@ -776,6 +787,7 @@ txn_roots_wal_changed(txn_roots_wal_frame_0_t *frame, const uint8 *body, size_t 
 		case TXN_MEMTABLE_OP_UPDATE_ROW:
 			put = &frame->change.op.u.update_row.f1;
 			break;
+		case TXN_MEMTABLE_OP_TAKE_OUT:
 		default:
 			put = NULL;
 			break;
@@ -871,7 +883,7 @@ txn_roots_wal_body_0(void *frame_)
 		uint8		kind;
 		bool		read;
 
-		if (!host_next_fork_record(doors, frame->wal->position, kinds, received, &frame->record_live, &frame->record,
+		if (!host_next_fork_record(doors, frame->wal->position, kinds, received, 0, 0, &frame->record_live, &frame->record,
 								   frame->error))
 			return;
 		if (!frame->record_live)

@@ -18,8 +18,8 @@
 # A tree holds the Rust workspace when it holds Cargo.toml; one without it, the C port's form, builds the C
 # libraries, the server, and the C tests' modules.
 doltgres_rust = fs.exists('Cargo.toml')
-doltgres_c_sources = files('doltgres/disk_space.c', 'doltgres/in_progress.c', 'doltgres/kept_wal.c',
-  'doltgres/locale_ctype.c')
+doltgres_c_sources = files('doltgres/boot_settings.c', 'doltgres/disk_space.c', 'doltgres/in_progress.c',
+  'doltgres/kept_wal.c', 'doltgres/locale_ctype.c')
 if doltgres_rust
   doltgres_cargo = files('cargo.pl')
 

@@ -58,6 +58,13 @@ typedef enum TxnStatusOutcomeTag
 	 * transaction commits.
 	 */
 	TXN_STATUS_OUTCOME_PENDING_IN,
+
+	/*
+	 * Aborted, at the end of the transaction's abort record, kept while a
+	 * free space map spill of the transaction counts on the entry (bugs row
+	 * 484).
+	 */
+	TXN_STATUS_OUTCOME_ABORTED,
 } TxnStatusOutcomeTag;
 
 /* TxnStatusOutcome is Outcome: what an entry's outcome word says of its xid. */
@@ -68,6 +75,7 @@ typedef struct TxnStatusOutcome
 	{
 		HostLsn		committed;
 		uint32		pending_in;
+		HostLsn		aborted;
 	}			u;
 } TxnStatusOutcome;
 
@@ -134,16 +142,21 @@ extern bool txn_status_Roomed_PartialEq_eq(const TxnStatusRoomed *self, const Tx
 extern bool txn_status_Roomed_Debug_fmt(const void *value, StdFormatter *f);
 extern bool txn_status_key(HostXid xid, uint64 *result);
 extern bool txn_status_lookup(HostIoIo *io, HostXid xid, bool *has_result, TxnStatusEntry *result, HostError *error);
+extern bool txn_status_oldest(HostIoIo *io, bool *has_result, uint64 *result, HostError *error);
 extern bool txn_status_take(HostIoIo *io, HostXid xid, TxnStatusOutcome outcome, TxnStatusRoomed *result_0,
 							bool *result_1, HostError *error);
 extern bool txn_status_counted(HostIoTakesShort io, const HostDeltaHold *hold, TxnStatusRoomed roomed,
-							   uint64 amount, HostError *error);
+							   uint64 amount, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_status_settled(HostIoIo *io, HostXid xid, TxnStatusOutcome from, TxnStatusOutcome to, bool *result,
 							   HostError *error);
 extern bool txn_status_remove(HostIoIo *io, HostXid xid, bool *result, HostError *error);
 extern bool txn_status_add(HostIoIo *io, HostXid xid, uint64 amount, bool *has_result, uint64 *result,
 						   HostError *error);
 extern void txn_status_registered(const HostSharedListed *listed, HostXid xid, HostLsn end);
+extern void txn_status_aborted_registered(const HostSharedListed *listed, HostXid xid, HostLsn end);
+extern void txn_status_prepared_aborted(const HostSharedListed *listed, HostLsn end);
+extern bool txn_status_redo_aborted(HostIoIo *io, HostXid xid, HostLsn end, HostError *error);
 extern void txn_status_prepared_registered(const HostSharedListed *listed, HostLsn end);
 extern bool txn_status_roomed(HostIoIo *io, HostXid top, TxnStatusRoomed *result, HostError *error);
 extern bool txn_status_prepared_committing(HostIoIo *io, HostXid xid, HostError *error);
@@ -156,6 +169,7 @@ extern bool txn_status_lowered(HostIoIo *io, HostLsn position, HostLsn *result, 
 extern bool txn_status_Commit_PartialEq_eq(const TxnStatusCommit *self, const TxnStatusCommit *other);
 extern bool txn_status_Commit_Debug_fmt(const void *value, StdFormatter *f);
 extern bool txn_status_committed(HostIoIo *io, HostXid xid, TxnStatusCommit *result, HostError *error);
+extern bool txn_status_aborted_at(HostIoIo *io, HostXid xid, TxnStatusCommit *result, HostError *error);
 
 #ifdef DOLTGRES_TEST_TXN
 extern void test_txn_status_tests_a_prepared_commit_points_its_entry_at_the_committer_and_registers(void);
@@ -174,6 +188,8 @@ extern void test_txn_status_tests_an_xids_word_is_no_empty_places(void);
 extern void test_txn_status_tests_a_lookup_probes_every_place_and_neighbours_start_apart(void);
 extern void test_txn_status_tests_a_table_is_crowded_at_three_quarters(void);
 extern void test_txn_status_tests_a_key_whose_slot_isnt_stored_yet_leaves_its_slot_as_it_was(void);
+extern void test_txn_status_tests_an_aborts_end_reaches_its_entry_on_a_primary_and_a_standby_alike(void);
+extern void test_txn_status_tests_a_growth_makes_room_for_the_aborted_entries_it_keeps(void);
 #endif
 
 #endif							/* DOLTGRES_TXN_STATUS_H */

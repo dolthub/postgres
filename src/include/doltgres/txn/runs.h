@@ -103,11 +103,17 @@ typedef enum TxnRunsTailTag
 	TXN_RUNS_TAIL_INDEX,
 } TxnRunsTailTag;
 
-/* TxnRunsTail is Tail: what a run's header holds past its redo point, a free space run's counter or an entries run's table and index. */
+/*
+ * TxnRunsTail is Tail: what a run's header holds past its redo point, a free
+ * space run's counter and the end of the last VACUUM truncation the counter
+ * holds while no fold applied it, else zero (bugs row 590), or an entries
+ * run's table and index.
+ */
 typedef struct TxnRunsTail
 {
 	TxnRunsTailTag tag;
 	uint64		counter;
+	HostLsn		truncated;
 	uint32		table;
 	uint32		index;
 } TxnRunsTail;
@@ -200,40 +206,52 @@ extern bool txn_runs_Names_PartialEq_eq(const TxnRunsNames *self, const TxnRunsN
 extern void txn_runs_Index_drop(StdVec *index);
 extern void txn_runs_Chunk_drop(StdVec *chunk);
 extern void txn_runs_Decoded_drop(TxnRunsDecoded *self);
-extern bool txn_runs_decode(const uint8 *bytes, size_t bytes_len, const TxnRunsNames *names, uint64 hash,
-							TxnRunsDecoded *result, HostError *error);
-extern bool txn_runs_spill_bits(const uint8 *bytes, size_t bytes_len, uint64 *result, HostError *error);
-extern bool txn_runs_spill_filter(HostIoIo *io, const HostFile *file, uint64 len, uint64 bits, uint64 page,
-								  StdVec *result, HostError *error);
-extern bool txn_runs_spill_hash(const uint8 *bytes, size_t bytes_len, uint64 *result, HostError *error);
-extern bool txn_runs_spill_tail_hash(HostIoIo *io, const HostFile *file, uint64 len, uint64 *result,
-									 HostError *error);
-extern bool txn_runs_spill_tail_count(HostIoIo *io, const HostFile *file, uint64 len, uint64 *result,
-									  HostError *error);
-extern bool txn_runs_spill_places(HostIoIo *io, const HostFile *file, uint64 len, uint64 *index_at,
-								  uint64 *filter_at, HostError *error);
-extern bool txn_runs_spill_index(HostIoIo *io, const HostFile *file, uint64 index_at, uint64 filter_at,
-								 StdVec *result, HostError *error);
-extern bool txn_runs_spill_seek(HostIoIo *io, const HostFile *file, uint64 index_at, uint64 filter_at,
-								TxnRunsSeek seek, const uint8 *key, size_t key_len, bool *some, uint64 *start,
-								uint64 *end, HostError *error);
+extern HostError txn_runs_damaged(const char *path, size_t path_len, uint64 offset, const char *what);
+extern bool txn_runs_decode(const ChunksErrorWhere *where, const uint8 *bytes, size_t bytes_len,
+							const TxnRunsNames *names, uint64 hash, TxnRunsDecoded *result, HostError *error);
+extern bool txn_runs_spill_bits(const ChunksErrorWhere *where, const uint8 *bytes, size_t bytes_len, uint64 *result,
+								HostError *error);
+extern bool txn_runs_spill_filter(HostIoIo *io, const HostFile *file, const StdPathBuf *path, uint64 len,
+								  uint64 bits, uint64 page, StdVec *result, HostError *error);
+extern bool txn_runs_spill_hash(const ChunksErrorWhere *where, const uint8 *bytes, size_t bytes_len, uint64 *result,
+								HostError *error);
+extern bool txn_runs_spill_tail_hash(HostIoIo *io, const HostFile *file, const StdPathBuf *path, uint64 len,
+									 uint64 *result, HostError *error);
+extern bool txn_runs_spill_tail_count(HostIoIo *io, const HostFile *file, const StdPathBuf *path, uint64 len,
+									  uint64 *result, HostError *error);
+extern bool txn_runs_spill_places(HostIoIo *io, const HostFile *file, const StdPathBuf *path, uint64 len,
+								  uint64 *index_at, uint64 *filter_at, HostError *error);
+extern bool txn_runs_spill_index(HostIoIo *io, const HostFile *file, const StdPathBuf *path, uint64 index_at,
+								 uint64 filter_at, StdVec *result, HostError *error);
+extern bool txn_runs_spill_seek(HostIoIo *io, const HostFile *file, const StdPathBuf *path, uint64 index_at,
+								uint64 filter_at, TxnRunsSeek seek, const uint8 *key, size_t key_len, bool *some,
+								uint64 *start, uint64 *end, HostError *error);
 #ifdef USE_INJECTION_POINTS
 extern uint64 txn_runs_versions_checked;
 extern uint64 txn_runs_names_built;
+extern uint64 txn_runs_directories_built;
 extern uint64 txn_runs_strides_walked;
 extern uint64 txn_runs_indexes_read;
 extern uint64 txn_runs_index_pages_read;
 #endif
-extern bool txn_runs_spill_spans(HostIoIo *io, const HostFile *file, const TxnRunsNames *names, uint64 start,
-								 uint64 end, StdVec *raw, StdVec *spans, HostError *error);
-extern bool txn_runs_spill_key_at(HostIoIo *io, const HostFile *file, const TxnRunsNames *names, uint64 at,
-								  uint64 end, StdVec *raw, TxnRunsSpan *span, uint64 *next, HostError *error);
-extern bool txn_runs_spill_spanned(const TxnRunsNames *names, const uint8 *bytes, TxnRunsSpan span, StdVec *result,
-								   HostError *error);
-extern bool txn_runs_decode_tuples(const uint8 *bytes, size_t bytes_len, const TxnRunsNames *names, uint64 hash,
-								   StdVec *result, HostError *error);
-extern bool txn_runs_decode_status(const uint8 *bytes, size_t bytes_len, const TxnRunsNames *names, uint64 hash,
-								   StdVec *result, HostError *error);
+extern bool txn_runs_spill_spans(HostIoIo *io, const HostFile *file, const StdPathBuf *path,
+								 const TxnRunsNames *names, uint64 start, uint64 end, StdVec *raw, StdVec *spans,
+								 HostError *error);
+extern bool txn_runs_spill_walked(const ChunksErrorWhere *where, const TxnRunsNames *names, const uint8 *bytes,
+								  size_t bytes_len, size_t from, bool has_key, const uint8 *key, size_t key_len,
+								  StdVec *spans, size_t *to, HostError *error);
+extern bool txn_runs_spill_key_read(HostIoIo *io, const HostFile *file, const StdPathBuf *path,
+									const TxnRunsNames *names, uint64 start, uint64 end, const uint8 *key,
+									size_t key_len, StdVec *raw, StdVec *spans, size_t *to, HostError *error);
+extern bool txn_runs_spill_key_at(HostIoIo *io, const HostFile *file, const StdPathBuf *path,
+								  const TxnRunsNames *names, uint64 at, uint64 end, StdVec *raw, TxnRunsSpan *span,
+								  uint64 *next, HostError *error);
+extern bool txn_runs_spill_spanned(const ChunksErrorWhere *where, const TxnRunsNames *names, const uint8 *bytes,
+								   TxnRunsSpan span, StdVec *result, HostError *error);
+extern bool txn_runs_decode_tuples(const ChunksErrorWhere *where, const uint8 *bytes, size_t bytes_len,
+								   const TxnRunsNames *names, uint64 hash, StdVec *result, HostError *error);
+extern bool txn_runs_decode_status(const ChunksErrorWhere *where, const uint8 *bytes, size_t bytes_len,
+								   const TxnRunsNames *names, uint64 hash, StdVec *result, HostError *error);
 extern void txn_runs_directory(uint32 repository, uint32 own, HostLsn redo, StdPathBuf *result);
 extern void txn_runs_spill_name(const TxnRunsNames *names, uint32 number, StdString *result);
 extern TxnRunsWriting *txn_runs_Writing_spill(const char *dir, size_t dir_len, const TxnRunsNames *names,
@@ -271,7 +289,7 @@ extern void test_txn_runs_tests_an_index_storages_entries_spill_and_load_back_as
 extern void test_txn_runs_tests_a_checkpoint_names_a_running_spill_and_a_start_links_it_back(void);
 extern void test_txn_runs_tests_a_deferred_spill_named_again_waits_for_two_new_sightings(void);
 extern void test_txn_runs_tests_a_spills_decoder_refuses_another_writer_and_a_wrong_index(void);
-extern void test_txn_runs_tests_a_spill_key_read_keeps_its_key_and_checks_every_keys_lengths(void);
+extern void test_txn_runs_tests_a_spill_key_read_keeps_its_key_and_checks_the_frames_up_to_it(void);
 extern void test_txn_runs_tests_an_identity_spill_reads_its_pairs_and_refuses_another_writer_tuple_ids_and_heap_bytes(void);
 extern void test_txn_runs_tests_a_spills_file_reads_back_with_its_index(void);
 extern void test_txn_runs_tests_an_entries_runs_header_holds_its_table_and_index(void);
@@ -299,6 +317,11 @@ extern void test_txn_runs_tests_a_checkpoint_saves_its_runs_and_removes_the_unna
 extern void test_txn_runs_tests_a_runs_file_reads_back_as_written(void);
 extern void test_txn_runs_tests_a_runs_decoder_refuses_what_isnt_its_run(void);
 extern void test_txn_runs_tests_a_spills_paged_index_reads_whole_and_seeks_a_page_a_level(void);
+extern void test_txn_runs_tests_a_spills_key_past_a_stride_ends_its_stride_at_the_next_key(void);
+extern void test_txn_runs_tests_a_spills_stride_is_a_doltgrust_block(void);
+extern void test_txn_runs_tests_a_manifests_run_of_no_kind_names_the_manifest_and_its_offset(void);
+extern void test_txn_runs_tests_a_takes_stored_ender_is_the_oldest_xid_its_storage_names(void);
+extern void test_txn_runs_tests_a_spilled_takes_stored_ender_is_the_oldest_xid_its_storage_names(void);
 #endif
 
 #endif							/* DOLTGRES_TXN_RUNS_H */

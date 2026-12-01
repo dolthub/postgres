@@ -236,6 +236,16 @@ SELECT doltgres_test_fold('$table');
 }
 $building->wait_for_catchup($building_standby);
 my $built_rows = q{SELECT count(*), sum(length(v)) FROM %s};
+
+# ended takes a checkpoint on the primary and the standby's restartpoint after
+# it, whose write of the deltas' runs drops an aborted writer's chunk spills
+# from the manifest, since the abort writes no file (bugs rows 484 and 558).
+sub ended
+{
+	$building->safe_psql('postgres', 'CHECKPOINT');
+	$building->wait_for_catchup($building_standby);
+	$building_standby->safe_psql('postgres', 'CHECKPOINT');
+}
 my $built_spills =
   q{SELECT count(*) FROM regexp_split_to_table(coalesce(pg_read_file('pg_versioned/' || (SELECT oid FROM pg_database WHERE datname = 'postgres') || '/delta/spill/spills-chunks', true), ''), E'\\n') line WHERE split_part(line, ' ', 1) = '%s'};
 
@@ -268,12 +278,12 @@ $building->safe_psql('postgres',
 );
 $aborting->query('ROLLBACK');
 $aborting->quit;
-$building->wait_for_catchup($building_standby, 'replay',
-	$building->lsn('insert'));
+ended();
 is( $building_standby->safe_psql(
 		'postgres', sprintf($built_spills, $aborted)),
 	'0',
-	"the rewrite's abort takes its files out of the standby's manifest");
+	"the rewrite's abort takes its files out of the standby's manifest at its next restartpoint"
+);
 is( $building_standby->safe_psql(
 		'postgres', 'SELECT doltgres_test_built_nodes()'),
 	'0',
@@ -345,12 +355,12 @@ cmp_ok(
 );
 $toasting->query_safe('ROLLBACK');
 $toasting->quit;
-$building->wait_for_catchup($building_standby, 'replay',
-	$building->lsn('insert'));
+ended();
 is( $building_standby->safe_psql(
 		'postgres', sprintf($built_spills, $toasted)),
 	'0',
-	"and the transaction's abort takes them out of the standby's manifest");
+	"and the transaction's abort takes them out of the standby's manifest at its next restartpoint"
+);
 
 # The replayed abort takes the transaction's chunks still in the delta out, so
 # a later record's relief at the standby's full budget spills none of them

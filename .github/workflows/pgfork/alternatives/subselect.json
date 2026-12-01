@@ -1,0 +1,7 @@
+[
+ {
+  "before": "insert into upsert values(1, 'val') on conflict (key) do update set val = 'not seen';",
+  "table": "int4_tbl",
+  "order": "array_position(ARRAY[2147483647, 123456, -123456, 0, -2147483647], f1)"
+ }
+]

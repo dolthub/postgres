@@ -1701,7 +1701,7 @@ STD_BTREE_SPLIT_LEAF_DATA(StdBTreeHandle *self, StdBTreeLeafNode *new_node STD_B
 	}
 	*STD_BTREE_LEN_MUT(&self->node) = (uint16) self->idx;
 	*out_0 = k;
-	*out_1 = v;
+	STD_BTREE_VAL_MOVE(out_1, &v);
 }
 
 /*

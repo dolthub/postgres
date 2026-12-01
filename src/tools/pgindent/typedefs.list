@@ -528,13 +528,14 @@ ChunksAddressTestsParsed
 ChunksChunkChunk
 ChunksDeadDead
 ChunksErrorAction
-ChunksErrorActionDescribeFrame
 ChunksErrorActionTag
+ChunksErrorDamagedFrame
 ChunksErrorError
 ChunksErrorErrorTag
 ChunksErrorOwn
 ChunksErrorOwnTag
 ChunksErrorReading
+ChunksErrorWhere
 ChunksFileAppendHook
 ChunksFileAppended
 ChunksFileDamage
@@ -896,6 +897,7 @@ DefaultACLInfo
 DefineStmt
 DefnDumperPtr
 DeleteStmt
+DeltaPagePastItsKeptHoldFrame
 DependenciesParseState
 DependenciesSemanticState
 DependencyGenerator
@@ -936,10 +938,14 @@ DoltgresChangesBased
 DoltgresChangesFailed
 DoltgresChangesStop
 DoltgresChangesStopTag
+DoltgresCopyingRegion
+DoltgresCopyingSlot
 DoltgresDeletesDeleting
 DoltgresDeletesDeltid
 DoltgresDeletesGroupKey
 DoltgresDeletesLooked
+DoltgresEntriesAbortStep
+DoltgresEntriesAborting
 DoltgresEntriesBuiltTag
 DoltgresEntriesBy
 DoltgresEntriesByTag
@@ -1040,6 +1046,7 @@ DoltgresScanPicked
 DoltgresScanPickedTag
 DoltgresScanPlace
 DoltgresScanPlaceTag
+DoltgresScanRead
 DoltgresScanRebased
 DoltgresScanResolved
 DoltgresScanRow
@@ -1667,6 +1674,7 @@ HostCauseTag
 HostCommand
 HostCompared
 HostCompressDictionary
+HostCritical
 HostDecompressDictionary
 HostDelayCheckpoint
 HostDeltaBlocksDrain
@@ -1679,6 +1687,7 @@ HostDeltaDirectoryPacked
 HostDeltaDirectoryPoint
 HostDeltaFull
 HostDeltaHold
+HostDeltaHolding
 HostDeltaLeaving
 HostDeltaLent
 HostDeltaListAtTag
@@ -1700,6 +1709,7 @@ HostDeltaPageRef
 HostDeltaPageSeen
 HostDeltaPageSize
 HostDeltaPageState
+HostDeltaRecord
 HostDeltaRetireItem
 HostDeltaUnlinked
 HostDeltaWith
@@ -4376,6 +4386,7 @@ TxnFoldKeyFold
 TxnFoldNoted
 TxnFoldPaired
 TxnFoldPendingRow
+TxnFoldPoint
 TxnFoldReached
 TxnFoldReform
 TxnFoldReformOps
@@ -4477,9 +4488,11 @@ TxnMemtableTableGathered
 TxnMemtableTableKept
 TxnMemtableTableOnePage
 TxnMemtableTableOwnerOps
+TxnMemtableTablePin
 TxnMemtableTablePreparedBranchDeltas
 TxnMemtableTablePreparedState
 TxnMemtableTableRefusal
+TxnMemtableTableRemoval
 TxnMemtableTableRemoving
 TxnMemtableTableReservation
 TxnMemtableTableReserve
@@ -4541,6 +4554,7 @@ TxnRecordTestsRead
 TxnRecordTestsRuns
 TxnRecordTestsU32s
 TxnRecordTidsFreed
+TxnRecordTidsTruncated
 TxnRecordToast
 TxnRecordTree
 TxnRewriteBased
@@ -5485,6 +5499,7 @@ doltgres_entries_OptionBuilding
 doltgres_entries_OptionDescribing
 doltgres_entries_Outcome_t
 doltgres_entries_Outcomes_t
+doltgres_entries_Redone
 doltgres_entries_Run
 doltgres_entries_Scanned
 doltgres_entries_Sorted
@@ -5698,6 +5713,7 @@ doltgres_entries_startup_folds_frame_t
 doltgres_entries_toasted_frame_t
 doltgres_entries_unique_judged_frame_t
 doltgres_entries_unsorted_frame_t
+doltgres_entries_vacuum_cut_t
 doltgres_entries_warn_frame_0_t
 doltgres_entries_written_frame_t
 doltgres_identity_Pairing_t
@@ -6592,6 +6608,7 @@ std_slice_partition_point_closure_0_t
 std_slice_repeat_frame_0_t
 std_slice_to_vec_clone_frame_0_t
 std_str_TwoWaySearcher_Checked
+std_sync_tests_guarded_t
 std_vec_InPlaceDstDataSrcBufDrop_t
 std_vec_dedup_by_frame_0_t
 std_vec_dedup_eq_t
@@ -6602,6 +6619,7 @@ stemmer_module
 stmtCacheEntry
 storeInfo
 storeRes_func
+store_behind_frame_0_t
 store_collect_captured_frame_0_t
 store_collect_carried_t
 store_collect_collect_due_frame_0_t
@@ -6653,6 +6671,7 @@ store_open_startup_open_frame_0_t
 store_open_tests_line_t
 store_session_session_repo_frame_0_t
 store_session_tests_refusing_t
+store_tests_dropping_t
 stream_stop_callback
 string
 substitute_actual_parameters_context
@@ -6976,6 +6995,7 @@ txn_fold_folded_logging_t
 txn_fold_folded_rows_frame_t
 txn_fold_held_pairing_t
 txn_fold_in_order_frame_t
+txn_fold_oldest_spilled_t
 txn_fold_pended_closure_0_captures_t
 txn_fold_pended_closure_0_frame_t
 txn_fold_pended_frame_t
@@ -6997,6 +7017,8 @@ txn_fold_unbuilt_closure_0_captures_t
 txn_fold_unspaced_frame_t
 txn_fold_valued_frame_t
 txn_fold_valued_sizes_frame_t
+txn_fold_walk_frame_t
+txn_fold_walk_t
 txn_fold_whole_closure_0_frame_t
 txn_fold_whole_frame_t
 txn_fold_whole_logging_t
@@ -7126,6 +7148,7 @@ txn_memtable_split_split_frame_0_t
 txn_memtable_table_DroppedPage_t
 txn_memtable_table_GatheredPages
 txn_memtable_table_Pruning_t
+txn_memtable_table_Took
 txn_memtable_table_abandoned_frame_0_t
 txn_memtable_table_alone_t
 txn_memtable_table_chained_frame_0_t
@@ -7151,6 +7174,7 @@ txn_memtable_table_pushed_t
 txn_memtable_table_range_starts_frame_0_t
 txn_memtable_table_readied_frame_0_t
 txn_memtable_table_removed_frame_0_t
+txn_memtable_table_removing_frame_0_t
 txn_memtable_table_retired_frame_0_t
 txn_memtable_table_shared_frame_0_t
 txn_memtable_table_tests_abandoner_t
@@ -7160,6 +7184,7 @@ txn_memtable_table_tests_exiter_frame_0_t
 txn_memtable_table_tests_exiter_t
 txn_memtable_table_tests_first_insert_t
 txn_memtable_table_tests_firsts_frame_0_t
+txn_memtable_table_tests_grouped_t
 txn_memtable_table_tests_half_t
 txn_memtable_table_tests_handed_t
 txn_memtable_table_tests_handing_t
@@ -7183,6 +7208,7 @@ txn_memtable_table_tests_search_case_t
 txn_memtable_table_tests_walker_t
 txn_memtable_table_tests_windowed_frame_0_t
 txn_memtable_table_tests_written_frame_0_t
+txn_memtable_table_tidy_frame_0_t
 txn_memtable_table_unlisted_frame_0_t
 txn_memtable_table_versions_read_t
 txn_memtable_table_walk_t
@@ -7361,6 +7387,7 @@ txn_state_crash_cut_t
 txn_state_deferring_frame_0_t
 txn_state_due_frame_0_t
 txn_state_emptied_frame_0_t
+txn_state_ended_marked_t
 txn_state_find_frame_0_t
 txn_state_founded_frame_0_t
 txn_state_gather_frame_0_t
@@ -7401,12 +7428,16 @@ txn_status_entered_frame_t
 txn_status_grow_frame_t
 txn_status_linked_frame_t
 txn_status_lowered_frame_t
+txn_status_oldest_frame_t
 txn_status_remove_frame_t
 txn_status_take_frame_t
 txn_vacuum_BlockStep_t
+txn_vacuum_CutStep_t
 txn_vacuum_Read_t
 txn_vacuum_TupleU64Bool_t
 txn_vacuum_block_frame_t
+txn_vacuum_cut_closure_0_captures_t
+txn_vacuum_cut_closure_0_frame_t
 txn_vacuum_freed_frame_t
 txn_vacuum_given_closure_2_captures_t
 txn_vacuum_given_closure_2_frame_t

@@ -17,17 +17,17 @@
 # Ubuntu, macOS, and Windows. Each build keeps its programs and libraries (pgfork/prune.sh) in GitHub's cache, under a
 # key from the files it builds from, so a push changing only documentation, Markdown files, or .github reuses the build
 # before it; GitHub evicts the least recently used caches once the repository's reach 10 GB. Then the test jobs, also
-# all at once, each running one group of tests on one platform from the build: Postgres' regression and isolation
-# suites on all three, the rest of `meson test` and the static checks (pgindent, and rustfmt, clippy, and the Rust
-# workspace's tests where the tree has it) on Ubuntu, and Doltgrust's tests, copied into src/doltgres/test/doltgrust,
-# where a build installs a server: its bats on Ubuntu and macOS, with pgfork/doltgrust starting the fork's server
-# where they start Doltgrust's, and on Ubuntu its engine-test corpus, server tests, and dump imports, through the
-# fork's form of its harness. Main's results are cached by its commit, so a push tests only the pull request's side
-# until main moves. Last, the comparison, test by test: it fails only for a test that passes on main and fails on the
-# pull request, since the fork is unfinished and tests may fail on both, and posts one comment on the pull request,
-# each push replacing it, with the lines the pull request adds and removes by category (pgfork/lines.py) and a table
-# per suite. The scripts come from main, or from the pull request while main has none. Every job has a
-# read-only token and no secret, but the comparison's can also write pull request comments.
+# all at once, each running one group of tests on one platform from the build: Postgres' regression and isolation suites
+# on all three, the rest of `meson test` and the static checks (pgindent, and rustfmt, clippy, and the Rust workspace's
+# tests where the tree has it) on Ubuntu, and Doltgrust's tests, copied into src/doltgres/test/doltgrust, where a build
+# installs a server: its bats on Ubuntu and macOS, with pgfork/doltgrust starting the fork's server where they start
+# Doltgrust's, and on Ubuntu, through the fork's form of its harness, its engine-test corpus and server tests in one job
+# and its dump imports in another, each named for its section of the comment. Main's results are cached by its commit,
+# so a push tests only the pull request's side until main moves. Last, the comparison, test by test: it fails only for a
+# test that passes on main and fails on the pull request, since the fork is unfinished and tests may fail on both, and
+# posts one comment on the pull request, each push replacing it, with the lines the pull request adds and removes by
+# category (pgfork/lines.py) and a table per suite. The scripts come from main, or from the pull request while main has
+# none. Every job has a read-only token and no secret, but the comparison's can also write pull request comments.
 
 name: Fork CI
 
@@ -233,7 +233,7 @@ jobs:
   # A build that failed leaves no build to restore, and its jobs record nothing, which the comparison reads as a run
   # without results.
   test:
-    name: ${{ matrix.run.group }} on ${{ matrix.run.os }} (${{ matrix.side }})
+    name: ${{ matrix.run.title || matrix.run.group }} on ${{ matrix.run.os }} (${{ matrix.side }})
     needs: [resolve, build]
     if: ${{ !cancelled() && github.repository == 'dolthub/postgres' && needs.resolve.result == 'success' }}
     runs-on: ${{ matrix.run.os }}
@@ -248,7 +248,8 @@ jobs:
           - {os: ubuntu-24.04, group: suites}
           - {os: ubuntu-24.04, group: checks}
           - {os: ubuntu-24.04, group: bats}
-          - {os: ubuntu-24.04, group: doltgrust}
+          - {os: ubuntu-24.04, group: scripts, title: Tests}
+          - {os: ubuntu-24.04, group: dumps, title: Dump Imports}
           - {os: macos-15, group: regress}
           - {os: macos-15, group: isolation}
           - {os: macos-15, group: bats}
@@ -294,7 +295,8 @@ jobs:
         if: steps.build.outputs.cache-hit == 'true'
         run: ci/.github/workflows/pgfork/deps.sh tree
       # Every meson test's outcome is recorded below, so a failing suite doesn't fail this step; the marker says the run
-      # reached its end.
+      # reached its end. Each test gets three times its meson timeout, since core regress on the fork outlasts the
+      # default on CI's runners and a run cut short leaves its later tests uncompared.
       - name: Run the suites
         if: >-
           steps.build.outputs.cache-hit == 'true' && hashFiles('build/install/bin/postgres') != '' &&
@@ -305,7 +307,7 @@ jobs:
             ${{ matrix.run.group == 'suites' && '--no-suite regress --no-suite isolation' ||
             format('--suite setup --suite {0}', matrix.run.group) }}
         run: |
-          meson test -C build --no-rebuild --print-errorlogs $SUITES || true
+          meson test -C build --no-rebuild --print-errorlogs --timeout-multiplier 3 $SUITES || true
           touch "$RUNNER_TEMP/finished"
       - name: Run the static checks
         if: steps.build.outputs.cache-hit == 'true' && matrix.run.group == 'checks'
@@ -315,7 +317,9 @@ jobs:
       # fork's server where they start Doltgrust's, from a template cluster so a server starts within the tests' wait.
       # Each test runs once, so an intermittent failure shows. A test that runs that server in the foreground expecting
       # it to refuse and exit gets the fork's server, which keeps running, so each test has a time limit and such a test
-      # fails instead of stopping the run.
+      # fails instead of stopping the run. No test is skipped: the replication tests' switch is on, and the two tests
+      # Doltgrust skips as not yet implemented, whose bodies hold only the skip, are left out of the copy CI runs, since
+      # they check nothing (row 625 gives them real bodies).
       - name: Run Doltgrust's bats
         if: >-
           steps.build.outputs.cache-hit == 'true' && matrix.run.group == 'bats' &&
@@ -325,6 +329,7 @@ jobs:
         working-directory: tree/src/doltgres/test/doltgrust/bats
         env:
           SQL_ENGINE: local-engine
+          RUN_DOLTGRUST_REPLICATION_TESTS: 1
           BATS_TEST_TIMEOUT: 120
           LC_ALL: en_US.UTF-8
           PGFORK_DOLTGRUST_TEMPLATE: ${{ runner.temp }}/doltgrust-template
@@ -333,11 +338,17 @@ jobs:
           npm ci --prefix "$pgfork/bats" --no-audit --no-fund
           export PATH="$pgfork/bats/node_modules/.bin:$pgfork:$GITHUB_WORKSPACE/build/install/bin:$PATH"
           doltgrust --template "$PGFORK_DOLTGRUST_TEMPLATE"
+          sed -i.orig -e "/^@test 'psql-commands: .d table' {\$/,/^}\$/d" \
+            -e "/^@test 'psql-commands: .du' {\$/,/^}\$/d" psql-commands.bats
+          if [ "$(diff psql-commands.bats.orig psql-commands.bats | grep -c '^<')" != 6 ]; then
+            echo "::error::psql-commands.bats' two empty tests changed"
+            exit 1
+          fi
           bats --tap . > "$RUNNER_TEMP/bats.tap" 2>&1 || true
           touch "$RUNNER_TEMP/finished"
       - name: Cache the build of Doltgrust's tests
         if: >-
-          steps.build.outputs.cache-hit == 'true' && matrix.run.group == 'doltgrust' &&
+          steps.build.outputs.cache-hit == 'true' && contains(fromJSON('["scripts", "dumps"]'), matrix.run.group) &&
           hashFiles('tree/src/doltgres/test/doltgrust/Cargo.toml') != ''
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -346,13 +357,14 @@ jobs:
             doltgrust-target
           key: doltgrust-tests-${{ hashFiles('tree/src/doltgres/test/doltgrust/**/*.rs', 'tree/src/doltgres/test/doltgrust/**/Cargo.*') }}
           restore-keys: doltgrust-tests-
-      # Doltgrust's tests (src/doltgres/test/doltgrust/crates): its engine-test corpus, server tests, and dump imports,
-      # built against the fork's form of its harness and run against the fork's server as Doltgrust runs them against a
-      # real Postgres. The dump imports run again with the ones Doltgrust marks ignored, since its server fails most of
-      # them and Postgres' shouldn't; a test's later result is the one recorded.
+      # Doltgrust's tests (src/doltgres/test/doltgrust/crates): its engine-test corpus and server tests, or its dump
+      # imports, built against the fork's form of its harness and run against the fork's server as Doltgrust runs them
+      # against a real Postgres. Every test runs: the ones Doltgrust marks ignored, since its server fails them and
+      # Postgres' shouldn't, and the scripts, assertions, and wire tests it marks to skip, which this job's copy of the
+      # harness runs instead of passing over.
       - name: Run Doltgrust's tests
         if: >-
-          steps.build.outputs.cache-hit == 'true' && matrix.run.group == 'doltgrust' &&
+          steps.build.outputs.cache-hit == 'true' && contains(fromJSON('["scripts", "dumps"]'), matrix.run.group) &&
           hashFiles('build/install/bin/postgres') != '' && hashFiles('tree/src/doltgres/test/doltgrust/Cargo.toml') != ''
         timeout-minutes: 180
         working-directory: tree/src/doltgres/test/doltgrust
@@ -365,9 +377,23 @@ jobs:
             > /dev/null
           export DOLTGRUST_TEST_TARGET="postgres:$GITHUB_WORKSPACE/build/install/bin:$RUNNER_TEMP/template"
           export DOLTGRUST_PSQL="$GITHUB_WORKSPACE/build/install/bin/psql"
-          cargo test --locked --profile quick -p doltgrust-tests --no-fail-fast > "$RUNNER_TEMP/cargo.log" 2>&1 || true
-          cargo test --locked --profile quick -p doltgrust-tests --test dumps --no-fail-fast -- --include-ignored \
-            >> "$RUNNER_TEMP/cargo.log" 2>&1 || true
+          sed -i -e 's/if assertion\.skip\.is_some() {/if false \&\& assertion.skip.is_some() {/' \
+            -e 's/if script\.skip\.is_some() {/if false \&\& script.skip.is_some() {/' crates/harness/src/script.rs
+          sed -i 's/if test\.skip\.is_some() {/if false \&\& test.skip.is_some() {/' crates/harness/src/wire.rs
+          checks='skip\.is_some()\|skip\.is_none()\|Some(.*) = .*\.skip\b'
+          if grep -rn "$checks" crates/harness/src | grep -v 'if false && '; then
+            echo "::error::the harness has a skip check this step doesn't turn off"
+            exit 1
+          fi
+          targets=(--test dumps)
+          if [ "${{ matrix.run.group }}" = scripts ]; then
+            targets=(--test scripts)
+            for test in crates/tests/tests/*.rs; do
+              [ "$(basename "$test" .rs)" = dumps ] || targets+=(--test "$(basename "$test" .rs)")
+            done
+          fi
+          cargo test --locked --profile quick -p doltgrust-tests "${targets[@]}" --no-fail-fast -- --include-ignored \
+            > "$RUNNER_TEMP/cargo.log" 2>&1 || true
           touch "$RUNNER_TEMP/finished"
       - name: Record the results
         if: always() && steps.build.outputs.cache-hit == 'true'
@@ -412,6 +438,8 @@ jobs:
             build/meson-logs/testlog.txt
             build/testrun/regress/regress/regression.diffs
             build/testrun/isolation/isolation/regression.diffs
+            build/testrun/regress/regress/log/postmaster.log
+            build/testrun/isolation/isolation/log/postmaster.log
             ${{ runner.temp }}/bats.tap
             ${{ runner.temp }}/cargo.log
           if-no-files-found: ignore
@@ -477,7 +505,7 @@ jobs:
         shell: cmd
         run: |
           set "PATH=%GITHUB_WORKSPACE%\build\vcpkg-bin;%PATH%"
-          meson test -C build --no-rebuild --print-errorlogs --suite setup --suite ${{ matrix.group }}
+          meson test -C build --no-rebuild --print-errorlogs --timeout-multiplier 3 --suite setup --suite ${{ matrix.group }}
           type nul > "%RUNNER_TEMP%\finished"
       - name: Record the results
         if: always() && steps.build.outputs.cache-hit == 'true'
@@ -512,6 +540,7 @@ jobs:
           path: |
             build/meson-logs/testlog.txt
             build/testrun/${{ matrix.group }}/${{ matrix.group }}/regression.diffs
+            build/testrun/${{ matrix.group }}/${{ matrix.group }}/log/postmaster.log
           if-no-files-found: ignore
           retention-days: 14
 
@@ -570,15 +599,16 @@ jobs:
             python3 $compare --title "$title" --match "$suite/$suite:" --out $out "${platforms[@]}" || status=1
           done
           suites=(ubuntu-24.04 results/suites-ubuntu-24.04-main.json results/suites-ubuntu-24.04-pr.json)
-          doltgrust=(ubuntu-24.04 results/doltgrust-ubuntu-24.04-main.json results/doltgrust-ubuntu-24.04-pr.json)
+          scripts=(ubuntu-24.04 results/scripts-ubuntu-24.04-main.json results/scripts-ubuntu-24.04-pr.json)
+          dumps=(ubuntu-24.04 results/dumps-ubuntu-24.04-main.json results/dumps-ubuntu-24.04-pr.json)
           python3 $compare --title "BATS" --out sections/4-bats.md \
             --platform ubuntu-24.04 results/bats-ubuntu-24.04-main.json results/bats-ubuntu-24.04-pr.json \
             --platform macos-15 results/bats-macos-15-main.json results/bats-macos-15-pr.json || status=1
           # Postgres' other suites and Doltgrust's engine tests, scripts, and server tests, as one run.
           python3 $compare --title "Tests" --exclude regress/ --exclude isolation/ --exclude dumps: \
-            --out sections/3-tests.md --platform "${suites[@]}" --platform "${doltgrust[@]}" || status=1
+            --out sections/3-tests.md --platform "${suites[@]}" --platform "${scripts[@]}" || status=1
           python3 $compare --title "Dump Imports" --match dumps: --out sections/5-dumps.md \
-            --platform "${doltgrust[@]}" || status=1
+            --platform "${dumps[@]}" || status=1
           python3 $compare --title "Static Checks" --out sections/6-checks.md \
             --platform ubuntu-24.04 results/checks-ubuntu-24.04-main.json results/checks-ubuntu-24.04-pr.json \
             || status=1

@@ -591,7 +591,11 @@ is(chunk_listed('chunked', $wide_xid),
 	"the chunk spill leaves the manifest once the fold applied every version of its transaction"
 );
 
-# An aborted transaction's chunk spill leaves the manifest at its abort.
+# An aborted transaction's chunk spill leaves the manifest at the next fold
+# that installs a base, whose end of the repository's chunks drops an aborted
+# writer's files, since the abort writes no file (bugs row 484). The case folds
+# a table of its own, since a checkpoint asks the fold launcher for folds,
+# whose worker could fold the next case's tables before that case does.
 $node->safe_psql(
 	'postgres', q{
 CREATE TABLE source_aborted (v text);
@@ -608,8 +612,14 @@ cmp_ok(chunk_files('postgres', $aborted_xid), '>', 0,
 	"a running transaction's chunk spill files are there");
 $aborter->query_safe('ROLLBACK');
 $aborter->quit;
+$node->safe_psql(
+	'postgres', q{
+CREATE TABLE aborted_ended (v int4);
+INSERT INTO aborted_ended VALUES (1);
+SELECT doltgres_test_fold('aborted_ended');
+});
 is(chunk_listed('postgres', $aborted_xid),
-	'0', "an aborted transaction's chunk spill leaves the manifest at its abort");
+	'0', "an aborted transaction's chunk spill leaves the manifest at the next fold");
 is(counted('aborted_out'), '0', "the aborted transaction's rows are gone");
 
 # Two transactions write the same out-of-line value: the second, while the
@@ -974,8 +984,9 @@ $many->stop;
 # a row of 200 bytes into each of 1,200 tables, passing a spill's threshold,
 # and completes;
 # then two such transactions at once, over tables of their own, both complete,
-# and the delta's used bytes are back at their start once both have ended and
-# their tables folded.
+# and the delta's used bytes are back at their reading after the first
+# transaction's tables were folded once both have ended and their tables
+# folded.
 my $small = PostgreSQL::Test::Cluster->new('small');
 $small->init;
 $small->append_conf('postgresql.conf',
@@ -986,13 +997,41 @@ $small->safe_psql('postgres', 'CREATE EXTENSION doltgres_test');
 is(tables($small, 'created', 1000, 1000),
 	'', 'one transaction making 1,000 tables past the minimum slots completes');
 tables($small, $_, 1200, 1200) for 'spilled', 'first', 'second';
-my $used = 'SELECT doltgres_test_delta(0, 0, 0)';
-my $start = $small->safe_psql('postgres', $used);
+
+# used returns the bytes the delta holds after a free pass that left no
+# retirement unfreed, once one does, so a reader's epoch covering a retirement
+# doesn't count it (bugs row 567); it fails naming the bytes used when a
+# retirement stays unfreed past the default timeout.
+sub used
+{
+	my ($node) = @_;
+
+	foreach (1 .. 10 * $PostgreSQL::Test::Utils::timeout_default)
+	{
+		my $used =
+		  $node->safe_psql('postgres',
+			'SELECT doltgres_test_delta(23, 0, 0)');
+		return $used if $used >= 0;
+		select(undef, undef, undef, 0.1);
+	}
+	die 'a retirement stayed unfreed past the timeout, with '
+	  . $node->safe_psql('postgres', 'SELECT doltgres_test_delta(0, 0, 0)')
+	  . ' bytes used';
+}
 my ($one_code, $one_out, $one_err) = $small->psql('postgres',
 	"SET statement_timeout = '600s'; " . written('spilled', 1200, 200));
 is($one_code . $one_err, '0',
 	'one transaction spilling more storages than the budget holds in minimum slots completes'
 );
+
+# The baseline is the delta's used bytes once the one transaction's tables are
+# folded: its pressure on the delta has reclaimed the pages the creates left,
+# as the two transactions' pressure would, so the reading after those two and
+# their folds comes back to it exactly unless they leaked (bugs row 567).
+$small->safe_psql('postgres',
+	"SELECT count(doltgres_test_fold(oid::regclass)) FROM pg_class WHERE relkind = 'r' AND relname LIKE 'spilled\\_%'"
+);
+my $start = used($small);
 my @sessions;
 for my $prefix ('first', 'second')
 {
@@ -1017,8 +1056,9 @@ is( $small->safe_psql(
 $small->safe_psql('postgres',
 	"SELECT count(doltgres_test_fold(oid::regclass)) FROM pg_class WHERE relkind = 'r' AND (relname LIKE 'spilled\\_%' OR relname LIKE 'first\\_%' OR relname LIKE 'second\\_%')"
 );
-is($small->safe_psql('postgres', $used),
-	$start, "the delta's used bytes are back at their start once both ended and folded");
+is(used($small), $start,
+	"the delta's used bytes are back at their baseline once both ended and folded"
+);
 $small->stop;
 
 # Bugs row 286: a helper spilling an idle transaction's versions pauses after

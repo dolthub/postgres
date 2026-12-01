@@ -233,8 +233,8 @@ is(free_slots($node), '0', 'a full pool has no free slot');
 	"\\set VERBOSITY verbose\nSELECT doltgres_test_shared(19, 0, 0)");
 like(
 	$err,
-	qr/ERROR:  XX000: every test record is in use/,
-	'a full pool refuses a make with an internal error naming the kind');
+	qr/ERROR:  53200: out of shared memory/,
+	'a full pool refuses a make with out of shared memory, as a full lock table does (row 588)');
 is(free_slots($node), '0', 'a refused make changes nothing');
 
 # After a free the next make succeeds at once, in the freed slot, which reads
@@ -330,7 +330,7 @@ $node->safe_psql('postgres',
 	"SELECT injection_points_wakeup('doltgres-shared-making')");
 ok( pump_until(
 		$slow->{run}, $slow->{timeout},
-		\$slow->{stderr}, qr/XX000: every test record is in use/),
+		\$slow->{stderr}, qr/53200: out of shared memory/),
 	'two backends making until the pool is full get no slot twice');
 is(free_slots($node), '0', 'the pool holds its count of records');
 $slow->quit;
@@ -595,7 +595,7 @@ is( $filler->query_safe(
 	'the pool takes a make for each slot but the spent one');
 ($code, $out, $err) =
   $node->psql('postgres', 'SELECT doltgres_test_shared(19, 0, 0)');
-like($err, qr/every test record is in use/, 'no make takes a spent slot');
+like($err, qr/out of shared memory/, 'no make takes a spent slot');
 is(step($node, 9, $last, 0),
 	'0', "a spent slot's old location answers nothing");
 $filler->quit;

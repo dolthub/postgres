@@ -132,7 +132,6 @@ typedef struct ShmemRecordsOp
 extern size_t shmem_records_size(const ShmemRecordsKind *kinds, size_t kinds_len, size_t procs);
 extern bool shmem_records_initialize(const PgMayRaise *raise, ShmemControl *control, int32 tranche,
 									 const ShmemRecordsKind *kinds, size_t kinds_len, PgPgError *error);
-extern size_t shmem_records_kinds(void);
 extern bool shmem_records_index_request(const PgMayRaise *raise, const ShmemRecordsKind *kinds, size_t kinds_len,
 										PgPgError *error);
 extern bool shmem_records_index_initialize(const PgMayRaise *raise, const ShmemRecordsKind *kinds, size_t kinds_len,
@@ -144,6 +143,9 @@ extern bool shmem_records_index_put(const PgMayRaise *raise, uint64 id, const ui
 extern bool shmem_records_index_remove(const PgMayRaise *raise, uint64 id, const uint8 *key, uint64 location,
 									   PgPgError *error);
 extern bool shmem_records_aged(size_t kind, std_TupleU32U32_t *result);
+extern uint32 shmem_records_aged_count(void);
+extern size_t shmem_records_aged_kind(uint32 aged);
+extern bool shmem_records_aged_number(size_t kind, uint32 *result);
 extern bool shmem_records_kind(uint64 id, size_t *result);
 extern uint32 shmem_records_count(size_t kind);
 extern size_t shmem_records_atomics(size_t kind);
@@ -163,6 +165,7 @@ extern bool shmem_records_flag_try(const PgMayRaise *raise, size_t kind, uint32 
 extern bool shmem_records_flag_take(const PgMayRaise *raise, size_t kind, uint32 index, size_t flag,
 									PgPgError *error);
 extern void shmem_records_flag_clear(size_t kind, uint32 index, size_t flag);
+extern bool shmem_records_flags_held(void);
 extern uint64 shmem_records_atomic(size_t kind, uint32 index, size_t atomic, ShmemRecordsOp op);
 extern void shmem_records_blob_read(size_t kind, uint32 index, size_t blob, StdVec *result);
 extern bool shmem_records_blob_write(size_t kind, uint32 index, size_t blob, const uint8 *bytes, size_t bytes_len,

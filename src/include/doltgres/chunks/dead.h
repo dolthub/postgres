@@ -56,6 +56,7 @@ extern StdBTreeMap std_btree_BTreeSetU64_new(void);
 extern void test_chunks_dead_tests_a_vector_read_back_holds_the_offsets_written(void);
 extern void test_chunks_dead_tests_a_missing_vector_fails_its_read(void);
 extern void test_chunks_dead_tests_a_damaged_vector_is_refused(void);
+extern void test_chunks_dead_tests_a_damaged_vectors_message_shows_its_path_with_slashes(void);
 #endif
 
 #endif							/* DOLTGRES_CHUNKS_DEAD_H */

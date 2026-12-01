@@ -1,0 +1,7 @@
+error: cannot construct `TornTail` with struct literal syntax due to private fields
+  --> tests/ui/torn_tail_forged.rs:19:13
+   |
+19 |     let _ = chunks::file::TornTail { end: 5 };
+   |             ^^^^^^^^^^^^^^^^^^^^^^   ------ private field
+   |
+   = note: ...and other private fields `path` and `generation` that were not provided

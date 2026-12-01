@@ -1,0 +1,17 @@
+error: cannot construct `Chunk` with struct literal syntax due to private fields
+  --> tests/ui/chunk_forged.rs:18:17
+   |
+18 |     let chunk = chunks::Chunk { address: chunks::Address::of(b"node"), stored: b"node".to_vec() };
+   |                 ^^^^^^^^^^^^^   -------------------------------------  ------------------------ private field
+   |                                 |
+   |                                 private field
+   |
+   = note: ...and other private field `hashed` that was not provided
+help: you might have meant to use an associated function to build this type
+   |
+18 -     let chunk = chunks::Chunk { address: chunks::Address::of(b"node"), stored: b"node".to_vec() };
+18 +     let chunk = chunks::Chunk::written(_, _);
+   |
+18 -     let chunk = chunks::Chunk { address: chunks::Address::of(b"node"), stored: b"node".to_vec() };
+18 +     let chunk = chunks::Chunk::stored(_, _, _);
+   |

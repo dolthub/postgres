@@ -79,13 +79,6 @@ txn_written_Touched_drop(StdVec *touched)
 	std_vec_free_Checked(touched, sizeof(TxnWrittenTouched), _Alignof(TxnWrittenTouched));
 }
 
-/* txn_written_Storages_free frees a Vec<Storage>. */
-static void
-txn_written_Storages_free(StdVec *storages)
-{
-	std_vec_free_Checked(storages, sizeof(HostStorage), _Alignof(HostStorage));
-}
-
 /*
  * TXN_WRITTEN_CURRENT is CURRENT: the handle of the backend's list, its slot
  * and its generation, with a generation of zero when it has none; its
@@ -123,7 +116,6 @@ txn_written_Written_drop(void *record)
 	txn_written_Touched_drop(&written->touched);
 	std_vec_free_Checked(&written->marks, sizeof(txn_written_Mark_t), _Alignof(txn_written_Mark_t));
 	std_vec_free_Checked(&written->bytes, sizeof(txn_written_Bytes_t), _Alignof(txn_written_Bytes_t));
-	txn_written_Storages_free(&written->spills);
 }
 
 /* Written's Table, host's owned Table<Written>, with its kind's glue. */
@@ -231,14 +223,12 @@ txn_written_Keys_drop(txn_written_Keys_t *self)
 #define HOST_OWNED_WITH_T_DROP(place) txn_written_Keys_drop(place)
 #include "doltgres/host/owned_template.h"
 
-/* txn_written_Taken_t is aborted's call's result: the top-level xid, its keys, and the storages it spilled, taken from the list. */
+/* txn_written_Taken_t is aborted's call's result: the top-level xid and its keys, taken from the list. */
 typedef struct txn_written_Taken_t
 {
 	uint64		top;
 	/* touched is a Vec<Touched>. */
 	StdVec		touched;
-	/* spills is a Vec<Storage>. */
-	StdVec		spills;
 } txn_written_Taken_t;
 
 /* txn_written_Taken_drop drops aborted's call's result. */
@@ -246,10 +236,9 @@ static void
 txn_written_Taken_drop(txn_written_Taken_t *self)
 {
 	txn_written_Touched_drop(&self->touched);
-	txn_written_Storages_free(&self->spills);
 }
 
-/* Written's Table's with at (u64, Vec<Touched>, Vec<Storage>), for aborted. */
+/* Written's Table's with at (u64, Vec<Touched>), for aborted. */
 #define HOST_OWNED_SCOPE static
 #define HOST_OWNED_DECLARE
 #define HOST_OWNED_DEFINE
@@ -345,7 +334,6 @@ txn_written_listing(HostIoIo *io, uint64 top, HostOwnedHandle *result, HostError
 	std_vec_new(&empty.touched, sizeof(TxnWrittenTouched), _Alignof(TxnWrittenTouched));
 	std_vec_new(&empty.marks, sizeof(txn_written_Mark_t), _Alignof(txn_written_Mark_t));
 	std_vec_new(&empty.bytes, sizeof(txn_written_Bytes_t), _Alignof(txn_written_Bytes_t));
-	std_vec_new(&empty.spills, sizeof(HostStorage), _Alignof(HostStorage));
 	if (!host_owned_TableTxnWrittenWritten_make_in_transaction(&TXN_WRITTEN_WRITTEN, io, empty, result, error))
 		return false;
 	current = host_local_BackendLocal_get(&TXN_WRITTEN_CURRENT.local, &TXN_STATE_CURRENT_TYPE);
@@ -505,13 +493,12 @@ typedef struct txn_written_spilled_t
 	TxnWrittenOf of;
 } txn_written_spilled_t;
 
-/* txn_written_spilled_call takes the tree's count out of the list, answering it, and records the storage among those spilled. */
+/* txn_written_spilled_call takes the tree's count out of the list, answering it. */
 static bool
 txn_written_spilled_call(void *captures, HostIoIo *io, TxnWrittenWritten *written, uint64 *result, HostError *error)
 {
 	txn_written_spilled_t *c = captures;
 	size_t		kept = 0;
-	bool		listed = false;
 
 	(void) io;
 	*result = 0;
@@ -530,23 +517,12 @@ txn_written_spilled_call(void *captures, HostIoIo *io, TxnWrittenWritten *writte
 			STD_VEC_AT(&written->bytes, txn_written_Bytes_t, kept++) = at;
 	}
 	written->bytes.len = kept;
-	for (size_t k = 0; k < written->spills.len && !listed; k++)
-		listed = host_Storage_PartialEq_eq(&STD_VEC_AT(&written->spills, HostStorage, k), c->storage);
-	if (listed)
-		return true;
-	if (!std_vec_try_reserve(&written->spills, 1, sizeof(HostStorage), _Alignof(HostStorage)))
-	{
-		*error = host_Error_out_of_memory();
-		return false;
-	}
-	std_vec_push_Checked(&written->spills, c->storage, sizeof(HostStorage), _Alignof(HostStorage));
 	return true;
 }
 
 /*
  * txn_written_spilled zeroes the count of a storage's tree after a spill
- * took the transaction's versions out of it, and records the storage among
- * those the transaction spilled.
+ * took the transaction's versions out of it.
  */
 bool
 txn_written_spilled(HostIoIo *io, const HostStorage *storage, TxnWrittenOf of, HostError *error)
@@ -715,6 +691,46 @@ txn_written_ended(HostIoIo *io, HostError *error)
 	return host_owned_TableTxnWrittenWritten_end(&TXN_WRITTEN_WRITTEN, io, handle, error);
 }
 
+/* txn_written_storages_call adds the storage of each rows, values, and free space tree the list counts. */
+static bool
+txn_written_storages_call(void *captures, HostIoIo *io, TxnWrittenWritten *written, HostError *error)
+{
+	StdVec	   *result = captures;
+
+	(void) io;
+	for (size_t k = 0; k < written->bytes.len; k++)
+	{
+		const txn_written_Bytes_t *at = &STD_VEC_AT(&written->bytes, txn_written_Bytes_t, k);
+
+		if (at->f1 == TXN_WRITTEN_OF_IDENTITY || at->f1 == TXN_WRITTEN_OF_CHUNKS)
+			continue;
+		if (!std_vec_try_reserve(result, 1, sizeof(HostStorage), _Alignof(HostStorage)))
+		{
+			*error = host_Error_out_of_memory();
+			return false;
+		}
+		std_vec_push_Checked(result, &at->f0, sizeof(HostStorage), _Alignof(HostStorage));
+	}
+	return true;
+}
+
+/*
+ * txn_written_storages returns the storages whose rows, values, or free space
+ * trees the backend's top-level transaction wrote, from its list's counts,
+ * which no cap shortens, into an empty Vec<Storage> (bugs row 576).
+ */
+bool
+txn_written_storages(HostIoIo *io, StdVec *result, HostError *error)
+{
+	HostOwnedHandle handle;
+
+	std_vec_new(result, sizeof(HostStorage), _Alignof(HostStorage));
+	if (!txn_written_current(&handle))
+		return true;
+	return host_owned_TableTxnWrittenWritten_withUnit(&TXN_WRITTEN_WRITTEN, io, handle, txn_written_storages_call,
+													  result, NULL, error);
+}
+
 /*
  * txn_written_homed finds a touched key's home into held: its database's
  * working state's delta for its identity tree, or its repository's for its
@@ -779,8 +795,6 @@ typedef struct txn_written_taken_frame_0_t
 {
 	HostIoIo   *io;
 	uint32		sub;
-	/* end is an aborted transaction's abort record's end. */
-	uint64		end;
 	HostError  *error;
 	bool		ok;
 	txn_written_Taken_t taken;
@@ -822,16 +836,23 @@ txn_written_taken_pad_0(void *frame_)
  * aborted writer's versions until a fold's logged decision drops them (bugs
  * row 432). It prunes the keys grouped by their home,
  * each home's in the list's order, and finds each home once, so its finds go
- * with the homes the list names, not its keys (bugs row 309).
+ * with the homes the list names, not its keys (bugs row 309). An injection
+ * point fails its first allocation, for the abort's out-of-memory case (bugs
+ * row 484).
  */
 static bool
 txn_written_pruned(txn_written_taken_frame_0_t *frame, bool has_aborting, uint64 aborting)
 {
 	const TxnWrittenTouched *home = NULL;
 	bool		some = false;
+	bool		starved;
 
-	std_vec_with_capacity_Checked(&frame->order, frame->taken.touched.len, sizeof(txn_written_Homed_t),
-								  _Alignof(txn_written_Homed_t));
+	if (!host_injected(HOST_IO_IO_IO_DOORS(frame->io), "doltgres-written-prune-out-of-memory", &starved,
+					   frame->error))
+		return false;
+	std_vec_with_capacity_Checked(&frame->order,
+								  starved ? (size_t) PTRDIFF_MAX / sizeof(txn_written_Homed_t) : frame->taken.touched.len,
+								  sizeof(txn_written_Homed_t), _Alignof(txn_written_Homed_t));
 	frame->order_live = true;
 	for (size_t k = 0; k < frame->taken.touched.len; k++)
 	{
@@ -866,7 +887,7 @@ txn_written_pruned(txn_written_taken_frame_0_t *frame, bool has_aborting, uint64
 	return true;
 }
 
-/* txn_written_aborted_call takes the top-level xid, the keys, and the storages spilled out of the list. */
+/* txn_written_aborted_call takes the top-level xid and the keys out of the list. */
 static bool
 txn_written_aborted_call(void *captures, HostIoIo *io, TxnWrittenWritten *written, txn_written_Taken_t *result,
 						 HostError *error)
@@ -877,8 +898,6 @@ txn_written_aborted_call(void *captures, HostIoIo *io, TxnWrittenWritten *writte
 	result->top = written->top;
 	result->touched = written->touched;
 	std_vec_new(&written->touched, sizeof(TxnWrittenTouched), _Alignof(TxnWrittenTouched));
-	result->spills = written->spills;
-	std_vec_new(&written->spills, sizeof(HostStorage), _Alignof(HostStorage));
 	return true;
 }
 
@@ -898,24 +917,23 @@ txn_written_aborted_body_0(void *frame_)
 													 NULL, NULL, &frame->taken, frame->error))
 		return;
 	frame->taken_live = true;
-	frame->ok = txn_spill_aborted(frame->io, frame->taken.top, frame->taken.spills.ptr, frame->taken.spills.len,
-								  frame->end, frame->error) &&
-		txn_written_pruned(frame, true, frame->taken.top) && txn_spill_unwrote(frame->io, false, 0, frame->error) &&
-		host_owned_TableTxnWrittenWritten_end(&TXN_WRITTEN_WRITTEN, frame->io, handle, frame->error);
+	frame->ok = txn_spill_unwrote(frame->io, false, 0, frame->error) &&
+		host_owned_TableTxnWrittenWritten_end(&TXN_WRITTEN_WRITTEN, frame->io, handle, frame->error) &&
+		txn_written_pruned(frame, true, frame->taken.top);
 	txn_written_taken_pad_0(frame);
 }
 
 /*
  * txn_written_aborted takes back the identity and chunk versions of the
- * backend's aborted top-level transaction: it keeps its spills listed in the
- * storages it spilled, marking its free space map's with its abort record's
- * end, and clears its pending spill; prunes every identity and chunk key its
- * list holds; then ends the list.
+ * backend's aborted top-level transaction: it ends the list, then prunes
+ * every identity and chunk key the list held, so a failed prune leaves only
+ * versions a fold drops; its spills stay listed and a pend its slot holds
+ * stays for the process to list, so the abort writes no file (bugs row 484).
  */
 bool
-txn_written_aborted(HostIoIo *io, uint64 end, HostError *error)
+txn_written_aborted(HostIoIo *io, HostError *error)
 {
-	txn_written_taken_frame_0_t frame = {.io = io, .end = end, .error = error};
+	txn_written_taken_frame_0_t frame = {.io = io, .error = error};
 
 	std_landing(&frame, txn_written_aborted_body_0, txn_written_taken_pad_0);
 	return frame.ok;
@@ -1025,7 +1043,6 @@ txn_written_sub_aborted_body_0(void *frame_)
 		frame->ok = true;
 		return;
 	}
-	std_vec_new(&frame->taken.spills, sizeof(HostStorage), _Alignof(HostStorage));
 	if (!host_owned_TableTxnWrittenWritten_withTouched(&TXN_WRITTEN_WRITTEN, frame->io, handle,
 													   txn_written_sub_aborted_call, &frame->sub, NULL,
 													   &frame->taken.touched, frame->error))

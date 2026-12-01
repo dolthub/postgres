@@ -57,6 +57,12 @@ typedef struct RepoSpilled
  */
 typedef struct RepoRunFile
 {
+	/*
+	 * at is a decoded run's place in its manifest's file, the offset of its
+	 * record's first field, which its damage errors name; it is never written
+	 * (bugs row 541).
+	 */
+	uint64		at;
 	uint8		kind;
 	uint32		tablespace;
 	uint32		relation;
@@ -199,7 +205,8 @@ typedef struct RepoRepo
 } RepoRepo;
 
 extern void repo_Manifest_encode(const RepoManifest *self, StdVec *result);
-extern bool repo_Manifest_decode(const uint8 *bytes, size_t bytes_len, TreesPublishedRepoId repo,
+extern bool repo_Manifest_decode(const ChunksErrorWhere *where, const uint8 *bytes, size_t bytes_len,
+								 TreesPublishedRepoId repo,
 								 RepoManifest *result, ChunksErrorError *error);
 extern void repo_Manifest_drop(RepoManifest *self);
 extern bool repo_Spilled_Debug_fmt(const void *value, StdFormatter *f);
@@ -264,6 +271,8 @@ extern void test_repo_tests_a_save_refused_by_another_starts_over_and_its_first_
 extern void test_repo_tests_a_saves_pairs_fold_into_the_identity_tree(void);
 extern void test_repo_tests_a_refused_save_starts_over_with_its_own_runs_or_the_ones_it_reads_again(void);
 extern void test_repo_tests_a_save_cut_short_by_a_crash_at_any_step_leaves_one_whole_manifest(void);
+extern void test_repo_tests_a_damaged_manifests_refusal_names_its_offset(void);
+extern void test_repo_tests_a_manifest_of_another_magic_names_its_file_at_offset_0(void);
 #endif
 
 #endif							/* DOLTGRES_REPO_LIB_H */

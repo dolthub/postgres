@@ -1,0 +1,15 @@
+error[E0308]: mismatched types
+  --> tests/ui/io_lender_under_a_lock.rs:22:28
+   |
+22 |     let lent = lender.lock(guard.held());
+   |                       ---- ^^^^^^^^^^^^ expected `&mut Io`, found `&mut Held`
+   |                       |
+   |                       arguments to this method are incorrect
+   |
+   = note: expected mutable reference `&mut chunks::thread::Io`
+              found mutable reference `&mut Held`
+note: method defined here
+  --> src/lock.rs
+   |
+   |     pub fn lock<'a>(&'a self, io: &'a mut Io) -> Result<Lending<'a, MutexGuard<'a, T>>> {
+   |            ^^^^

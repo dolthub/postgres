@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! The fork's replacement, without the assertions of Doltgrust's own plans, which Postgres' EXPLAIN doesn't show,
+//! for Doltgrust's crates/tests/tests/scripts/dolt_tables.rs at 1cc06b328cd9.
+
 use harness::oid::*;
 use harness::pgx::Time;
 use harness::plan::PlanFact;
@@ -4091,26 +4094,6 @@ This guide enables agents to leverage Dolt's unique version control capabilities
                         ],
                         tag: "SELECT 2",
                     },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT to_id FROM dolt_diff_test WHERE dolt_to_commit = '0123456789abcdefghij0123456789ab'",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "dolt_diff_test", columns: &["to_commit"], ranges: "[{[0123456789abcdefghij0123456789ab, 0123456789abcdefghij0123456789ab]}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT to_id FROM dolt_diff_test WHERE dolt_from_commit = '0123456789abcdefghij0123456789ab' AND dolt_to_commit = 'ab0123456789abcdefghij0123456789'",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "dolt_diff_test", columns: &["from_commit"], ranges: "[{[0123456789abcdefghij0123456789ab, 0123456789abcdefghij0123456789ab]}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT to_id FROM dolt_diff_test WHERE dolt_to_commit < '0123456789abcdefghij0123456789ab'",
-                    expected: Expected::Plan(&[PlanFact::FullScan { table: "dolt_diff_test" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT to_id FROM dolt_diff_test WHERE dolt_to_commit >= '0123456789abcdefghij0123456789ab'",
-                    expected: Expected::Plan(&[PlanFact::FullScan { table: "dolt_diff_test" }]),
                     ..A
                 },
                 // Doltgrust-specific: Postgres cannot run this, so the Go server's output is expected.

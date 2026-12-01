@@ -63,6 +63,16 @@ chunks_packs_view_count_reread(void)
 {
 	chunks_packs_view_reread++;
 }
+
+/* chunks_packs_view_compared counts the paths of runs a reopen compared with a listed run's (bugs row 303). */
+static uint64 chunks_packs_view_compared;
+
+/* chunks_packs_view_comparisons returns how many paths of runs reopens compared with a listed run's. */
+uint64
+chunks_packs_view_comparisons(void)
+{
+	return chunks_packs_view_compared;
+}
 #endif
 
 /* chunks_packs_view_Table_generation is Table's List::generation. */
@@ -1211,13 +1221,19 @@ chunks_packs_view_reopened_pad_0(void *frame_)
 	std_vec_new(&frame->runs, sizeof(StdArcInner *), _Alignof(StdArcInner *));
 }
 
-/* chunks_packs_view_reopened_body_0 is reopened's body: each run shared from the index before, or opened. */
+/*
+ * chunks_packs_view_reopened_body_0 is reopened's body: each run shared from
+ * the index before, looked for after the last one shared, since both list
+ * their runs oldest first, or opened; a run out of that order is opened
+ * again, which costs an open, never a wrong index (bugs row 303).
+ */
 static void
 chunks_packs_view_reopened_body_0(void *frame_)
 {
 	chunks_packs_view_reopened_frame_0_t *frame = frame_;
 	size_t		open_len;
 	StdArcInner *const *open = chunks_index_AddressIndexLocator_runs(frame->before, &open_len);
+	size_t		from = 0;
 
 	frame->ok = false;
 	std_vec_reserve_Checked(&frame->runs, frame->names->len, sizeof(StdArcInner *), _Alignof(StdArcInner *));
@@ -1229,15 +1245,21 @@ chunks_packs_view_reopened_body_0(void *frame_)
 		std_vec_free_Checked(&frame->path.bytes, 1, 1);
 		std_PathBuf_new(&frame->path);
 		std_path_join(frame->dir->bytes.ptr, frame->dir->bytes.len, name->ptr, name->len, &frame->path);
-		for (size_t n = 0; n < open_len && run == NULL; n++)
+		for (size_t n = from; n < open_len && run == NULL; n++)
 		{
 			size_t		run_path_len;
 			const char *run_path = chunks_index_RunLocator_path(std_arc_Deref_deref(open[n],
 																					_Alignof(ChunksIndexRunLocator)),
 																&run_path_len);
 
+#ifdef DOLTGRES_TEST_CHUNKS
+			chunks_packs_view_compared++;
+#endif
 			if (std_path_PartialEq_eq(run_path, run_path_len, frame->path.bytes.ptr, frame->path.bytes.len))
+			{
 				run = std_arc_clone(open[n]);
+				from = n + 1;
+			}
 		}
 		if (run == NULL)
 		{
@@ -1873,6 +1895,215 @@ test_chunks_packs_view_tests_a_view_lists_the_packs_its_snapshot_defers(void)
 				   "a deferred pack's run was opened again");
 
 	chunks_index_ArcRunLocator_drop(&run);
+	chunks_packs_view_View_drop(&view);
+	chunks_packs_fixtures_Lists_drop(&lists);
+	host_shared_Owned_drop(&owned);
+	std_vec_free_Checked(&dir.bytes, 1, 1);
+	simc_TestIo_drop(&test_io);
+}
+
+/*
+ * test_chunks_packs_view_tests_a_reopen_compares_each_run_it_shares_once:
+ * bugs row 303's reopen. A view holding eight packs' runs, refreshed once a
+ * ninth pack's run was added, compares one path for each run it shares and
+ * none for the new run, and keeps each run it held.
+ */
+void
+test_chunks_packs_view_tests_a_reopen_compares_each_run_it_shares_once(void)
+{
+	SimcTestIo	test_io = simc_io();
+	HostIoIo   *io = &test_io.io;
+	StdPathBuf	dir;
+	HostSharedOwned owned;
+	HostSharedRecord record;
+	ChunksPacksFixturesPacked packs[9];
+	ChunksPacksTableEntry entries[8];
+	ChunksPacksFixturesLists lists;
+	ChunksPacksViewView view;
+	StdVec		deferred;
+	StdArcInner *held[8];
+	uint64		compared;
+	uint64		want = lengthof(held);
+
+	chunks_packs_fixtures_home(&dir);
+	owned = chunks_packs_tests_made(RUST_FILE, io, __LINE__, 9);
+	record = host_shared_Owned_record(&owned);
+	for (size_t k = 0; k < lengthof(packs); k++)
+		packs[k] = chunks_packs_fixtures_pack(io, &dir, k + 1);
+	for (size_t k = 0; k < lengthof(entries); k++)
+		entries[k] = packs[k].entry;
+	lists = chunks_packs_fixtures_written(HOST_IO_IO_IO_DOORS(io), &dir, 7, entries, lengthof(entries));
+	deferred = chunks_packs_tests_no_deferred();
+	chunks_packs_tests_installed(RUST_FILE, io, record, &lists, &deferred, __LINE__, 9);
+	chunks_packs_fixtures_view(&view);
+	chunks_packs_tests_refreshed(RUST_FILE, &view, io, record, __LINE__, 9);
+	for (size_t k = 0; k < lengthof(held); k++)
+		held[k] = std_arc_clone(chunks_packs_tests_run(RUST_FILE, &view, k, __LINE__, 9, 9));
+
+	chunks_packs_view_tests_added_run(io, &lists, &packs[8].entry, __LINE__);
+	deferred = chunks_packs_tests_no_deferred();
+	chunks_packs_tests_installed(RUST_FILE, io, record, &lists, &deferred, __LINE__, 9);
+	compared = chunks_packs_view_comparisons();
+	chunks_packs_tests_refreshed(RUST_FILE, &view, io, record, __LINE__, 9);
+	compared = chunks_packs_view_comparisons() - compared;
+	STD_ASSERT_EQ(__LINE__, 9, compared == want, &compared, std_u64_Debug_fmt, &want, std_u64_Debug_fmt);
+	for (size_t k = 0; k < lengthof(held); k++)
+	{
+		STD_ASSERT_MSG(__LINE__, 9, chunks_packs_tests_run(RUST_FILE, &view, k, __LINE__, 9, 9) == held[k],
+					   "a refresh opened again a run the view held");
+		chunks_index_ArcRunLocator_drop(&held[k]);
+	}
+
+	chunks_packs_view_View_drop(&view);
+	chunks_packs_fixtures_Lists_drop(&lists);
+	host_shared_Owned_drop(&owned);
+	std_vec_free_Checked(&dir.bytes, 1, 1);
+	simc_TestIo_drop(&test_io);
+}
+
+/*
+ * chunks_packs_view_tests_changed appends a record to the runs file and the
+ * table's record of where the runs file then ends, both of generation 7, and
+ * installs them.
+ */
+static void
+chunks_packs_view_tests_changed(HostIoIo *io, HostSharedRecord record, ChunksPacksFixturesLists *lists,
+								StdVec *runs_record, uint32 line)
+{
+	StdVec		moved_record;
+	StdVec		deferred;
+	ChunksPacksTail moved = {.generation = 7};
+
+	chunks_packs_tests_appended(RUST_FILE, io, &lists->runs, runs_record, line, 9);
+	moved.end = chunks_file_TornTail_end(&lists->runs);
+	chunks_packs_Table_moved(0, moved, &moved_record);
+	chunks_packs_tests_appended(RUST_FILE, io, &lists->table, &moved_record, line, 9);
+	deferred = chunks_packs_tests_no_deferred();
+	chunks_packs_tests_installed(RUST_FILE, io, record, lists, &deferred, line, 9);
+}
+
+/*
+ * chunks_packs_view_tests_replaced puts one pack's run in the place of other
+ * packs' runs in the runs file, as a merge does, and installs the change.
+ */
+static void
+chunks_packs_view_tests_replaced(HostIoIo *io, HostSharedRecord record, ChunksPacksFixturesLists *lists,
+								 const ChunksPacksFixturesPacked *packs, const size_t *merged, size_t merged_len,
+								 size_t merge, uint32 line)
+{
+	StdString	names[2];
+	StdString	run = chunks_packs_fixtures_line(&packs[merge].entry);
+	StdVec		runs_record;
+
+	Assert(merged_len <= lengthof(names));
+	for (size_t k = 0; k < merged_len; k++)
+		names[k] = chunks_pack_PackId_file_name(&packs[merged[k]].entry.f2, "idx", 3);
+	chunks_packs_Runs_replaced(names, merged_len, run.ptr, run.len, &runs_record);
+	for (size_t k = 0; k < merged_len; k++)
+		std_vec_free_Checked(&names[k], 1, 1);
+	std_vec_free_Checked(&run, 1, 1);
+	chunks_packs_view_tests_changed(io, record, lists, &runs_record, line);
+}
+
+/*
+ * chunks_packs_view_tests_kept asserts that each run a view holds is the run
+ * it held before at the place a step names, or, for a place named -1, none
+ * it held, and then holds the view's runs in place of those.
+ */
+static void
+chunks_packs_view_tests_kept(const ChunksPacksViewView *view, StdArcInner **held, size_t *held_len,
+							 const int32 *from, size_t from_len, uint32 line)
+{
+	size_t		runs_len;
+	StdArcInner *const *runs = chunks_packs_tests_runs(RUST_FILE, view, 0, line, 9, &runs_len);
+
+	STD_ASSERT_EQ(line, 9, runs_len == from_len, &runs_len, std_usize_Debug_fmt, &from_len, std_usize_Debug_fmt);
+	for (size_t k = 0; k < from_len; k++)
+	{
+		if (from[k] >= 0)
+			STD_ASSERT_MSG(line, 9, runs[k] == held[from[k]], "a refresh opened again a run still listed");
+		for (size_t n = 0; from[k] < 0 && n < *held_len; n++)
+			STD_ASSERT_MSG(line, 9, runs[k] != held[n], "a refresh shared a run no longer listed");
+	}
+	for (size_t n = 0; n < *held_len; n++)
+		chunks_index_ArcRunLocator_drop(&held[n]);
+	for (size_t k = 0; k < from_len; k++)
+		held[k] = std_arc_clone(runs[k]);
+	*held_len = from_len;
+}
+
+/*
+ * test_chunks_packs_view_tests_a_reopen_shares_every_run_still_listed_after_merges_and_a_removal:
+ * bugs row 303's reopen over each change the runs file takes besides an
+ * append. Over six packs' runs, a merge's run in the place of the first two,
+ * of two in the middle, and of the last two, then a removal, each leave the
+ * view holding every run still listed as it held it, and only the merged run
+ * opened.
+ */
+void
+test_chunks_packs_view_tests_a_reopen_shares_every_run_still_listed_after_merges_and_a_removal(void)
+{
+	static const size_t first[] = {0, 1};
+	static const int32 after_first[] = {-1, 2, 3, 4, 5};
+	static const size_t middle[] = {3, 4};
+	static const int32 after_middle[] = {0, 1, -1, 4};
+	static const size_t last[] = {7, 5};
+	static const int32 after_last[] = {0, 1, -1};
+	static const int32 after_removal[] = {0, 2};
+	SimcTestIo	test_io = simc_io();
+	HostIoIo   *io = &test_io.io;
+	StdPathBuf	dir;
+	HostSharedOwned owned;
+	HostSharedRecord record;
+	ChunksPacksFixturesPacked packs[9];
+	ChunksPacksTableEntry entries[6];
+	ChunksPacksFixturesLists lists;
+	ChunksPacksViewView view;
+	StdVec		deferred;
+	StdArcInner *held[6];
+	size_t		held_len = 0;
+	StdString	removed;
+	StdVec		runs_record;
+	int32		listed[6];
+
+	chunks_packs_fixtures_home(&dir);
+	owned = chunks_packs_tests_made(RUST_FILE, io, __LINE__, 9);
+	record = host_shared_Owned_record(&owned);
+	for (size_t k = 0; k < lengthof(packs); k++)
+		packs[k] = chunks_packs_fixtures_pack(io, &dir, k + 1);
+	for (size_t k = 0; k < lengthof(entries); k++)
+	{
+		entries[k] = packs[k].entry;
+		listed[k] = -1;
+	}
+	lists = chunks_packs_fixtures_written(HOST_IO_IO_IO_DOORS(io), &dir, 7, entries, lengthof(entries));
+	deferred = chunks_packs_tests_no_deferred();
+	chunks_packs_tests_installed(RUST_FILE, io, record, &lists, &deferred, __LINE__, 9);
+	chunks_packs_fixtures_view(&view);
+	chunks_packs_tests_refreshed(RUST_FILE, &view, io, record, __LINE__, 9);
+	chunks_packs_view_tests_kept(&view, held, &held_len, listed, lengthof(listed), __LINE__);
+
+	chunks_packs_view_tests_replaced(io, record, &lists, packs, first, lengthof(first), 6, __LINE__);
+	chunks_packs_tests_refreshed(RUST_FILE, &view, io, record, __LINE__, 9);
+	chunks_packs_view_tests_kept(&view, held, &held_len, after_first, lengthof(after_first), __LINE__);
+
+	chunks_packs_view_tests_replaced(io, record, &lists, packs, middle, lengthof(middle), 7, __LINE__);
+	chunks_packs_tests_refreshed(RUST_FILE, &view, io, record, __LINE__, 9);
+	chunks_packs_view_tests_kept(&view, held, &held_len, after_middle, lengthof(after_middle), __LINE__);
+
+	chunks_packs_view_tests_replaced(io, record, &lists, packs, last, lengthof(last), 8, __LINE__);
+	chunks_packs_tests_refreshed(RUST_FILE, &view, io, record, __LINE__, 9);
+	chunks_packs_view_tests_kept(&view, held, &held_len, after_last, lengthof(after_last), __LINE__);
+
+	removed = chunks_pack_PackId_file_name(&packs[2].entry.f2, "idx", 3);
+	chunks_packs_Runs_removed(&removed, 1, &runs_record);
+	std_vec_free_Checked(&removed, 1, 1);
+	chunks_packs_view_tests_changed(io, record, &lists, &runs_record, __LINE__);
+	chunks_packs_tests_refreshed(RUST_FILE, &view, io, record, __LINE__, 9);
+	chunks_packs_view_tests_kept(&view, held, &held_len, after_removal, lengthof(after_removal), __LINE__);
+
+	for (size_t n = 0; n < held_len; n++)
+		chunks_index_ArcRunLocator_drop(&held[n]);
 	chunks_packs_view_View_drop(&view);
 	chunks_packs_fixtures_Lists_drop(&lists);
 	host_shared_Owned_drop(&owned);

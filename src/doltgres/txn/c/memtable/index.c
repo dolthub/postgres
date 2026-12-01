@@ -66,7 +66,7 @@ txn_memtable_index_closed(const TxnMemtableIndexClosesOps *closes, const HostSha
 {
 	HostSharedOp op = {.tag = HOST_SHARED_OP_LOAD};
 
-	return host_shared_Record_atomic(host_shared_Guard_record(guard), closes->closed, op) != 0;
+	return host_delta_Record_atomic(host_delta_Guard_record(guard), closes->closed, op) != 0;
 }
 
 /*
@@ -110,7 +110,7 @@ txn_memtable_index_Open_close(TxnMemtableIndexOpen self)
 	HostSharedOp op = {.tag = HOST_SHARED_OP_EXCHANGE, .u.exchange = {0, 1}};
 
 	host_delta_list_ListMut_close(&list);
-	host_shared_Record_atomic(host_shared_Guard_record(self.guard), self.closes->closed, op);
+	host_delta_Record_atomic(host_delta_Guard_record(self.guard), self.closes->closed, op);
 }
 
 /* txn_memtable_index_Node_at returns the name of the node whose first link is a word of a page of the range's list. */
@@ -190,6 +190,7 @@ static bool
 txn_memtable_index_Place_cursor(const TxnMemtableIndexClosesOps *closes, const HostSharedGuard *guard,
 								const HostDeltaHold *hold, HostDeltaListCursor *cursor, TxnMemtableIndexNode node,
 								TxnMemtableIndexPlace *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostDeltaListListView list = host_delta_list_Guard_list(guard, closes->shape, TXN_MEMTABLE_INDEX_PAGES);
 	uint64		name;
@@ -206,6 +207,7 @@ static bool
 txn_memtable_index_Place_at(const TxnMemtableIndexClosesOps *closes, const HostSharedGuard *guard,
 							const HostDeltaHold *hold, TxnMemtableIndexNode node, TxnMemtableIndexPlace *result,
 							HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostDeltaListCursor cursor = {0};
 
@@ -215,6 +217,7 @@ txn_memtable_index_Place_at(const TxnMemtableIndexClosesOps *closes, const HostS
 /* txn_memtable_index_Place_head returns the node's head word, which names its key's newest version. */
 static bool
 txn_memtable_index_Place_head(const TxnMemtableIndexPlace *self, HostDeltaWord *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	return host_delta_PageRef_word(&self->page, STD_SUB(u64, self->word, 2, 165, 24), result, error);
 }
@@ -222,6 +225,7 @@ txn_memtable_index_Place_head(const TxnMemtableIndexPlace *self, HostDeltaWord *
 /* txn_memtable_index_Place_placed returns the node's place word: its key's offset, its key's length, and its height. */
 static bool
 txn_memtable_index_Place_placed(const TxnMemtableIndexPlace *self, uint64 *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostDeltaWord word;
 
@@ -234,6 +238,7 @@ txn_memtable_index_Place_placed(const TxnMemtableIndexPlace *self, uint64 *resul
 /* txn_memtable_index_Place_key lends the node's key. */
 static bool
 txn_memtable_index_Place_key(const TxnMemtableIndexPlace *self, HostDeltaLent *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	uint64		placed;
 
@@ -248,6 +253,7 @@ txn_memtable_index_Place_key(const TxnMemtableIndexPlace *self, HostDeltaLent *r
 static bool
 txn_memtable_index_Place_link(const TxnMemtableIndexPlace *self, uint64 level, HostDeltaWord *result,
 							  HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	return host_delta_PageRef_word(&self->page, STD_ADD(u64, self->word, level, 181, 24), result,
 								   error);
@@ -256,6 +262,7 @@ txn_memtable_index_Place_link(const TxnMemtableIndexPlace *self, uint64 level, H
 /* txn_memtable_index_Place_loaded loads the node's link at a level below its height. */
 static bool
 txn_memtable_index_Place_loaded(const TxnMemtableIndexPlace *self, uint64 level, uint64 *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostDeltaWord word;
 
@@ -272,6 +279,7 @@ txn_memtable_index_Place_loaded(const TxnMemtableIndexPlace *self, uint64 level,
 static bool
 txn_memtable_index_Place_cmp(const TxnMemtableIndexPlace *self, const uint8 *key, size_t key_len,
 							 StdOrdering *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostDeltaLent lent;
 	StdBytes	bytes;
@@ -292,6 +300,7 @@ txn_memtable_index_Place_cmp(const TxnMemtableIndexPlace *self, const uint8 *key
 static bool
 txn_memtable_index_Place_next(const TxnMemtableIndexPlace *self, uint64 level, bool *some,
 							  TxnMemtableIndexNode *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	uint64		link;
 
@@ -309,6 +318,7 @@ static bool
 txn_memtable_index_key_cmp(const TxnMemtableIndexKeyedOps *keyed, const HostSharedGuard *guard,
 						   const HostDeltaHold *hold, TxnMemtableIndexNode node, const uint8 *key, size_t key_len,
 						   StdOrdering *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableIndexPlace place;
 
@@ -324,6 +334,7 @@ static bool
 txn_memtable_index_next_at(const TxnMemtableIndexKeyedOps *keyed, const HostSharedGuard *guard,
 						   const HostDeltaHold *hold, TxnMemtableIndexNode node, uint64 level, bool *some,
 						   TxnMemtableIndexNode *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableIndexPlace place;
 
@@ -338,7 +349,7 @@ txn_memtable_index_first(const TxnMemtableIndexKeyedOps *keyed, const HostShared
 {
 	HostSharedOp op = {.tag = HOST_SHARED_OP_LOAD};
 
-	return txn_memtable_index_Node_named(host_shared_Record_atomic(host_shared_Guard_record(guard), keyed->first, op),
+	return txn_memtable_index_Node_named(host_delta_Record_atomic(host_delta_Guard_record(guard), keyed->first, op),
 										 result);
 }
 
@@ -381,6 +392,7 @@ txn_memtable_index_moved_pad_0(void *frame_)
 static bool
 txn_memtable_index_moved_copied(txn_memtable_index_moved_frame_0_t *frame, const TxnMemtableIndexPlace *place,
 								TxnMemtableIndexNode node, uint64 head)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	uint64		placed;
 	StdBytes	bytes;
@@ -416,6 +428,7 @@ txn_memtable_index_moved_copied(txn_memtable_index_moved_frame_0_t *frame, const
 /* txn_memtable_index_moved_body_0 is moved's body. */
 static void
 txn_memtable_index_moved_body_0(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_index_moved_frame_0_t *frame = frame_;
 	const HostSharedGuard *guard = frame->open->guard;
@@ -427,7 +440,7 @@ txn_memtable_index_moved_body_0(void *frame_)
 	std_vec_new(&frame->heads, sizeof(uint64), _Alignof(uint64));
 	frame->heads_live = true;
 	if (!std_vec_try_reserve(&frame->heads,
-							 (size_t) host_shared_Record_atomic(host_shared_Guard_record(guard), keyed->count, load),
+							 (size_t) host_delta_Record_atomic(host_delta_Guard_record(guard), keyed->count, load),
 							 sizeof(uint64), _Alignof(uint64)))
 	{
 		*frame->error = host_Error_out_of_memory();
@@ -560,6 +573,7 @@ static bool
 txn_memtable_index_path(const TxnMemtableIndexKeyedOps *keyed, const HostSharedGuard *guard,
 						const HostDeltaHold *hold, const uint8 *key, size_t key_len, TxnMemtableIndexPath *result,
 						HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableIndexNode first;
 	TxnMemtableIndexNode at;
@@ -622,6 +636,7 @@ static bool
 txn_memtable_index_node_is(const TxnMemtableIndexKeyedOps *keyed, const HostSharedGuard *guard,
 						   const HostDeltaHold *hold, TxnMemtableIndexNode node, const uint8 *key, size_t key_len,
 						   bool *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	StdOrdering order;
 
@@ -656,7 +671,7 @@ txn_memtable_index_unlink(const TxnMemtableIndexKeyedOpen *kopen,
 	HostDeltaWord words[TXN_MEMTABLE_INDEX_HEIGHT];
 	uint64		nexts[TXN_MEMTABLE_INDEX_HEIGHT];
 	HostDeltaWord counted;
-	HostSharedRecord record = host_shared_Guard_record(guard);
+	HostDeltaRecord record = host_delta_Guard_record(guard);
 	HostSharedOp count = {.tag = HOST_SHARED_OP_ADD, .u.add = PG_UINT64_MAX};
 	HostSharedOp sum = {.tag = HOST_SHARED_OP_ADD};
 
@@ -719,9 +734,9 @@ txn_memtable_index_unlink(const TxnMemtableIndexKeyedOpen *kopen,
 		return false;
 	}
 	host_delta_Word_fetch_add(&counted, (uint64) bytes.len);
-	host_shared_Record_atomic(record, keyed->count, count);
+	host_delta_Record_atomic(record, keyed->count, count);
 	sum.u.add = std_wrapping_sub_u64(0, (uint64) bytes.len);
-	host_shared_Record_atomic(record, keyed->bytes, sum);
+	host_delta_Record_atomic(record, keyed->bytes, sum);
 	host_delta_Lent_drop(&key);
 	return true;
 }
@@ -828,6 +843,7 @@ txn_memtable_index_copied_pad_0(void *frame_)
 /* txn_memtable_index_copied_body_0 is copied's body. */
 static void
 txn_memtable_index_copied_body_0(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_index_copied_frame_0_t *frame = frame_;
 	HostSharedOp load = {.tag = HOST_SHARED_OP_LOAD};
@@ -837,8 +853,8 @@ txn_memtable_index_copied_body_0(void *frame_)
 	std_vec_new(&frame->nodes, sizeof(TxnMemtableIndexCopied), _Alignof(TxnMemtableIndexCopied));
 	frame->nodes_live = true;
 	if (!std_vec_try_reserve(&frame->nodes,
-							 (size_t) host_shared_Record_atomic(host_shared_Guard_record(frame->guard),
-																frame->keyed->count, load),
+							 (size_t) host_delta_Record_atomic(host_delta_Guard_record(frame->guard),
+															   frame->keyed->count, load),
 							 sizeof(TxnMemtableIndexCopied), _Alignof(TxnMemtableIndexCopied)))
 	{
 		*frame->error = host_Error_out_of_memory();
@@ -947,6 +963,7 @@ typedef struct TxnMemtableIndexLast
 static bool
 txn_memtable_index_built_node(txn_memtable_index_built_frame_0_t *frame, size_t index, size_t page,
 							  TxnMemtableIndexLast last[TXN_MEMTABLE_INDEX_HEIGHT], uint64 *bytes)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	const TxnMemtableIndexCopied *node = &frame->nodes[index];
 	uint64		height = index == 0 ? TXN_MEMTABLE_INDEX_HEIGHT : node->height;
@@ -1017,6 +1034,7 @@ txn_memtable_index_built_node(txn_memtable_index_built_frame_0_t *frame, size_t 
 /* txn_memtable_index_built_body_0 is built's body. */
 static void
 txn_memtable_index_built_body_0(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_index_built_frame_0_t *frame = frame_;
 	TxnMemtableIndexLast last[TXN_MEMTABLE_INDEX_HEIGHT] = {{0}};
@@ -1280,11 +1298,11 @@ txn_memtable_index_New_publish(TxnMemtableIndexNew self, const TxnMemtableIndexK
 {
 	const TxnMemtableIndexKeyedOps *keyed = kopen->keyed;
 	const TxnMemtableIndexOpen *open = &kopen->open;
-	HostSharedRecord record = host_shared_Guard_record(open->guard);
+	HostDeltaRecord record = host_delta_Guard_record(open->guard);
 	HostSharedOp op = {.tag = HOST_SHARED_OP_EXCHANGE, .u.exchange = {self.first, node.f0}};
 
 	if (!self.has_before)
-		host_shared_Record_atomic(record, keyed->first, op);
+		host_delta_Record_atomic(record, keyed->first, op);
 	else
 	{
 		HostDeltaWord words[TXN_MEMTABLE_INDEX_HEIGHT];
@@ -1302,9 +1320,9 @@ txn_memtable_index_New_publish(TxnMemtableIndexNew self, const TxnMemtableIndexK
 	}
 	op.tag = HOST_SHARED_OP_ADD;
 	op.u.add = 1;
-	host_shared_Record_atomic(record, keyed->count, op);
+	host_delta_Record_atomic(record, keyed->count, op);
 	op.u.add = self.bytes;
-	host_shared_Record_atomic(record, keyed->bytes, op);
+	host_delta_Record_atomic(record, keyed->bytes, op);
 	return true;
 }
 
@@ -1376,16 +1394,17 @@ txn_memtable_index_tests_walked_free(StdVec *walked)
 static bool
 txn_memtable_index_tests_opened(HostIoIo *io, uint64 keys, bool exclusive, HostDeltaHold *hold,
 								HostSharedGuard *guard, HostError *error)
+STD_TRY_ACQUIRE_SHARED(true, HOST_DELTA_HOLDING)
 {
-	HostSharedRecord record;
+	HostDeltaRecord record;
 
 	if (!host_delta_hold(io, hold, error))
 		return false;
 	if (host_delta_Hold_record(hold, &TXN_MEMTABLE_TESTING_KEYS_AGED_OPS, keys, &record, error) &&
 		(exclusive ?
-		 host_shared_Record_lock(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_TESTING_KEYS_LOCK, guard, error) :
-		 host_shared_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_TESTING_KEYS_LOCK, guard,
-										error)))
+		 host_delta_Record_lock(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_TESTING_KEYS_LOCK, guard, error) :
+		 host_delta_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_TESTING_KEYS_LOCK, guard,
+									   error)))
 		return true;
 	host_delta_Hold_drop(hold);
 	return false;
@@ -1758,7 +1777,7 @@ test_txn_memtable_index_tests_every_level_links_the_nodes_that_reach_it_in_key_o
 	HostSharedHeld held;
 	uint64		keys = txn_memtable_index_tests_keyed(723, 38, io, &held);
 	HostDeltaHold hold;
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	HostSharedGuard guard;
 	HostError	error;
 	StdVec		read;
@@ -1774,8 +1793,8 @@ test_txn_memtable_index_tests_every_level_links_the_nodes_that_reach_it_in_key_o
 	if (!host_delta_Hold_record(&hold, &TXN_MEMTABLE_TESTING_KEYS_AGED_OPS, keys, &record, &error))
 		STD_RESULT_EXPECT_FAILED(729, 48, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
-	if (!host_shared_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_TESTING_KEYS_LOCK, &guard,
-										&error))
+	if (!host_delta_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_TESTING_KEYS_LOCK, &guard,
+									   &error))
 		STD_RESULT_EXPECT_FAILED(730, 56, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	for (uint64 level = 0; level < TXN_MEMTABLE_INDEX_HEIGHT; level++)
@@ -1841,6 +1860,7 @@ test_txn_memtable_index_tests_every_level_links_the_nodes_that_reach_it_in_key_o
 /* txn_memtable_index_tests_count is the word count case's count: a word of the node's page. */
 static uint64
 txn_memtable_index_tests_count(const TxnMemtableIndexPlace *place, uint64 word)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostDeltaWord loaded;
 	HostError	error;
@@ -1867,7 +1887,7 @@ test_txn_memtable_index_tests_a_page_counts_the_words_its_versions_and_nodes_tak
 	TxnMemtableIndexNode second;
 	TxnMemtableIndexPlace place;
 	HostDeltaHold hold;
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	HostSharedGuard guard;
 	HostError	error;
 	StdVec		one;
@@ -1891,8 +1911,8 @@ test_txn_memtable_index_tests_a_page_counts_the_words_its_versions_and_nodes_tak
 	if (!host_delta_Hold_record(&hold, &TXN_MEMTABLE_TESTING_KEYS_AGED_OPS, keys, &record, &error))
 		STD_RESULT_EXPECT_FAILED(757, 48, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
-	if (!host_shared_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_TESTING_KEYS_LOCK, &guard,
-										&error))
+	if (!host_delta_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_TESTING_KEYS_LOCK, &guard,
+									   &error))
 		STD_RESULT_EXPECT_FAILED(758, 56, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	if (!txn_memtable_index_Place_at(&TXN_MEMTABLE_TESTING_KEYS_KEYED_OPS.closes, &guard, &hold, second, &place,
@@ -1930,7 +1950,7 @@ test_txn_memtable_index_tests_a_closed_record_takes_no_change(void)
 	HostSharedHeld held;
 	uint64		keys = txn_memtable_index_tests_keyed(772, 38, io, &held);
 	HostDeltaHold hold;
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	HostSharedGuard guard;
 	HostError	error;
 	TxnMemtableIndexOpen open;
@@ -1943,7 +1963,7 @@ test_txn_memtable_index_tests_a_closed_record_takes_no_change(void)
 	if (!host_delta_Hold_record(&hold, &TXN_MEMTABLE_TESTING_KEYS_AGED_OPS, keys, &record, &error))
 		STD_RESULT_EXPECT_FAILED(776, 52, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
-	if (!host_shared_Record_lock(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_TESTING_KEYS_LOCK, &guard, &error))
+	if (!host_delta_Record_lock(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_TESTING_KEYS_LOCK, &guard, &error))
 		STD_RESULT_EXPECT_FAILED(777, 57, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	if (!txn_memtable_index_open(&TXN_MEMTABLE_TESTING_KEYS_KEYED_OPS.closes, &guard, &open))
@@ -2155,7 +2175,7 @@ test_txn_memtable_index_tests_a_new_keys_version_and_node_go_together_on_a_fresh
 	uint8		b[40];
 	uint8		c[40];
 	HostDeltaHold hold;
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	HostSharedGuard guard;
 	HostError	error;
 	TxnMemtableIndexKeyedOpen open;
@@ -2186,7 +2206,7 @@ test_txn_memtable_index_tests_a_new_keys_version_and_node_go_together_on_a_fresh
 	if (!host_delta_Hold_record(&hold, &TXN_MEMTABLE_TESTING_KEYS_AGED_OPS, keys, &record, &error))
 		STD_RESULT_EXPECT_FAILED(691, 52, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
-	if (!host_shared_Record_lock(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_TESTING_KEYS_LOCK, &guard, &error))
+	if (!host_delta_Record_lock(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_TESTING_KEYS_LOCK, &guard, &error))
 		STD_RESULT_EXPECT_FAILED(692, 57, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	if (!txn_memtable_index_keyed_open(&TXN_MEMTABLE_TESTING_KEYS_KEYED_OPS, &guard, &open))
@@ -2234,8 +2254,10 @@ test_txn_memtable_index_tests_a_seek_past_the_last_key_leaves_its_node_as_it_was
 
 	(void) txn_memtable_index_tests_pushed_value(__LINE__, 5, io, keys, 0, "v");
 	txn_memtable_testing_numbered(1, &past);
-	if (!txn_memtable_index_tests_opened(io, keys, false, &hold, &guard, &error) ||
-		!txn_memtable_index_seek(&TXN_MEMTABLE_TESTING_KEYS_KEYED_OPS, &guard, &hold, past.ptr, past.len, &some, &node,
+	if (!txn_memtable_index_tests_opened(io, keys, false, &hold, &guard, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 5, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	if (!txn_memtable_index_seek(&TXN_MEMTABLE_TESTING_KEYS_KEYED_OPS, &guard, &hold, past.ptr, past.len, &some, &node,
 								 &error))
 		STD_RESULT_EXPECT_FAILED(__LINE__, 5, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);

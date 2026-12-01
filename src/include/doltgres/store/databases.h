@@ -35,6 +35,7 @@ extern bool store_databases_created(HostIoIo *io, uint32 template, uint32 databa
 extern bool store_databases_settled(HostIoIo *io, uint32 database, uint32 tablespace, bool committed,
 									HostError *error);
 extern bool store_databases_creation_ended(HostIoIo *io, bool committed, bool *settled, HostError *error);
+extern bool store_databases_move_ended(HostIoIo *io, bool committed, HostError *error);
 extern bool store_databases_started(HostIoIo *io, const TxnInsertPage *page, bool *loaded, HostError *error);
 extern bool store_databases_checkpointed(HostIoIo *io, HostError *error);
 extern bool store_databases_redo_settled(HostIoIo *io, const TxnInsertPage *page, uint64 xid, bool committed,
@@ -45,6 +46,7 @@ extern bool store_databases_conflicts(HostIoReadDoors io, uint32 database, bool 
 extern bool store_databases_redo_created(HostIoIo *io, const uint8 *body, size_t body_len, uint64 xid, HostLsn end,
 										 HostError *error);
 extern bool store_databases_redo_dropped(HostIoIo *io, const uint8 *body, size_t body_len, HostError *error);
+extern bool store_databases_named(const uint8 *body, size_t body_len, bool moved, uint32 *result, HostError *error);
 extern bool store_databases_moved_copy(HostIoIo *io, uint32 database, uint32 from, uint32 to, HostError *error);
 extern bool store_databases_marked_moves(HostIoIo *io, HostError *error);
 extern bool store_databases_moved_finish(HostIoIo *io, uint32 database, uint32 from, uint32 to, HostError *error);

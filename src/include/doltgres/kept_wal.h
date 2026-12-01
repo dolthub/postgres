@@ -36,18 +36,20 @@ extern void doltgres_warn_kept_wal(XLogRecPtr from, XLogRecPtr to, TimeLineID ti
 /*
  * doltgres_next_fork_record reads the first record of the fork's two resource
  * managers whose kind, 15 more under the second, is in a mask past a record's
- * end, in recovery up to the received WAL
- * when asked, writing it into a buffer, and returns the bytes it needs, or 0
- * for none.
+ * end, up to a position on a timeline when given one, else in recovery up to
+ * the received WAL when asked, writing it into a buffer, and returns the bytes
+ * it needs, or 0 for none.
  */
-extern uint64 doltgres_next_fork_record(XLogRecPtr from, RmgrId rmid, RmgrId second, uint32 kinds, bool received,
-										char *data, size_t len);
+extern uint64 doltgres_next_fork_record(XLogRecPtr from, XLogRecPtr upto, TimeLineID timeline, RmgrId rmid,
+										RmgrId second, uint32 kinds, bool received, char *data, size_t len);
 
 /*
  * doltgres_wal_outcomes reads, in recovery and ahead of replay, the outcomes
- * of the transactions whose records start between two positions into a buffer
- * of pairs, and returns how many there are.
+ * of the transactions whose records start between two positions, on a
+ * timeline or replay's for 0, into a buffer of pairs, and returns how many
+ * there are.
  */
-extern size_t doltgres_wal_outcomes(XLogRecPtr from, XLogRecPtr to, uint64 *pairs, size_t cap);
+extern size_t doltgres_wal_outcomes(XLogRecPtr from, XLogRecPtr to, TimeLineID timeline, uint64 *pairs,
+									size_t cap);
 
 #endif							/* DOLTGRES_KEPT_WAL_H */

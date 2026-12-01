@@ -369,6 +369,8 @@ txn_rewrite_keys_body(void *frame_)
 		if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 			return;
 		frame->hold_live = true;
+		host_delta_Hold_keep(&frame->hold);
+		host_delta_Hold_held(&frame->hold);
 		if (!txn_visible_next(frame->io, &frame->hold, host_shared_Held_record(frame->held), frame->has_after,
 							  frame->after.ptr, frame->after.len, TXN_MEMTABLE_TABLE_DIRECTION_FORWARD, frame->folded,
 							  &some, &next, frame->error))
@@ -398,15 +400,23 @@ txn_rewrite_keys_body(void *frame_)
 	}
 	for (size_t at = 0; at < frame->based_len; at++)
 	{
+		bool		ok;
+
 		if (STD_VEC_AT(&frame->handed, bool, at))
 			continue;
+		if (!host_delta_hold(frame->io, &frame->hold, frame->error))
+			return;
+		frame->hold_live = true;
 		std_vec_new(&frame->versions, sizeof(TxnMemtableVersionVersion), _Alignof(TxnMemtableVersionVersion));
 		frame->versions_live = true;
-		if (!frame->each(frame->each_captures, frame->io, frame->based[at].key.ptr, frame->based[at].key.len, true, at,
-						 &frame->versions, frame->error))
-			return;
+		ok = frame->each(frame->each_captures, frame->io, frame->based[at].key.ptr, frame->based[at].key.len, true, at,
+						 &frame->versions, frame->error);
 		frame->versions_live = false;
 		txn_memtable_version_versions_drop(&frame->versions, 0);
+		frame->hold_live = false;
+		host_delta_Hold_drop(&frame->hold);
+		if (!ok)
+			return;
 	}
 	frame->ok = true;
 }
@@ -423,7 +433,10 @@ txn_rewrite_keys_pad(void *frame_)
 		std_vec_free_Checked(&frame->after, 1, 1);
 	frame->has_after = false;
 	if (frame->hold_live)
+	{
+		host_delta_Hold_held(&frame->hold);
 		host_delta_Hold_drop(&frame->hold);
+	}
 	if (frame->handed_live)
 		std_vec_free_Checked(&frame->handed, sizeof(bool), _Alignof(bool));
 	if (frame->places_live)
@@ -842,11 +855,14 @@ typedef struct txn_rewrite_carried_closure_5_frame_t
 
 /*
  * txn_rewrite_carried_closure_5_body decides the place's take before its
- * window, then in one window appends the record and pushes the place's take,
- * the mark, the version, and the slot.
+ * window, then in one DELAY_CHKPT_START window appends the record, raises
+ * the counter past a put's tuple id, so a checkpoint whose redo point follows
+ * the record saves the raised counter (H1, H3; bugs row 594), and pushes the
+ * place's take, the mark, the version, and the slot.
  */
 static void
 txn_rewrite_carried_closure_5_body(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_rewrite_carried_closure_5_frame_t *frame = frame_;
 	txn_rewrite_carried_closure_5_captures_t *c = frame->captures;
@@ -884,6 +900,8 @@ txn_rewrite_carried_closure_5_body(void *frame_)
 		frame->body_live = false;
 		std_vec_free_Checked(&frame->body, 1, 1);
 	}
+	if (c->has_tuple)
+		txn_insert_raised_past(record, c->tuple.f0);
 	if (c->has_placed &&
 		!txn_insert_place_taken(io, frame->prepared, 0, c->change->writer, c->has_roomed, c->roomed, pushed.has_lsn,
 								pushed.lsn, c->placed, &frame->placing, frame->error))
@@ -927,6 +945,7 @@ txn_rewrite_carried_closure_5_pad(void *frame_)
 /* txn_rewrite_carried_closure_5 is carried's prepare's closure. */
 static bool
 txn_rewrite_carried_closure_5(void *captures, HostIoIo *io, TxnMemtableTablePreparedState *prepared, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_rewrite_carried_closure_5_frame_t frame = {.captures = captures, .io = io, .prepared = prepared,
 	.error = error};
@@ -1463,6 +1482,14 @@ txn_rewrite_carried_body_1(void *frame_)
 	}
 	if (frame->theirs.spaces.len > 0 || frame->theirs.carries.len > 0)
 	{
+		for (size_t s = 0; s < frame->theirs.spaces.len; s++)
+		{
+			const TxnRecordMapCarried *space = &STD_VEC_AT(&frame->theirs.spaces, TxnRecordMapCarried, s);
+
+			for (size_t v = 0; v < space->versions.len; v++)
+				txn_insert_raised_past(host_shared_Held_record(frame->held),
+									   STD_VEC_AT(&space->versions, TxnRecordCarriedTake, v).tuple.f0);
+		}
 		for (size_t k = 0; k < frame->theirs.carries.len; k++)
 		{
 			const TxnRecordRowChange *change = &STD_VEC_AT(&frame->theirs.carries, const TxnRewriteCarry *, k)->f0;
@@ -1471,6 +1498,7 @@ txn_rewrite_carried_body_1(void *frame_)
 
 			if (change->has_index || !txn_record_RowChange_put(change, &put))
 				continue;
+			txn_insert_raised_past(host_shared_Held_record(frame->held), put->tuple.f0);
 			carried = (TxnInsertCarriedPut)
 			{
 				put->tuple, put->heap_bytes, change->writer
@@ -1521,9 +1549,12 @@ txn_rewrite_carried_body_1(void *frame_)
  * spaced pushes them and its rows as own_carried does, above them. Under the
  * spill files' hold it logs, for a logged storage, each spilled key's map
  * versions as one record and each spilled row version's own record, whose
- * end each version keeps as its LSN; a lock is never logged. It leaves the
- * new storage's totals unknown, since no commit counts a carried version
- * (bugs row 316).
+ * end each version keeps as its LSN; a lock is never logged. It raises the
+ * new storage's counter past each spilled put's and map version's tuple id
+ * before any record, and past each own put's and map version's inside its
+ * record's window, so no insert takes one again, after a crash too (bugs
+ * rows 594 and 603). It leaves the new storage's
+ * totals unknown, since no commit counts a carried version (bugs row 316).
  */
 bool
 txn_rewrite_carried(HostIoIo *io, TreesStoreNodeStore store, const HostSharedHeld *held,
@@ -1885,10 +1916,12 @@ typedef struct txn_rewrite_spaced_closure_2_frame_t
 /*
  * txn_rewrite_spaced_closure_2_body appends the record of the prepare's group
  * of versions outside redo and pushes the group's versions in one window
- * (bugs row 372).
+ * (bugs row 372), raising the counter past each version's tuple id there
+ * (bugs row 603).
  */
 static void
 txn_rewrite_spaced_closure_2_body(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_rewrite_spaced_closure_2_frame_t *frame = frame_;
 	txn_rewrite_spaced_closure_2_captures_t *c = frame->captures;
@@ -1937,12 +1970,12 @@ txn_rewrite_spaced_closure_2_body(void *frame_)
 				return;
 		}
 		else if (!txn_memtable_map_took_Unit(io, frame->prepared, at, version->writer, room->has_roomed,
-											 room->roomed, has_lsn, lsn, false, unclaimed, 0, false, NULL, 0, NULL,
+											 room->roomed, has_lsn, lsn, false, unclaimed, 0, 0, false, NULL, 0, NULL,
 											 txn_rewrite_carried_value, (void *) version, NULL,
 											 txn_rewrite_carried_tuple, (void *) version, NULL, txn_rewrite_nothing,
 											 NULL, NULL, &taken, frame->error))
 			return;
-		txn_state_raised(c->record, STD_ADD(u64, version->tuple.f0, 1, 0, 0));
+		txn_insert_raised_past(c->record, version->tuple.f0);
 	}
 	if (frame->window_live)
 	{
@@ -1969,6 +2002,7 @@ txn_rewrite_spaced_closure_2_pad(void *frame_)
 static bool
 txn_rewrite_spaced_closure_2(void *captures, HostIoIo *io, TxnMemtableTablePreparedState *prepared,
 							 HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_rewrite_spaced_closure_2_frame_t frame = {.captures = captures, .io = io, .prepared = prepared,
 	.error = error};

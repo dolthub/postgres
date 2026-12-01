@@ -1,0 +1,9 @@
+error[E0499]: cannot borrow `*io` as mutable more than once at a time
+  --> tests/ui/raise_under_a_waitable.rs:22:16
+   |
+21 |     let state = waitable.lock(io);
+   |                               -- first mutable borrow occurs here
+22 |     stop.raise(io, chunks::stop::StopReason::Shutdown);
+   |                ^^ second mutable borrow occurs here
+23 |     drop(state);
+   |          ----- first borrow later used here

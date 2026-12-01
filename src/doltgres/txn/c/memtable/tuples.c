@@ -294,6 +294,7 @@ txn_memtable_tuples_Taken_drop(TxnMemtableTuplesTaken *self)
 /* txn_memtable_tuples_view lends one of a table's lists under its lock. */
 static HostDeltaListListView
 txn_memtable_tuples_view(const HostSharedGuard *guard, size_t list)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	return host_delta_list_Guard_list(guard, &TXN_MEMTABLE_TUPLES_TUPLES_AGED_OPS.shape, list);
 }
@@ -302,6 +303,7 @@ txn_memtable_tuples_view(const HostSharedGuard *guard, size_t list)
 static bool
 txn_memtable_tuples_word(const HostDeltaPageRef *page, uint64 at, bool place, uint32 line, uint32 col,
 						 HostDeltaWord *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	uint64		index = STD_MUL(u64, 2, STD_REM_FOLDED(u64, at, TXN_MEMTABLE_TUPLES_PER), line, col);
 
@@ -314,6 +316,7 @@ txn_memtable_tuples_word(const HostDeltaPageRef *page, uint64 at, bool place, ui
 static bool
 txn_memtable_tuples_slots_page(const HostDeltaListListView *slots, const HostDeltaHold *hold, uint64 at,
 							   HostDeltaPageRef *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	uint64		name;
 
@@ -352,6 +355,7 @@ txn_memtable_tuples_Retiring_retire(const TxnMemtableTuplesRetiring *self, HostI
 static bool
 txn_memtable_tuples_closed(HostSharedGuard *guard, const HostDeltaHold *hold, uint64 location, bool bytes,
 						   TxnMemtableTuplesRetiring *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostDeltaListListMut keys_mut = host_delta_list_GuardExclusive_list_mut(guard,
 																			&TXN_MEMTABLE_TUPLES_TUPLES_AGED_OPS.shape,
@@ -596,6 +600,7 @@ txn_memtable_tuples_pushed_pad_0(void *frame_)
 /* txn_memtable_tuples_pushed_body_0 is pushed's body. */
 static void
 txn_memtable_tuples_pushed_body_0(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_tuples_pushed_frame_0_t *frame = frame_;
 	HostDeltaListListMut keys = host_delta_list_GuardExclusive_list_mut(frame->open->guard,
@@ -632,7 +637,7 @@ txn_memtable_tuples_pushed_body_0(void *frame_)
 		txn_memtable_tuples_pushed_pad_0(frame);
 		return;
 	}
-	host_shared_Record_atomic(host_shared_Guard_record(frame->open->guard), TXN_MEMTABLE_TUPLES_RESERVED, op);
+	host_delta_Record_atomic(host_delta_Guard_record(frame->open->guard), TXN_MEMTABLE_TUPLES_RESERVED, op);
 	frame->result->place = txn_memtable_tuples_placed(newest, offset, frame->key_len);
 	frame->ok = true;
 	txn_memtable_tuples_pushed_pad_0(frame);
@@ -646,6 +651,7 @@ txn_memtable_tuples_pushed_body_0(void *frame_)
 static bool
 txn_memtable_tuples_pushed(TxnMemtableIndexOpen *open, const HostDeltaHold *hold, TxnMemtableTuplesTaken took,
 						   const uint8 *key, size_t key_len, TxnMemtableTableReservation *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_tuples_pushed_frame_0_t frame = {.open = open, .hold = hold, .took = took, .key = key,
 	.key_len = key_len, .result = result, .error = error, .spare_live = true};
@@ -782,10 +788,11 @@ txn_memtable_tuples_grown_filled(txn_memtable_tuples_grown_frame_0_t *frame, siz
 /* txn_memtable_tuples_grown_copied copies every used slot of the old table but a dropped one to the new slot pages. */
 static bool
 txn_memtable_tuples_grown_copied(txn_memtable_tuples_grown_frame_0_t *frame, uint64 count, uint64 *kept)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostSharedOp load = {.tag = HOST_SHARED_OP_LOAD};
-	uint64		old = host_shared_Record_atomic(host_shared_Guard_record(frame->guard), TXN_MEMTABLE_TUPLES_COUNT,
-												load);
+	uint64		old = host_delta_Record_atomic(host_delta_Guard_record(frame->guard), TXN_MEMTABLE_TUPLES_COUNT,
+											   load);
 	HostDeltaListListView old_slots = txn_memtable_tuples_view(frame->guard, TXN_MEMTABLE_TUPLES_SLOTS);
 	bool		no = false;
 
@@ -856,6 +863,7 @@ txn_memtable_tuples_grown_copied(txn_memtable_tuples_grown_frame_0_t *frame, uin
 /* txn_memtable_tuples_grown_named gathers the names of the old table's byte pages, then the fresh one's, and the new slot pages' names. */
 static bool
 txn_memtable_tuples_grown_named(txn_memtable_tuples_grown_frame_0_t *frame, uint64 *newest)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostDeltaListListView old_keys = txn_memtable_tuples_view(frame->guard, TXN_MEMTABLE_TUPLES_KEYS);
 	uint64		len = host_delta_list_ListView_len(&old_keys);
@@ -898,9 +906,10 @@ txn_memtable_tuples_grown_named(txn_memtable_tuples_grown_frame_0_t *frame, uint
 /* txn_memtable_tuples_grown_body_0 is grown's body. */
 static void
 txn_memtable_tuples_grown_body_0(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_tuples_grown_frame_0_t *frame = frame_;
-	HostSharedRecord record = host_shared_Guard_record(frame->guard);
+	HostDeltaRecord record = host_delta_Guard_record(frame->guard);
 	HostSharedOp op = {.tag = HOST_SHARED_OP_EXCHANGE};
 	HostSharedOp load = {.tag = HOST_SHARED_OP_LOAD};
 	HostSharedPast word;
@@ -962,7 +971,7 @@ txn_memtable_tuples_grown_body_0(void *frame_)
 	host_delta_Made_atomic(&frame->took.made, TXN_MEMTABLE_TUPLES_COUNT, op);
 	op.u.exchange.f1 = kept;
 	host_delta_Made_atomic(&frame->took.made, TXN_MEMTABLE_TUPLES_USED, op);
-	op.u.exchange.f1 = host_shared_Record_atomic(record, TXN_MEMTABLE_TUPLES_RESERVED, load);
+	op.u.exchange.f1 = host_delta_Record_atomic(record, TXN_MEMTABLE_TUPLES_RESERVED, load);
 	host_delta_Made_atomic(&frame->took.made, TXN_MEMTABLE_TUPLES_RESERVED, op);
 	if (!host_delta_Hold_page(frame->hold, host_delta_page_Page_named(newest), &page, frame->error) ||
 		!host_delta_PageRef_seal(&page, &TXN_MEMTABLE_TUPLES_TUPLES_AGED_OPS.shape, TXN_MEMTABLE_TUPLES_LOCK,
@@ -999,6 +1008,7 @@ txn_memtable_tuples_grown_body_0(void *frame_)
 static bool
 txn_memtable_tuples_grown(HostSharedGuard *guard, const HostDeltaHold *hold, HostSharedRecord state, uint64 location,
 						  TxnMemtableTuplesTaken took, TxnMemtableTuplesRetiring *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_tuples_grown_frame_0_t frame = {.guard = guard, .hold = hold, .state = state, .location = location,
 	.took = took, .result = result, .error = error, .made_live = took.has_made, .slots_live = true};
@@ -1064,6 +1074,7 @@ txn_memtable_tuples_reserve_pad_0(void *frame_)
 	}
 	if (frame->hold_live)
 	{
+		host_delta_Hold_held(&frame->hold);
 		frame->hold_live = false;
 		host_delta_Hold_drop(&frame->hold);
 	}
@@ -1151,6 +1162,7 @@ static bool
 txn_memtable_tuples_moved(HostSharedGuard *guard, const HostDeltaHold *hold, uint64 index, uint64 newest,
 						  const HostDeltaPageRef *open, TxnMemtableTuplesLive *live, size_t len, StdVec *retired,
 						  HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	uint64		mask = (UINT64CONST(1) << TXN_MEMTABLE_TUPLES_LENGTH) - 1;
 	uint64		bytes = 0;
@@ -1240,16 +1252,17 @@ txn_memtable_tuples_compacted_reserved(txn_memtable_tuples_compacted_frame_t *fr
  */
 static void
 txn_memtable_tuples_compacted_body(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_tuples_compacted_frame_t *frame = frame_;
 	HostSharedGuard *guard = frame->guard;
 	const HostDeltaHold *hold = frame->hold;
-	HostSharedRecord record = host_shared_Guard_record(guard);
+	HostDeltaRecord record = host_delta_Guard_record(guard);
 	HostSharedOp load = {.tag = HOST_SHARED_OP_LOAD};
-	uint64		count = host_shared_Record_atomic(record, TXN_MEMTABLE_TUPLES_COUNT, load);
-	uint64		held = host_shared_Record_atomic(record, TXN_MEMTABLE_TUPLES_USED, load) -
-		host_shared_Record_atomic(record, TXN_MEMTABLE_TUPLES_DEAD_COUNT, load);
-	uint64		reserved = host_shared_Record_atomic(record, TXN_MEMTABLE_TUPLES_RESERVED, load);
+	uint64		count = host_delta_Record_atomic(record, TXN_MEMTABLE_TUPLES_COUNT, load);
+	uint64		held = host_delta_Record_atomic(record, TXN_MEMTABLE_TUPLES_USED, load) -
+		host_delta_Record_atomic(record, TXN_MEMTABLE_TUPLES_DEAD_COUNT, load);
+	uint64		reserved = host_delta_Record_atomic(record, TXN_MEMTABLE_TUPLES_RESERVED, load);
 	HostDeltaListListView slots = txn_memtable_tuples_view(guard, TXN_MEMTABLE_TUPLES_SLOTS);
 	uint64		len = host_delta_list_ListView_len(&slots);
 	HostSharedOp exchange = {.tag = HOST_SHARED_OP_EXCHANGE};
@@ -1353,12 +1366,12 @@ txn_memtable_tuples_compacted_body(void *frame_)
 		host_delta_Word_store(&live[k].to_place, live[k].place);
 		host_delta_Word_store(&live[k].to_tid, live[k].tid);
 	}
-	exchange.u.exchange.f0 = host_shared_Record_atomic(record, TXN_MEMTABLE_TUPLES_USED, load);
+	exchange.u.exchange.f0 = host_delta_Record_atomic(record, TXN_MEMTABLE_TUPLES_USED, load);
 	exchange.u.exchange.f1 = frame->live.len;
-	host_shared_Record_atomic(record, TXN_MEMTABLE_TUPLES_USED, exchange);
-	exchange.u.exchange.f0 = host_shared_Record_atomic(record, TXN_MEMTABLE_TUPLES_DEAD_COUNT, load);
+	host_delta_Record_atomic(record, TXN_MEMTABLE_TUPLES_USED, exchange);
+	exchange.u.exchange.f0 = host_delta_Record_atomic(record, TXN_MEMTABLE_TUPLES_DEAD_COUNT, load);
 	exchange.u.exchange.f1 = 0;
-	host_shared_Record_atomic(record, TXN_MEMTABLE_TUPLES_DEAD_COUNT, exchange);
+	host_delta_Record_atomic(record, TXN_MEMTABLE_TUPLES_DEAD_COUNT, exchange);
 	frame->ok = host_pause(HOST_SHARED_GUARD_PAUSES(guard), "doltgres-tuples-compacting", frame->error);
 }
 
@@ -1395,6 +1408,7 @@ txn_memtable_tuples_compacted_pad(void *frame_)
  */
 static bool
 txn_memtable_tuples_compacted(HostSharedGuard *guard, const HostDeltaHold *hold, StdVec *retired, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_tuples_compacted_frame_t frame = {.guard = guard, .hold = hold, .retired = retired, .error = error};
 
@@ -1413,11 +1427,12 @@ txn_memtable_tuples_compacted(HostSharedGuard *guard, const HostDeltaHold *hold,
 static bool
 txn_memtable_tuples_reserve_open(txn_memtable_tuples_reserve_frame_0_t *frame, TxnMemtableIndexOpen *open,
 								 uint64 location, bool *done)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
-	HostSharedRecord record = host_shared_Guard_record(&frame->guard);
+	HostDeltaRecord record = host_delta_Guard_record(&frame->guard);
 	HostSharedOp load = {.tag = HOST_SHARED_OP_LOAD};
 	HostSharedOp add = {.tag = HOST_SHARED_OP_ADD, .u.add = 1};
-	uint64		count = host_shared_Record_atomic(record, TXN_MEMTABLE_TUPLES_COUNT, load);
+	uint64		count = host_delta_Record_atomic(record, TXN_MEMTABLE_TUPLES_COUNT, load);
 	HostDeltaListListView keys = txn_memtable_tuples_view(&frame->guard, TXN_MEMTABLE_TUPLES_KEYS);
 	uint64		newest = STD_SUB(u64, host_delta_list_ListView_len(&keys), 1,
 								 278, 26);
@@ -1436,9 +1451,9 @@ txn_memtable_tuples_reserve_open(txn_memtable_tuples_reserve_frame_0_t *frame, T
 	byte = txn_memtable_tuples_bytes(frame->key_len, true,
 									 STD_ADD(u64, host_delta_PageRef_filled(&page), host_delta_PageRef_room(&page),
 											 280, 40));
-	used = host_shared_Record_atomic(record, TXN_MEMTABLE_TUPLES_USED, load);
-	reserved = host_shared_Record_atomic(record, TXN_MEMTABLE_TUPLES_RESERVED, load);
-	dead = host_shared_Record_atomic(record, TXN_MEMTABLE_TUPLES_DEAD_COUNT, load);
+	used = host_delta_Record_atomic(record, TXN_MEMTABLE_TUPLES_USED, load);
+	reserved = host_delta_Record_atomic(record, TXN_MEMTABLE_TUPLES_RESERVED, load);
+	dead = host_delta_Record_atomic(record, TXN_MEMTABLE_TUPLES_DEAD_COUNT, load);
 	if (txn_memtable_tuples_full(used, reserved, count) && dead > 0 &&
 		2 * (used - dead + reserved + 1) <= count / 4 * 3)
 	{
@@ -1461,7 +1476,7 @@ txn_memtable_tuples_reserve_open(txn_memtable_tuples_reserve_frame_0_t *frame, T
 			if (!host_delta_PageRef_append(&page, &TXN_MEMTABLE_TUPLES_TUPLES_AGED_OPS.shape, TXN_MEMTABLE_TUPLES_LOCK,
 										   open->guard, frame->key, frame->key_len, &offset, frame->error))
 				return false;
-			host_shared_Record_atomic(record, TXN_MEMTABLE_TUPLES_RESERVED, add);
+			host_delta_Record_atomic(record, TXN_MEMTABLE_TUPLES_RESERVED, add);
 			frame->result->place = txn_memtable_tuples_placed(newest, offset, frame->key_len);
 			*done = true;
 			return true;
@@ -1499,7 +1514,7 @@ txn_memtable_tuples_reserve_body_0(void *frame_)
 	{
 		HostSharedPast word;
 		uint64		location;
-		HostSharedRecord record;
+		HostDeltaRecord record;
 		TxnMemtableIndexOpen open;
 		bool		done;
 		bool		ok;
@@ -1537,6 +1552,8 @@ txn_memtable_tuples_reserve_body_0(void *frame_)
 			return;
 		}
 		frame->hold_live = true;
+		host_delta_Hold_keep(&frame->hold);
+		host_delta_Hold_held(&frame->hold);
 		word = txn_memtable_tuples_word_of(frame->state);
 		if (!host_shared_Past_load(&word, &location))
 		{
@@ -1562,8 +1579,8 @@ txn_memtable_tuples_reserve_body_0(void *frame_)
 		}
 		if (!host_delta_Hold_record(&frame->hold, &TXN_MEMTABLE_TUPLES_TUPLES_AGED_OPS, location, &record,
 									frame->error) ||
-			!host_shared_Record_lock(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_TUPLES_LOCK,
-									 &frame->guard, frame->error))
+			!host_delta_Record_lock(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_TUPLES_LOCK,
+									&frame->guard, frame->error))
 		{
 			txn_memtable_tuples_reserve_pad_0(frame);
 			return;
@@ -1652,8 +1669,9 @@ txn_memtable_tuples_relocated_pad_0(void *frame_)
  */
 static bool
 txn_memtable_tuples_relocated_locked(txn_memtable_tuples_reserve_frame_0_t *frame, uint64 location, bool *locked)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	HostSharedPast word = txn_memtable_tuples_word_of(frame->state);
 	TxnMemtableIndexOpen open;
 	uint64		named;
@@ -1662,8 +1680,8 @@ txn_memtable_tuples_relocated_locked(txn_memtable_tuples_reserve_frame_0_t *fram
 	if (!host_shared_Past_load(&word, &named) || named != location)
 		return true;
 	if (!host_delta_Hold_record(&frame->hold, &TXN_MEMTABLE_TUPLES_TUPLES_AGED_OPS, location, &record, frame->error) ||
-		!host_shared_Record_lock(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_TUPLES_LOCK, &frame->guard,
-								 frame->error))
+		!host_delta_Record_lock(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_TUPLES_LOCK, &frame->guard,
+								frame->error))
 		return false;
 	frame->guard_live = true;
 	*locked = txn_memtable_index_open(&TXN_MEMTABLE_TUPLES_CLOSES_OPS, &frame->guard, &open) &&
@@ -1685,15 +1703,16 @@ txn_memtable_tuples_relocated_locked(txn_memtable_tuples_reserve_frame_0_t *fram
 static bool
 txn_memtable_tuples_relocated_want(txn_memtable_tuples_reserve_frame_0_t *frame, TxnMemtableTuplesWant *result,
 								   bool *some)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
-	HostSharedRecord record = host_shared_Guard_record(&frame->guard);
+	HostDeltaRecord record = host_delta_Guard_record(&frame->guard);
 	HostSharedOp load = {.tag = HOST_SHARED_OP_LOAD};
 	HostDeltaListListView keys = txn_memtable_tuples_view(&frame->guard, TXN_MEMTABLE_TUPLES_KEYS);
 	uint64		len = host_delta_list_ListView_len(&keys);
 	uint64		bytes = 0;
 
 	*some = false;
-	if (host_shared_Record_atomic(record, TXN_MEMTABLE_TUPLES_RESERVED, load) != 0)
+	if (host_delta_Record_atomic(record, TXN_MEMTABLE_TUPLES_RESERVED, load) != 0)
 		return true;
 	for (uint64 index = 0; index < len; index++)
 	{
@@ -1713,7 +1732,7 @@ txn_memtable_tuples_relocated_want(txn_memtable_tuples_reserve_frame_0_t *frame,
 	*result = (TxnMemtableTuplesWant)
 	{
 		.tag = TXN_MEMTABLE_TUPLES_WANT_GROW,
-			.count = host_shared_Record_atomic(record, TXN_MEMTABLE_TUPLES_COUNT, load),
+			.count = host_delta_Record_atomic(record, TXN_MEMTABLE_TUPLES_COUNT, load),
 			.keys = len + 1,
 			.byte = txn_memtable_tuples_bytes((size_t) bytes, false, 0),
 	};
@@ -1739,6 +1758,8 @@ txn_memtable_tuples_relocated_body_0(void *frame_)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	if (!txn_memtable_tuples_relocated_locked(frame, outer->location, &locked) ||
 		(locked && !txn_memtable_tuples_relocated_want(frame, &frame->want, &some)))
 		return;
@@ -1758,6 +1779,8 @@ txn_memtable_tuples_relocated_body_0(void *frame_)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	if (!txn_memtable_tuples_relocated_locked(frame, outer->location, &locked) ||
 		(locked && !txn_memtable_tuples_relocated_want(frame, &want, &some)))
 		return;
@@ -1782,6 +1805,8 @@ txn_memtable_tuples_relocated_body_0(void *frame_)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	frame->ok = true;
 	if (!host_shared_Past_load(&word, &moved))
 		return;
@@ -1908,6 +1933,7 @@ txn_memtable_tuples_held_pad_0(void *frame_)
 	}
 	if (frame->hold_live)
 	{
+		host_delta_Hold_held(&frame->hold);
 		frame->hold_live = false;
 		host_delta_Hold_drop(&frame->hold);
 	}
@@ -1921,17 +1947,18 @@ txn_memtable_tuples_held_pad_0(void *frame_)
 static bool
 txn_memtable_tuples_locked(txn_memtable_tuples_held_frame_0_t *frame, bool *some, uint64 *location,
 						   TxnMemtableIndexOpen *open, bool *opened)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostSharedPast word = txn_memtable_tuples_word_of(frame->state);
-	HostSharedRecord record;
+	HostDeltaRecord record;
 
 	*some = host_shared_Past_load(&word, location);
 	if (!*some)
 		return true;
 	if (!host_delta_Hold_record(&frame->hold, &TXN_MEMTABLE_TUPLES_TUPLES_AGED_OPS, *location, &record,
 								frame->error) ||
-		!host_shared_Record_lock(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_TUPLES_LOCK, &frame->guard,
-								 frame->error))
+		!host_delta_Record_lock(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_TUPLES_LOCK, &frame->guard,
+								frame->error))
 		return false;
 	frame->guard_live = true;
 	*opened = txn_memtable_index_open(&TXN_MEMTABLE_TUPLES_CLOSES_OPS, &frame->guard, open);
@@ -1942,6 +1969,7 @@ txn_memtable_tuples_locked(txn_memtable_tuples_held_frame_0_t *frame, bool *some
 static bool
 txn_memtable_tuples_dropped_one(txn_memtable_tuples_held_frame_0_t *frame, const HostDeltaListListView *slots,
 								uint64 count, uint64 tid)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	uint64		at = txn_memtable_tuples_slot(tid, count);
 
@@ -1962,7 +1990,7 @@ txn_memtable_tuples_dropped_one(txn_memtable_tuples_held_frame_0_t *frame, const
 			HostSharedOp add = {.tag = HOST_SHARED_OP_ADD, .u.add = 1};
 
 			host_delta_Word_store(&word, TXN_MEMTABLE_TUPLES_DEAD);
-			host_shared_Record_atomic(host_shared_Guard_record(&frame->guard), TXN_MEMTABLE_TUPLES_DEAD_COUNT, add);
+			host_delta_Record_atomic(host_delta_Guard_record(&frame->guard), TXN_MEMTABLE_TUPLES_DEAD_COUNT, add);
 			return true;
 		}
 		at = STD_REM(u64, STD_ADD(u64, at, 1, 445, 32), count, 445, 31);
@@ -1978,6 +2006,8 @@ txn_memtable_tuples_dropped_body_0(void *frame_)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	for (;;)
 	{
 		bool		some;
@@ -2001,7 +2031,7 @@ txn_memtable_tuples_dropped_body_0(void *frame_)
 			host_shared_Guard_drop(&frame->guard);
 			continue;
 		}
-		count = host_shared_Record_atomic(host_shared_Guard_record(&frame->guard), TXN_MEMTABLE_TUPLES_COUNT, load);
+		count = host_delta_Record_atomic(host_delta_Guard_record(&frame->guard), TXN_MEMTABLE_TUPLES_COUNT, load);
 		slots = txn_memtable_tuples_view(&frame->guard, TXN_MEMTABLE_TUPLES_SLOTS);
 		frame->ok = true;
 		for (size_t k = 0; k < frame->tids_len && frame->ok; k++)
@@ -2060,10 +2090,11 @@ txn_memtable_tuples_finish_pad_0(void *frame_)
 static bool
 txn_memtable_tuples_finish_stored(txn_memtable_tuples_finish_frame_0_t *frame, const HostDeltaHold *hold,
 								  TxnMemtableTableReservation reservation)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
-	HostSharedRecord record = host_shared_Guard_record(&frame->guard);
+	HostDeltaRecord record = host_delta_Guard_record(&frame->guard);
 	HostSharedOp load = {.tag = HOST_SHARED_OP_LOAD};
-	uint64		count = host_shared_Record_atomic(record, TXN_MEMTABLE_TUPLES_COUNT, load);
+	uint64		count = host_delta_Record_atomic(record, TXN_MEMTABLE_TUPLES_COUNT, load);
 	HostDeltaListListView slots = txn_memtable_tuples_view(&frame->guard, TXN_MEMTABLE_TUPLES_SLOTS);
 	uint64		at = txn_memtable_tuples_slot(frame->tid.f0, count);
 
@@ -2087,9 +2118,9 @@ txn_memtable_tuples_finish_stored(txn_memtable_tuples_finish_frame_0_t *frame, c
 				return false;
 			host_delta_Word_store(&place, reservation.place);
 			host_delta_Word_store(&word, STD_ADD(u64, frame->tid.f0, 1, 511, 28));
-			host_shared_Record_atomic(record, TXN_MEMTABLE_TUPLES_RESERVED, less);
+			host_delta_Record_atomic(record, TXN_MEMTABLE_TUPLES_RESERVED, less);
 			if (held == 0)
-				host_shared_Record_atomic(record, TXN_MEMTABLE_TUPLES_USED, more);
+				host_delta_Record_atomic(record, TXN_MEMTABLE_TUPLES_USED, more);
 			return true;
 		}
 		at = STD_REM(u64, STD_ADD(u64, at, 1, 518, 19), count, 518, 18);
@@ -2099,6 +2130,7 @@ txn_memtable_tuples_finish_stored(txn_memtable_tuples_finish_frame_0_t *frame, c
 /* txn_memtable_tuples_finish_body_0 is finish's body. */
 static void
 txn_memtable_tuples_finish_body_0(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_tuples_finish_frame_0_t *frame = frame_;
 	const HostDeltaHold *hold;
@@ -2111,7 +2143,7 @@ txn_memtable_tuples_finish_body_0(void *frame_)
 	{
 		HostSharedPast word = txn_memtable_tuples_word_of(state);
 		uint64		location;
-		HostSharedRecord record;
+		HostDeltaRecord record;
 		TxnMemtableIndexOpen open;
 
 		if (!host_shared_Past_load(&word, &location))
@@ -2120,7 +2152,7 @@ txn_memtable_tuples_finish_body_0(void *frame_)
 			return;
 		}
 		if (!host_delta_Hold_record(hold, &TXN_MEMTABLE_TUPLES_TUPLES_AGED_OPS, location, &record, frame->error) ||
-			!host_shared_Record_lock(record, frame->io, TXN_MEMTABLE_TUPLES_LOCK, &frame->guard, frame->error))
+			!host_delta_Record_lock(record, frame->io, TXN_MEMTABLE_TUPLES_LOCK, &frame->guard, frame->error))
 			return;
 		frame->guard_live = true;
 		if (txn_memtable_index_open(&TXN_MEMTABLE_TUPLES_CLOSES_OPS, &frame->guard, &open))
@@ -2160,6 +2192,8 @@ txn_memtable_tuples_given_body_0(void *frame_)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	for (;;)
 	{
 		bool		some;
@@ -2178,7 +2212,7 @@ txn_memtable_tuples_given_body_0(void *frame_)
 		{
 			HostSharedOp less = {.tag = HOST_SHARED_OP_ADD, .u.add = PG_UINT64_MAX};
 
-			host_shared_Record_atomic(host_shared_Guard_record(&frame->guard), TXN_MEMTABLE_TUPLES_RESERVED, less);
+			host_delta_Record_atomic(host_delta_Guard_record(&frame->guard), TXN_MEMTABLE_TUPLES_RESERVED, less);
 			frame->ok = true;
 			break;
 		}
@@ -2205,6 +2239,7 @@ txn_memtable_tuples_given(HostIoIo *io, HostSharedRecord state, HostError *error
 /* txn_memtable_tuples_get_found copies the key at a slot's place on the table's byte pages, under the table's guard. */
 static bool
 txn_memtable_tuples_get_found(txn_memtable_tuples_held_frame_0_t *frame, uint64 place)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostDeltaListListView keys = txn_memtable_tuples_view(&frame->guard, TXN_MEMTABLE_TUPLES_KEYS);
 	uint64		name;
@@ -2240,10 +2275,11 @@ txn_memtable_tuples_get_found(txn_memtable_tuples_held_frame_0_t *frame, uint64 
  */
 static bool
 txn_memtable_tuples_get_open(txn_memtable_tuples_held_frame_0_t *frame, bool *found)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostSharedOp load = {.tag = HOST_SHARED_OP_LOAD};
-	uint64		count = host_shared_Record_atomic(host_shared_Guard_record(&frame->guard), TXN_MEMTABLE_TUPLES_COUNT,
-												  load);
+	uint64		count = host_delta_Record_atomic(host_delta_Guard_record(&frame->guard), TXN_MEMTABLE_TUPLES_COUNT,
+												 load);
 	HostDeltaListListView slots = txn_memtable_tuples_view(&frame->guard, TXN_MEMTABLE_TUPLES_SLOTS);
 	uint64		at = txn_memtable_tuples_slot(frame->tid.f0, count);
 
@@ -2282,11 +2318,13 @@ txn_memtable_tuples_get_body_0(void *frame_)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	for (;;)
 	{
 		HostSharedPast word = txn_memtable_tuples_word_of(frame->state);
 		uint64		location;
-		HostSharedRecord record;
+		HostDeltaRecord record;
 		bool		found;
 
 		if (!host_shared_Past_load(&word, &location))
@@ -2298,8 +2336,8 @@ txn_memtable_tuples_get_body_0(void *frame_)
 		if (!host_delta_Hold_record(&frame->hold, &TXN_MEMTABLE_TUPLES_TUPLES_AGED_OPS, location, &record,
 									frame->error) ||
 			!host_pause(HOST_SHARED_IO_PAUSES(frame->io), "doltgres-tuples-reading", frame->error) ||
-			!host_shared_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_TUPLES_LOCK,
-											&frame->guard, frame->error))
+			!host_delta_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_TUPLES_LOCK,
+										   &frame->guard, frame->error))
 			break;
 		frame->guard_live = true;
 		if (txn_memtable_index_closed(&TXN_MEMTABLE_TUPLES_CLOSES_OPS, &frame->guard))
@@ -2344,13 +2382,15 @@ txn_memtable_tuples_retired_when_body_0(void *frame_)
 	HostSharedPast word = txn_memtable_tuples_word_of(frame->state);
 	HostSharedOp load = {.tag = HOST_SHARED_OP_LOAD};
 	uint64		location;
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	uint64		rows;
 	bool		cleared;
 
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	if (!host_shared_Past_load(&word, &location))
 	{
 		frame->ok = true;
@@ -2358,8 +2398,8 @@ txn_memtable_tuples_retired_when_body_0(void *frame_)
 		return;
 	}
 	if (!host_delta_Hold_record(&frame->hold, &TXN_MEMTABLE_TUPLES_TUPLES_AGED_OPS, location, &record, frame->error) ||
-		!host_shared_Record_lock(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_TUPLES_LOCK, &frame->guard,
-								 frame->error))
+		!host_delta_Record_lock(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_TUPLES_LOCK, &frame->guard,
+								frame->error))
 	{
 		txn_memtable_tuples_held_pad_0(frame);
 		return;
@@ -2367,7 +2407,7 @@ txn_memtable_tuples_retired_when_body_0(void *frame_)
 	frame->guard_live = true;
 	if (!txn_memtable_index_closed(&TXN_MEMTABLE_TUPLES_CLOSES_OPS, &frame->guard) &&
 		(!frame->emptied ||
-		 (host_shared_Record_atomic(record, TXN_MEMTABLE_TUPLES_RESERVED, load) == 0 &&
+		 (host_delta_Record_atomic(record, TXN_MEMTABLE_TUPLES_RESERVED, load) == 0 &&
 		  !txn_memtable_table_memtable(&TXN_MEMTABLE_TABLE_ROWS_TREE_OPS, frame->state, &rows))))
 	{
 		std_vec_new(&frame->retiring.names, sizeof(uint64), _Alignof(uint64));
@@ -2604,6 +2644,7 @@ txn_memtable_tuples_tests_counts_pad_0(void *frame_)
 	}
 	if (frame->hold_live)
 	{
+		host_delta_Hold_held(&frame->hold);
 		frame->hold_live = false;
 		host_delta_Hold_drop(&frame->hold);
 	}
@@ -2615,7 +2656,7 @@ txn_memtable_tuples_tests_counts_body_0(void *frame_)
 {
 	txn_memtable_tuples_tests_counts_frame_0_t *frame = frame_;
 	HostSharedPast word = txn_memtable_tuples_word_of(frame->state);
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	HostSharedOp load = {.tag = HOST_SHARED_OP_LOAD};
 	HostDeltaListListView keys;
 	uint64		location;
@@ -2623,6 +2664,8 @@ txn_memtable_tuples_tests_counts_body_0(void *frame_)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	if (!host_shared_Past_load(&word, &location))
 	{
 		*frame->error = txn_memtable_testing_failed("no table");
@@ -2631,16 +2674,16 @@ txn_memtable_tuples_tests_counts_body_0(void *frame_)
 	}
 	if (!host_delta_Hold_record(&frame->hold, &TXN_MEMTABLE_TUPLES_TUPLES_AGED_OPS, location, &record,
 								frame->error) ||
-		!host_shared_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_TUPLES_LOCK,
-										&frame->guard, frame->error))
+		!host_delta_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_TUPLES_LOCK,
+									   &frame->guard, frame->error))
 	{
 		txn_memtable_tuples_tests_counts_pad_0(frame);
 		return;
 	}
 	frame->guard_live = true;
-	frame->result->count = host_shared_Record_atomic(record, TXN_MEMTABLE_TUPLES_COUNT, load);
-	frame->result->used = host_shared_Record_atomic(record, TXN_MEMTABLE_TUPLES_USED, load);
-	frame->result->reserved = host_shared_Record_atomic(record, TXN_MEMTABLE_TUPLES_RESERVED, load);
+	frame->result->count = host_delta_Record_atomic(record, TXN_MEMTABLE_TUPLES_COUNT, load);
+	frame->result->used = host_delta_Record_atomic(record, TXN_MEMTABLE_TUPLES_USED, load);
+	frame->result->reserved = host_delta_Record_atomic(record, TXN_MEMTABLE_TUPLES_RESERVED, load);
 	keys = txn_memtable_tuples_view(&frame->guard, TXN_MEMTABLE_TUPLES_KEYS);
 	frame->result->pages = 0;
 	frame->result->byte_page = 0;
@@ -3118,6 +3161,7 @@ static HostDeltaPageRef
 txn_memtable_tuples_tests_page_of(uint32 get_line, uint32 get_col, uint32 page_line, uint32 page_col,
 								  const HostSharedGuard *guard,
 								  const HostDeltaHold *hold, size_t list)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostDeltaListListView view = txn_memtable_tuples_view(guard, list);
 	HostDeltaPageRef page;
@@ -3153,7 +3197,7 @@ test_txn_memtable_tuples_tests_a_tables_first_pages_are_the_smallest_that_hold_t
 		HostSharedHeld held = txn_memtable_testing_created(io, databases[k]);
 		HostSharedPast word = txn_memtable_tuples_word_of(host_shared_Held_record(&held));
 		HostDeltaHold hold;
-		HostSharedRecord record;
+		HostDeltaRecord record;
 		HostSharedGuard guard;
 		HostDeltaPageRef slots;
 		HostDeltaPageRef byte;
@@ -3177,8 +3221,8 @@ test_txn_memtable_tuples_tests_a_tables_first_pages_are_the_smallest_that_hold_t
 		if (!host_delta_Hold_record(&hold, &TXN_MEMTABLE_TUPLES_TUPLES_AGED_OPS, location, &record, &error))
 			STD_RESULT_EXPECT_FAILED(820, 58, "called `Result::unwrap()` on an `Err` value", &error,
 									 host_Error_Debug_fmt);
-		if (!host_shared_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_TUPLES_LOCK, &guard,
-											&error))
+		if (!host_delta_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_TUPLES_LOCK, &guard,
+										   &error))
 			STD_RESULT_EXPECT_FAILED(821, 62, "called `Result::unwrap()` on an `Err` value", &error,
 									 host_Error_Debug_fmt);
 		slots = txn_memtable_tuples_tests_page_of(822, 86, 822, 97, &guard, &hold,
@@ -3207,7 +3251,7 @@ txn_memtable_tuples_tests_sized(HostIoIo *io, HostSharedRecord state)
 {
 	HostSharedPast word = txn_memtable_tuples_word_of(state);
 	HostDeltaHold hold;
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	HostSharedGuard guard;
 	HostDeltaListListView lists[2];
 	HostError	error;
@@ -3220,8 +3264,8 @@ txn_memtable_tuples_tests_sized(HostIoIo *io, HostSharedRecord state)
 	if (!host_shared_Past_load(&word, &location))
 		STD_OPTION_UNWRAP_FAILED(__LINE__, 1);
 	if (!host_delta_Hold_record(&hold, &TXN_MEMTABLE_TUPLES_TUPLES_AGED_OPS, location, &record, &error) ||
-		!host_shared_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_TUPLES_LOCK, &guard,
-										&error))
+		!host_delta_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_TUPLES_LOCK, &guard,
+									   &error))
 		STD_RESULT_EXPECT_FAILED(__LINE__, 1, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	lists[0] = txn_memtable_tuples_view(&guard, TXN_MEMTABLE_TUPLES_SLOTS);
@@ -3543,7 +3587,7 @@ txn_memtable_tuples_tests_mid_move(void *captures, HostIoIo *io, HostError *erro
 	HostSharedHeld held;
 	HostSharedPast word;
 	HostDeltaHold hold;
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	uint64		named;
 
 	if (!txn_memtable_testing_stated(io, 9444, &held, error))

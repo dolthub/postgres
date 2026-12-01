@@ -1,0 +1,29 @@
+[package]
+name = "trees"
+description = "Prolly trees: content-defined, history-independent search trees of chunks, and blob trees"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[package.metadata.verus]
+verify = true
+
+[dependencies]
+parking_lot = "0.12"
+chunks = { path = "../chunks" }
+elsa = "1"
+generativity = "1"
+scc = "3.8.8"
+# Verus' library of specifications and proofs, which a normal build erases, pinned to the Verus release in out/verus.
+vstd = "=0.0.0-2026-11-01-0251"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[dev-dependencies]
+chunks = { path = "../chunks", features = ["testing"] }
+dhat = "0.3"
+tempfile = "3"
+trybuild = "1"
+
+[lints]
+workspace = true

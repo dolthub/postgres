@@ -36,14 +36,15 @@ my $rows = $commits * $each;
 my $node = PostgreSQL::Test::Cluster->new('main');
 $node->init;
 $node->append_conf('postgresql.conf',
-	"delta_memory = 16MB\nfold_threshold = 1GB\nfold_timeout = 3600s\nautovacuum = off"
+	"delta_memory = 16MB\nfold_threshold = 1GB\nfold_timeout = 3600s\nautovacuum = off\ncheckpoint_timeout = 1h"
 );
 $node->start;
 
 # Each commit's writer spills its own versions before it commits, into files
 # of its own transaction, so the table lists a file or more for every commit;
 # the delta never reaches its budget, so no writer asks the fold launcher for
-# a fold that would take the files away.
+# a fold that would take the files away, and no checkpoint comes due on a slow
+# build to write the delta as runs and take them either (bugs row 537).
 $node->safe_psql('postgres',
 	'CREATE EXTENSION doltgres_test; CREATE TABLE spilled (k int4 PRIMARY KEY, pad text)'
 );

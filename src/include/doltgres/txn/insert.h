@@ -308,7 +308,8 @@ extern bool txn_insert_based(HostIoIo *io, TreesStoreNodeStore store, const Host
 							 HostError *error);
 extern bool txn_insert_resolving(HostIoIo *io, const HostDeltaHold *hold, HostSharedRecord record, const uint8 *key,
 								 size_t key_len, const TxnInsertUnique *read, TxnVisibleResolved *result_0,
-								 bool *has_result_1, TxnMemtableVersionHandle *result_1, HostError *error);
+								 bool *has_result_1, TxnMemtableVersionHandle *result_1, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern TxnInsertRechecked txn_insert_rechecked(HostIoKeyIo *io, HostSharedRecord record, const TxnInsertUnique *read,
 											   uint32 stripe, TxnInsertProgress *progress);
 extern bool txn_insert_waited(HostIoIo *io, HostIoWaits *waits, uint32 index, HostXid xid, bool has_tid, HostRow tid,
@@ -347,11 +348,13 @@ extern bool txn_insert_carried_takes(HostIoIo *io, TreesStoreNodeStore store, co
 									 StdVec *result, HostError *error);
 extern bool txn_insert_place_decided(HostIoTakesShort io, TxnMemtableTablePreparedState *prepared, size_t take,
 									 HostSharedRecord record, const TxnInsertPlaced *placed,
-									 TxnMemtableMapDecision *result, bool *moved, HostError *error);
+									 TxnMemtableMapDecision *result, bool *moved, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_insert_place_taken(HostIoTakesShort io, TxnMemtableTablePreparedState *prepared, size_t take,
 								   TxnMemtableVersionWriter writer, bool has_roomed, TxnStatusRoomed roomed,
 								   bool has_lsn, uint64 lsn, const TxnInsertPlaced *placed,
-								   const TxnMemtableMapDecision *decision, HostError *error);
+								   const TxnMemtableMapDecision *decision, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_insert_Room_fits(const TxnInsertRoom *self, uint64 free, uint16 offset);
 extern uint64 txn_insert_Room_need(const TxnInsertRoom *self);
 extern bool txn_insert_insert(HostIoIo *io, TreesStoreNodeStore store, const HostSharedHeld *held,
@@ -381,6 +384,7 @@ extern bool txn_insert_redo_left(HostIoIo *io, TreesStoreNodeStore store, const 
 								 const TxnRecordPageLeft *left, uint64 end, const TxnInsertPage *page,
 								 HostError *error);
 extern void txn_insert_runs_passed(HostIoIo *io, uint64 end);
+extern void txn_insert_raised_past(HostSharedRecord record, uint64 tid);
 extern bool txn_insert_run_out(HostIoIo *io, const TxnInsertRun *run, const HostSharedHeld *held,
 							   TxnMemtableMapMap map, uint32 key, bool *result, HostError *error);
 

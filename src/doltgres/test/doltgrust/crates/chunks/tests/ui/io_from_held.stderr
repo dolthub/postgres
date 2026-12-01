@@ -1,0 +1,24 @@
+error[E0277]: the trait bound `Held: IoDoors` is not satisfied
+  --> tests/ui/io_from_held.rs:20:30
+   |
+20 |     chunks::file::write_file(held, std::path::Path::new("file"), b"bytes").unwrap();
+   |     ------------------------ ^^^^ the trait `IoDoors` is not implemented for `Held`
+   |     |
+   |     required by a bound introduced by this call
+   |
+help: the following other types implement trait `IoDoors`
+  --> src/thread.rs
+   |
+   | impl IoDoors for Io {}
+   | ^^^^^^^^^^^^^^^^^^^ `chunks::thread::Io`
+...
+   | impl IoDoors for ShortIo<'_> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `ShortIo<'_>`
+...
+   | impl IoDoors for EndIo<'_> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^ `EndIo<'_>`
+note: required by a bound in `write_file`
+  --> src/file.rs
+   |
+   | pub fn write_file(io: &mut impl IoDoors, path: &Path, bytes: &[u8]) -> Result<()> {
+   |                                 ^^^^^^^ required by this bound in `write_file`

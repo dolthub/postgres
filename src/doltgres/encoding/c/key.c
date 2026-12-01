@@ -463,11 +463,11 @@ encoding_key_numeric(StdVec *out, const EncodingKeyNumeric *value)
 			std_vec_u8_push_Checked(out, 0x06);
 			return;
 		case ENCODING_KEY_NUMERIC_FINITE:
-			negative = value->u.finite.negative;
-			digits = value->u.finite.digits.digits;
-			exponent = value->u.finite.exponent;
 			break;
 	}
+	negative = value->u.finite.negative;
+	digits = value->u.finite.digits.digits;
+	exponent = value->u.finite.exponent;
 	first = encoding_key_first_nonzero(digits.ptr, digits.len);
 	if (first == digits.len)
 	{

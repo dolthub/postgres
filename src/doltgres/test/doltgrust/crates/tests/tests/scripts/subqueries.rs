@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! The fork's replacement, without the assertions of Doltgrust's own plans, which Postgres' EXPLAIN doesn't show,
+//! for Doltgrust's crates/tests/tests/scripts/subqueries.rs at 1cc06b328cd9.
+
 use harness::oid::*;
 use harness::pgx::Time;
 use harness::plan::PlanFact;
@@ -104,11 +107,6 @@ fn test_exist_subquery() {
             ],
             assertions: &[
                 ScriptTestAssertion {
-                    query: "EXPLAIN SELECT * FROM a WHERE EXISTS (SELECT 1 FROM b WHERE a.x = b.x);",
-                    expected: Expected::Plan(&[PlanFact::Join { kind: "HashJoin", left: "a", right: "b" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
                     query: "SELECT * FROM a WHERE EXISTS (SELECT 1 FROM b WHERE a.x = b.x) ORDER BY id;",
                     expected: Expected::Rows {
                         columns: &[Column("id", INT4), Column("x", INT4)],
@@ -118,11 +116,6 @@ fn test_exist_subquery() {
                         ],
                         tag: "SELECT 2",
                     },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT * FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE a.x = b.x);",
-                    expected: Expected::Plan(&[PlanFact::Join { kind: "AntiJoin", left: "a", right: "b" }, PlanFact::FullScan { table: "a" }, PlanFact::FullScan { table: "b" }]),
                     ..A
                 },
                 ScriptTestAssertion {

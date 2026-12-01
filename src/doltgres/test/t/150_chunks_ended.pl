@@ -20,7 +20,9 @@
 # after it; and at delta_memory 1MB, rows inserted, half deleted,
 # and folded in one transaction, an update of half of them, a save, and a fold
 # leave the delta room for the update of the other half, which finishes (bugs
-# row 407).
+# row 407); and the delta's readings count only pages a free pass couldn't
+# free, once a pass left none, so a reader holding the delta doesn't skew
+# them (bugs row 567).
 
 use strict;
 use warnings FATAL => 'all';
@@ -28,13 +30,25 @@ use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
 
-# used returns the bytes the delta holds after a free pass, which frees what removals retired before it.
+# used returns the bytes the delta holds after a free pass that left no
+# retirement unfreed, once one does, so a reader's epoch covering a retirement
+# doesn't count it (bugs row 567); it fails naming the bytes used when a
+# retirement stays unfreed past the default timeout.
 sub used
 {
 	my ($node) = @_;
 
-	$node->safe_psql('postgres', 'SELECT doltgres_test_delta(23, 0, 0)');
-	return $node->safe_psql('postgres', 'SELECT doltgres_test_delta(0, 0, 0)');
+	foreach (1 .. 10 * $PostgreSQL::Test::Utils::timeout_default)
+	{
+		my $used =
+		  $node->safe_psql('postgres',
+			'SELECT doltgres_test_delta(23, 0, 0)');
+		return $used if $used >= 0;
+		select(undef, undef, undef, 0.1);
+	}
+	die 'a retirement stayed unfreed past the timeout, with '
+	  . $node->safe_psql('postgres', 'SELECT doltgres_test_delta(0, 0, 0)')
+	  . ' bytes used';
 }
 
 # folded folds a table and its TOAST storage, whose value map names the table's out-of-line values.
@@ -130,5 +144,71 @@ is($code, 0, 'the update of the other half finishes') or diag($stderr);
 is($small->safe_psql('postgres', "SELECT count(*), sum(length(v)) FROM restarted"),
 	'200|640200', 'every value reads back after the updates');
 $small->stop;
+
+# A reader holding the delta from before a retirement keeps a free pass from
+# freeing the retired pages: a reading after that pass counts them, above the
+# reading before the inserts the fold retired, as the small delta's check above
+# once failed (bugs row 566), and the settled reading answers none until the
+# reader ends, then the delta's size without them, not above it (bugs row 567).
+SKIP:
+{
+	skip 'Injection points not supported by this build', 4
+	  if $ENV{enable_injection_points} ne 'yes';
+	my $held = PostgreSQL::Test::Cluster->new('held');
+	$held->init;
+	$held->append_conf('postgresql.conf',
+		"fold_threshold = 1GB\nfold_timeout = 3600s");
+	$held->start;
+	$held->safe_psql(
+		'postgres', q{
+CREATE EXTENSION doltgres_test;
+CREATE EXTENSION injection_points;
+CREATE TABLE reading (k int4 PRIMARY KEY, v int4, w text);
+CREATE INDEX ON reading (v);
+INSERT INTO reading SELECT g, g, 'old' FROM generate_series(1, 100) g;
+SELECT doltgres_test_fold('reading');
+UPDATE reading SET w = 'new' WHERE k = 3;
+CREATE TABLE retiring (k int4 PRIMARY KEY, v text);
+});
+	my $before = used($held);
+	$held->safe_psql('postgres',
+		"INSERT INTO retiring SELECT g, repeat('r', 200) FROM generate_series(1, 1000) g"
+	);
+	my $reader = $held->background_psql('postgres');
+	$reader->query_safe(
+		"SELECT injection_points_set_local(); SELECT injection_points_attach('doltgres-fetch-key-read', 'wait')"
+	);
+	$reader->query_until(qr/held/,
+		"\\echo held\nSET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_indexonlyscan = off; SELECT count(*) FROM reading WHERE v <= 3;\n"
+	);
+	$held->wait_for_event('client backend', 'doltgres-fetch-key-read');
+	$held->safe_psql('postgres', "SELECT doltgres_test_fold('retiring')");
+	my ($settled, $passed) = split /\n/,
+	  $held->safe_psql('postgres',
+		'SELECT doltgres_test_delta(23, 0, 0); SELECT doltgres_test_delta(0, 0, 0)'
+	  );
+	is($settled, '-1',
+		'the settled reading answers none while a reader holds the delta from before a retirement'
+	);
+	$held->safe_psql('postgres',
+		"SELECT injection_points_detach('doltgres-fetch-key-read'); SELECT injection_points_wakeup('doltgres-fetch-key-read')"
+	);
+	$reader->query_safe('SELECT 1');
+	$reader->quit;
+	my $after = used($held);
+	note(
+		"a pass under the reader read $passed bytes used, the settled reading $after after it"
+	);
+	cmp_ok($after, '<', $passed,
+		'a reading after a pass under the reader counted the retired pages the settled reading frees'
+	);
+	cmp_ok($passed, '>', $before,
+		'a reading after a pass under the reader is above the reading before the inserts'
+	);
+	cmp_ok($after, '<=', $before,
+		'the settled reading after the reader ends is not above the reading before the inserts'
+	);
+	$held->stop;
+}
 
 done_testing();

@@ -24,6 +24,7 @@
 #include "doltgres/host/io.h"
 #include "doltgres/host/lib.h"
 #include "doltgres/host/shared.h"
+#include "doltgres/std/vec.h"
 
 /*
  * STORE_KEPT_REDO_INDEX is KeptRedo's atomic: the redo point of the
@@ -40,11 +41,25 @@
  */
 #define STORE_CAPTURE_REDO_INDEX 1
 
+/*
+ * STORE_BEHIND_INDEX is Behind's atomic: the oldest position a repository's
+ * behind record holds, from which the WAL is kept, or zero for none (PLAN.md's
+ * Format, "Behind records").
+ */
+#define STORE_BEHIND_INDEX 2
+
 extern const HostSharedSingleOps STORE_STORE_STATE_SINGLE_OPS;
 
 extern bool store_checkpoint(HostIoIo *io, HostLsn redo, HostError *error);
 extern bool store_kept(HostIoIo *io, HostLsn checkpoint, HostError *error);
+extern void store_kept_bound(HostIoIo *io, HostLsn to, uint32 *timeline, HostLsn *upto);
 extern bool store_read_kept_wal(HostIoIo *io, HostLsn from, HostLsn to, HostError *error);
+extern bool store_behind_started(HostIoIo *io, HostLsn redo, StdVec *replays, HostError *error);
+extern bool store_behind_of(HostIoIo *io, uint32 database, bool *has_result, HostLsn *result, HostError *error);
+extern bool store_behind_replayed(HostIoIo *io, uint32 database, HostError *error);
+extern bool store_behind_checkpointed(HostIoIo *io, HostLsn kept, const StdVec *uneven, HostError *error);
+extern bool store_behind_hold(HostLsn *result, HostError *error);
+extern bool store_behind_skipped(HostIoIo *io, uint32 database, uint32 own, HostLsn position, HostError *error);
 extern bool store_kept_segment(HostIoIo *io, uint64 segment, uint64 segment_size, uint64 *result,
 							   HostError *error);
 
@@ -55,6 +70,7 @@ extern void test_store_tests_before_the_first_checkpoint_nothing_is_kept_past_wh
 extern void test_store_tests_a_checkpoint_reads_the_wal_it_keeps_only_while_a_manifest_is_marked(void);
 extern void test_store_tests_a_checkpoint_warns_of_a_manifest_it_cant_write_once_more_and_evens_the_others(void);
 extern void test_store_tests_a_read_of_the_kept_wal_stands_where_the_servers_wal_does(void);
+extern void test_store_tests_a_checkpoint_that_fails_dropping_the_kept_generations_ends_its_collection(void);
 #endif
 
 #endif							/* DOLTGRES_STORE_LIB_H */

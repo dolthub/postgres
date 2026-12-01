@@ -17,8 +17,8 @@
 # backend that holds the fork's lock makes another wait and then see what it
 # stored, an error under the lock leaves the session's interrupts balanced,
 # backends that took the lock exit cleanly, the lock's measurement runs each
-# way, an error inside an escalating wrapper becomes a PANIC, and extensions
-# keep every LWLock tranche stock gives them.
+# way, an error inside an escalating wrapper becomes a PANIC, extensions keep
+# every LWLock tranche stock gives them, and each aged kind's number names it.
 
 use strict;
 use warnings FATAL => 'all';
@@ -145,5 +145,11 @@ ok( $out eq '254'
 	  && $err =~
 	  /maximum number of tranches already registered\nDETAIL:  No more than 256 tranches may be registered\./,
 	'extensions keep every tranche stock gives');
+
+# A process resolves the region's aged kinds once: each number among them
+# names an aged kind whose number it is, a shape's id names its kind, a pooled
+# kind has no aged number, and an unlisted id names none (bugs row 512).
+cmp_ok($node->safe_psql('postgres', 'SELECT doltgres_test_delta(94, 0, 0)'),
+	'>', 1, "each aged kind's number names it, and each shape's id its kind");
 
 done_testing();

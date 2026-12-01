@@ -139,6 +139,44 @@
  */
 #define TXN_STATE_ROLLING (38 + TXN_FREE_SPACE_CATEGORIES)
 
+/*
+ * TXN_STATE_ENDED is Ended, the greatest end of a transaction-end record of a
+ * writer of the storage, raised after the record (bugs row 576).
+ */
+#define TXN_STATE_ENDED (39 + TXN_FREE_SPACE_CATEGORIES)
+
+/*
+ * TXN_STATE_FOLDED is Folded, the point the storage's last completed fold
+ * reached; outside recovery the storage is due a fold only while Ended is
+ * past it, as Doltgrust folds only trees with commits (bugs row 576).
+ */
+#define TXN_STATE_FOLDED (40 + TXN_FREE_SPACE_CATEGORIES)
+
+/*
+ * TXN_STATE_KEPT is Kept, one past the count of finished prepared
+ * transactions its last completed fold read when it left versions unfolded,
+ * zero when it left none: the storage is due again once a prepared
+ * transaction finishes after that read, since a prepared transaction's
+ * finish marks no storage (bugs row 576).
+ */
+#define TXN_STATE_KEPT (41 + TXN_FREE_SPACE_CATEGORIES)
+
+/*
+ * TXN_STATE_LOOSE is Loose, the count of versions with no writer xid and no
+ * LSN pushed into the storage, which any fold applies, and TXN_STATE_LOOSE_SEEN
+ * the count its last completed fold read before its walk: the storage is due
+ * while the count is past it (bugs row 585).
+ */
+#define TXN_STATE_LOOSE (42 + TXN_FREE_SPACE_CATEGORIES)
+#define TXN_STATE_LOOSE_SEEN (43 + TXN_FREE_SPACE_CATEGORIES)
+
+/*
+ * TXN_STATE_TRUNCATED is Truncated, the end LSN of the last VACUUM truncation
+ * the counter holds, saved beside the counter so a truncation's redo never
+ * lowers a counter a checkpoint saved after it (bugs row 590).
+ */
+#define TXN_STATE_TRUNCATED (44 + TXN_FREE_SPACE_CATEGORIES)
+
 /* TXN_STATE_DROPPED_NAP_MICROS is how long a save naps between its looks at a fold's drop. */
 #define TXN_STATE_DROPPED_NAP_MICROS 1000
 
@@ -150,8 +188,8 @@
  */
 #define TXN_STATE_LOGGING 0
 
-/* TXN_STATE_LOGGING_PAUSES names the pause inside a logging install's checkpoint delay. */
-static const char *const TXN_STATE_LOGGING_PAUSES[] = {"doltgres-state-logging"};
+/* TXN_STATE_LOGGING_PAUSES names the pauses inside a logging install's checkpoint delay. */
+static const char *const TXN_STATE_LOGGING_PAUSES[] = {"doltgres-fold-statuses-logged", "doltgres-state-logging"};
 
 /*
  * TXN_STATE_COMMITTING_INDEX is Committing, one past the id of the process
@@ -167,9 +205,10 @@ static const char *const TXN_STATE_LOGGING_PAUSES[] = {"doltgres-state-logging"}
  */
 #define TXN_STATE_NUMBERED (30 + TXN_FREE_SPACE_CATEGORIES)
 
-/* The makers' atomics, Tokens and Generations. */
+/* The makers' atomics, Tokens, Generations, and Finishes, the count of finished prepared transactions (bugs row 576). */
 #define TXN_STATE_TOKENS 0
 #define TXN_STATE_GENERATIONS 1
+#define TXN_STATE_FINISHES 2
 
 /* txn_state_load loads one of a state's atomics. */
 static uint64
@@ -804,6 +843,16 @@ typedef struct txn_state_reclaim_frame_0_t
 	bool		has_unsaved;
 	uint32		unsaved;
 	uint32		unsaved_own;
+
+	/*
+	 * finishes is the count of finished prepared transactions the dirty test
+	 * reads, recovering whether the server is in recovery, where no asked
+	 * fold runs, and dirty_left whether the sweep met a dirty state holding
+	 * versions a fold would apply (bugs row 582).
+	 */
+	uint64		finishes;
+	bool		recovering;
+	bool		dirty_left;
 	HostSharedGuard making;
 	bool		making_live;
 	StdVec		swept;
@@ -815,6 +864,14 @@ typedef struct txn_state_reclaim_frame_0_t
 	HostSharedHeld held;
 	bool		held_live;
 } txn_state_reclaim_frame_0_t;
+
+/*
+ * txn_state_reclaim_waited is whether this process's last reclaim that found
+ * nothing to free waited a round of folds, so its next one that finds nothing
+ * answers no and the make refuses with 53200, never waiting twice (bugs row
+ * 582).
+ */
+static bool txn_state_reclaim_waited;
 
 /* txn_state_reclaim_pad_0 is reclaim's pad: the handle, the look, the sweep, the makers' guard, and the kept locations, while live. */
 static void
@@ -850,6 +907,37 @@ txn_state_reclaim_pad_0(void *frame_)
 }
 
 /*
+ * txn_state_folded_all reports whether a state's storage holds no unfolded
+ * version: none in its delta, none in its spills' manifest, and no spill
+ * pending, whose count a spill adds to before its versions leave the delta.
+ */
+static bool
+txn_state_folded_all(HostSharedRecord record)
+{
+	return txn_state_load(record, TXN_STATE_DELTA_BYTES) == 0 &&
+		txn_state_load(record, TXN_STATE_SPILLS_PENDING) == 0 && txn_state_load(record, TXN_STATE_SPILLS_INDEX) == 0;
+}
+
+/*
+ * txn_state_dirty reports whether a state's storage holds something a fold
+ * can apply, given the count of finished prepared transactions: a writer
+ * ended past its last completed fold, a prepared transaction finished since
+ * it kept versions, or a version with no writer xid and no LSN it hasn't
+ * seen. The due sweep folds only a dirty storage, and a reclaim that frees
+ * nothing while one holds unfolded versions asks a fold (bugs rows 576 and
+ * 582).
+ */
+static bool
+txn_state_dirty(HostSharedRecord record, uint64 finishes)
+{
+	uint64		kept = txn_state_load(record, TXN_STATE_KEPT);
+
+	return txn_state_load(record, TXN_STATE_ENDED) > txn_state_load(record, TXN_STATE_FOLDED) ||
+		(kept != 0 && finishes >= kept) ||
+		txn_state_load(record, TXN_STATE_LOOSE) > txn_state_load(record, TXN_STATE_LOOSE_SEEN);
+}
+
+/*
  * txn_state_reclaim_looked looks at one location of reclaim's sweep under
  * the makers' lock: it answers false on an error, sets freed when it freed
  * the state, and keeps the first idle unsaved state's repository.
@@ -881,6 +969,8 @@ txn_state_reclaim_looked(txn_state_reclaim_frame_0_t *frame, uint64 location, bo
 		host_shared_Look_drop(&frame->look);
 		return true;
 	}
+	if (!frame->recovering && txn_state_dirty(record, frame->finishes) && !txn_state_folded_all(record))
+		frame->dirty_left = true;
 	clean = txn_state_load(record, TXN_STATE_READY) == 0 || txn_state_load(record, TXN_STATE_SAVED) == TXN_STATE_CLEAN;
 	memtable = txn_state_load(record, TXN_STATE_MEMTABLE_WORD_INDEX) != 0;
 	maps = txn_state_mapped_word(record);
@@ -943,6 +1033,8 @@ txn_state_reclaim_body_0(void *frame_)
 		return;
 	}
 	frame->making_live = true;
+	frame->finishes = txn_state_load(makers, TXN_STATE_FINISHES);
+	frame->recovering = host_wal_stand(HOST_IO_IO_IO_DOORS(frame->io)).recovering;
 	if (!host_shared_sweep(HOST_SHARED_GUARD_WITHIN(&frame->making), &TXN_STATE_STATE_POOL_OPS, TXN_STATE_KEY,
 						   &frame->swept, frame->error))
 	{
@@ -962,6 +1054,7 @@ txn_state_reclaim_body_0(void *frame_)
 		}
 		if (freed)
 		{
+			txn_state_reclaim_waited = false;
 			*frame->result = true;
 			frame->ok = true;
 			txn_state_reclaim_pad_0(frame);
@@ -997,6 +1090,7 @@ txn_state_reclaim_body_0(void *frame_)
 		}
 		if (abandoned)
 		{
+			txn_state_reclaim_waited = false;
 			*frame->result = true;
 			frame->ok = true;
 			txn_state_reclaim_pad_0(frame);
@@ -1012,6 +1106,15 @@ txn_state_reclaim_body_0(void *frame_)
 		return;
 	}
 	*frame->result = undecided || (frame->has_unsaved && (took || cleaned));
+	if (!*frame->result)
+	{
+		if (frame->dirty_left && !txn_state_reclaim_waited && !host_state_wait(frame->io, frame->result, frame->error))
+		{
+			txn_state_reclaim_pad_0(frame);
+			return;
+		}
+		txn_state_reclaim_waited = *frame->result;
+	}
 	frame->ok = true;
 	txn_state_reclaim_pad_0(frame);
 }
@@ -1025,7 +1128,9 @@ txn_state_reclaim_body_0(void *frame_)
  * released, and the make looks again. With nothing freed, it saves the
  * repository of an idle state no manifest holds, after releasing the makers'
  * lock, and the make looks again when the save turned a state clean or took
- * an identity version out (item 6's caller (2), bugs row 340).
+ * an identity version out (item 6's caller (2), bugs row 340). Finding
+ * nothing, while a dirty state holds versions a fold would apply, it waits
+ * one round of asked folds and the make looks again (bugs row 582).
  */
 static bool
 txn_state_State_Pool_reclaim(HostIoIo *io, bool *result, HostError *error)
@@ -1041,17 +1146,17 @@ static const size_t TXN_STATE_BLOBS[] = {TXN_STATE_BASE_BYTES, TXN_STATE_BASE_BY
 
 /* TXN_STATE_STATE_POOL_OPS is State's Shape and Pool: two locks, a flag, its atomics, and two base records' blobs. */
 const HostSharedPoolOps TXN_STATE_STATE_POOL_OPS = {
-	.shape = {.id = UINT64CONST(0x74786e000002), .locks = 2, .flags = 1, .atomics = 39 + TXN_FREE_SPACE_CATEGORIES,
+	.shape = {.id = UINT64CONST(0x74786e000002), .locks = 2, .flags = 1, .atomics = 45 + TXN_FREE_SPACE_CATEGORIES,
 	.blobs = TXN_STATE_BLOBS, .blobs_len = lengthof(TXN_STATE_BLOBS)},
-	.name = {"storage state", 13},
+	.hint = {"You might need to increase \"max_locks_per_transaction\".", 55},
 	.count = txn_state_State_Pool_count,
 	.reclaim = txn_state_State_Pool_reclaim,
 	.index = TXN_STATE_INDEX_KEY,
 };
 
-/* TXN_STATE_MAKERS_SINGLE_OPS is Makers' Shape and Single: the makers' lock and two atomics, the saves' tokens and the spills' generations. */
+/* TXN_STATE_MAKERS_SINGLE_OPS is Makers' Shape and Single: the makers' lock and three atomics, the saves' tokens, the spills' generations, and the prepared finishes. */
 const HostSharedSingleOps TXN_STATE_MAKERS_SINGLE_OPS = {
-	.shape = {.id = UINT64CONST(0x74786e000003), .locks = 1, .atomics = 2},
+	.shape = {.id = UINT64CONST(0x74786e000003), .locks = 1, .atomics = 3},
 	.words = host_shared_Single_words,
 };
 
@@ -1196,7 +1301,11 @@ txn_state_keyed(HostIoIo *io, HostSharedRecord record, TxnStateMade *made, HostE
 	return frame.ok;
 }
 
-/* txn_state_Cut_t is an entry of CRASH's cuts: a storage, whether its first make took its entry, and its cut, when a run names one. */
+/*
+ * txn_state_Cut_t is an entry of CRASH's cuts: a storage, whether its first
+ * make took its entry, and its cut and the last truncation the cut holds,
+ * when a run names one.
+ */
 typedef struct txn_state_Cut_t
 {
 	HostStorage f0;
@@ -1205,6 +1314,7 @@ typedef struct txn_state_Cut_t
 		bool		made;
 		bool		has_cut;
 		uint64		cut;
+		uint64		truncated;
 	}			f1;
 } txn_state_Cut_t;
 
@@ -1329,11 +1439,12 @@ txn_state_crash_redo(HostIoIo *io, uint32 repository, HostLsn redo)
 	txn_state_crashed(io, txn_state_crash_redo_step, &captures);
 }
 
-/* txn_state_crash_cut_t is crash_cut's step's captures: the storage and its cut. */
+/* txn_state_crash_cut_t is crash_cut's step's captures: the storage, its cut, and the last truncation the cut holds. */
 typedef struct txn_state_crash_cut_t
 {
 	HostStorage storage;
 	uint64		cut;
+	uint64		truncated;
 } txn_state_crash_cut_t;
 
 /* txn_state_crash_cut_step is crash_cut's step: the cut stored, unless the storage's make took its entry already. */
@@ -1342,7 +1453,7 @@ txn_state_crash_cut_step(void *captures, txn_state_Crash_t *crash)
 {
 	txn_state_crash_cut_t *c = captures;
 	txn_state_Cut_t *entry = std_HashMap_get(&crash->cuts, &TXN_STATE_CUTS_MAP, &c->storage);
-	txn_state_Cut_t value = {.f1 = {.has_cut = true, .cut = c->cut}};
+	txn_state_Cut_t value = {.f1 = {.has_cut = true, .cut = c->cut, .truncated = c->truncated}};
 	txn_state_Cut_t old;
 
 	if (entry == NULL)
@@ -1352,22 +1463,27 @@ txn_state_crash_cut_step(void *captures, txn_state_Crash_t *crash)
 /*
  * txn_state_crash_cut stores in CRASH a storage's cut, its tuple id counter
  * at the checkpoint whose runs the startup process loads, as a free run's
- * header or the cuts run names it (bugs row 408).
+ * header or the cuts run names it (bugs row 408), with the end of the last
+ * truncation the cut holds (bugs row 590).
  */
 void
-txn_state_crash_cut(HostIoIo *io, const HostStorage *storage, uint64 cut)
+txn_state_crash_cut(HostIoIo *io, const HostStorage *storage, uint64 cut, HostLsn truncated)
 {
-	txn_state_crash_cut_t captures = {*storage, cut};
+	txn_state_crash_cut_t captures = {*storage, cut, truncated};
 
 	txn_state_crashed(io, txn_state_crash_cut_step, &captures);
 }
 
-/* txn_state_crash_counter_t is crash_counter's step's captures: the storage, its base's fold point, and the counter. */
+/*
+ * txn_state_crash_counter_t is crash_counter's step's captures: the storage,
+ * its base's fold point, the counter, and the last truncation it holds.
+ */
 typedef struct txn_state_crash_counter_t
 {
 	HostStorage storage;
 	HostLsn		folded;
 	uint64	   *counter;
+	HostLsn    *truncated;
 } txn_state_crash_counter_t;
 
 /*
@@ -1390,7 +1506,10 @@ txn_state_crash_counter_step(void *captures, txn_state_Crash_t *crash)
 	if (redo == NULL || (entry != NULL && entry->f1.made))
 		return;
 	if (c->folded > redo->f1)
+	{
 		*c->counter = entry != NULL ? entry->f1.cut : 1;
+		*c->truncated = entry != NULL ? entry->f1.truncated : 0;
+	}
 	if (entry != NULL)
 		entry->f1.made = true;
 	else
@@ -1401,15 +1520,16 @@ txn_state_crash_counter_step(void *captures, txn_state_Crash_t *crash)
  * txn_state_crash_counter sets a make's counter for a crash start (bugs row
  * 408): a storage whose base's fold point is past the redo point of the
  * checkpoint whose runs of its repository the startup process loaded starts
- * at its cut there,
+ * at its cut there, with the last truncation the cut holds (bugs row 590),
  * or empty when no run names one, since redo replays every row the base
  * holds past that point; each storage's first make in the process takes its
  * entry, so a later make keeps the base's fresh end.
  */
 static void
-txn_state_crash_counter(HostIoIo *io, const HostStorage *storage, HostLsn folded, uint64 *counter)
+txn_state_crash_counter(HostIoIo *io, const HostStorage *storage, HostLsn folded, uint64 *counter,
+						HostLsn *truncated)
 {
-	txn_state_crash_counter_t captures = {*storage, folded, counter};
+	txn_state_crash_counter_t captures = {*storage, folded, counter, truncated};
 
 	txn_state_crashed(io, txn_state_crash_counter_step, &captures);
 }
@@ -1477,9 +1597,14 @@ txn_state_state_pad_0(void *frame_)
 	}
 }
 
-/* txn_state_state_filled fills a state under its lock when ready is still clear, answering false on an error. */
+/*
+ * txn_state_state_filled fills a state under its lock when ready is still
+ * clear, its counter with the last truncation it holds, answering false on an
+ * error.
+ */
 static bool
-txn_state_state_filled(txn_state_state_frame_0_t *frame, HostSharedRecord record, uint64 counter, TxnBaseSizes sizes)
+txn_state_state_filled(txn_state_state_frame_0_t *frame, HostSharedRecord record, uint64 counter, HostLsn truncated,
+					   TxnBaseSizes sizes)
 {
 	if (!host_shared_Record_lock(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_STATE_STATE_LOCK_INDEX, &frame->filling,
 								 frame->error))
@@ -1510,11 +1635,15 @@ txn_state_state_filled(txn_state_state_frame_0_t *frame, HostSharedRecord record
 		txn_state_add(record, TXN_STATE_TOTAL(3), sizes.heap_bytes);
 		txn_state_add(record, TXN_STATE_TOTAL(4), sizes.rows);
 		txn_state_exchange(record, TXN_STATE_TOTALS_KNOWN, 0, 1);
+		txn_state_exchange(record, TXN_STATE_TRUNCATED, 0, truncated);
 		txn_state_exchange(record, TXN_STATE_COUNTER, 0, counter);
 		txn_state_exchange(record, TXN_STATE_UNLOGGED, 0, (uint64) frame->persistence);
 		txn_state_exchange(record, TXN_STATE_OWN, 0, (uint64) repo_Repo_own(frame->repo));
 		txn_state_spill_space_filled(record);
 		txn_state_exchange(record, TXN_STATE_SAVED, 0, TXN_STATE_CLEAN);
+		if (frame->base_live)
+			txn_state_folded_to(record, frame->base.folded);
+		txn_state_started_dirty(frame->io, record);
 		txn_state_exchange(record, TXN_STATE_READY, 0, 1);
 	}
 	if (frame->base_live)
@@ -1537,6 +1666,7 @@ txn_state_state_body_0(void *frame_)
 	bool		has_read;
 	ChunksErrorError failure;
 	uint64		counter = 1;
+	HostLsn		truncated = 0;
 	TxnBaseSizes sizes = txn_base_Sizes_Default_default();
 
 	if (!txn_state_opened(frame->io, frame->storage, &frame->held, frame->error))
@@ -1569,10 +1699,10 @@ txn_state_state_body_0(void *frame_)
 			repo_BaseRecord_drop(&frame->read);
 			counter = frame->base.fresh_end;
 			sizes = frame->base.sizes;
-			txn_state_crash_counter(frame->io, frame->storage, frame->base.folded, &counter);
+			txn_state_crash_counter(frame->io, frame->storage, frame->base.folded, &counter, &truncated);
 		}
 		if (!host_pause(HOST_SHARED_IO_PAUSES(frame->io), "doltgres-state-read", frame->error) ||
-			!txn_state_state_filled(frame, record, counter, sizes))
+			!txn_state_state_filled(frame, record, counter, truncated, sizes))
 		{
 			txn_state_state_pad_0(frame);
 			return;
@@ -2224,16 +2354,104 @@ txn_state_shrank(HostSharedRecord record, uint64 bytes)
 	txn_state_add(record, TXN_STATE_DELTA_BYTES, std_wrapping_sub_u64(0, bytes));
 }
 
-/*
- * txn_state_folded_all reports whether a state's storage holds no unfolded
- * version: none in its delta, none in its spills' manifest, and no spill
- * pending, whose count a spill adds to before its versions leave the delta.
- */
-static bool
-txn_state_folded_all(HostSharedRecord record)
+/* txn_state_raised_to raises a word of a state to a value when it is below it. */
+static void
+txn_state_raised_to(HostSharedRecord record, size_t a, uint64 value)
 {
-	return txn_state_load(record, TXN_STATE_DELTA_BYTES) == 0 &&
-		txn_state_load(record, TXN_STATE_SPILLS_PENDING) == 0 && txn_state_load(record, TXN_STATE_SPILLS_INDEX) == 0;
+	uint64		seen = txn_state_load(record, a);
+
+	while (seen < value)
+	{
+		uint64		was = txn_state_exchange(record, a, seen, value);
+
+		if (was == seen)
+			return;
+		seen = was;
+	}
+}
+
+/* txn_state_ended_at raises a state's Ended to the end of a transaction-end record of a writer of its storage. */
+void
+txn_state_ended_at(HostSharedRecord record, uint64 end)
+{
+	txn_state_raised_to(record, TXN_STATE_ENDED, end);
+}
+
+/*
+ * txn_state_writerless marks a push of versions with no writer xid, which a
+ * fold applies with no commit: Ended reaches the greatest record LSN among
+ * them, and Loose counts those with none (bugs row 585).
+ */
+void
+txn_state_writerless(HostSharedRecord record, uint64 lsn, uint64 unlogged)
+{
+	txn_state_ended_at(record, lsn);
+	if (unlogged != 0)
+		txn_state_add(record, TXN_STATE_LOOSE, unlogged);
+}
+
+/* txn_state_loose reads a state's count of pushed versions with no writer xid and no LSN, before a fold's walk. */
+uint64
+txn_state_loose(HostSharedRecord record)
+{
+	return txn_state_load(record, TXN_STATE_LOOSE);
+}
+
+/* txn_state_folded_to raises a state's Folded to the point a completed fold reached. */
+void
+txn_state_folded_to(HostSharedRecord record, uint64 point)
+{
+	txn_state_raised_to(record, TXN_STATE_FOLDED, point);
+}
+
+/* txn_state_finishes reads the count of prepared transactions finished since the server started. */
+bool
+txn_state_finishes(uint64 *result, HostError *error)
+{
+	HostSharedRecord makers;
+
+	if (!host_shared_single(&TXN_STATE_MAKERS_SINGLE_OPS, &makers, error))
+		return false;
+	*result = txn_state_load(makers, TXN_STATE_FINISHES);
+	return true;
+}
+
+/*
+ * txn_state_finishes_record finds the record that counts the finished
+ * prepared transactions, ahead of a finish's critical section, where failing
+ * is allowed.
+ */
+bool
+txn_state_finishes_record(HostSharedRecord *result, HostError *error)
+{
+	return host_shared_single(&TXN_STATE_MAKERS_SINGLE_OPS, result, error);
+}
+
+/*
+ * txn_state_finish_counted counts a prepared transaction's finish in its
+ * critical section, after its COMMIT PREPARED or ROLLBACK PREPARED record, so
+ * every storage its last fold left versions in comes due: one atomic add,
+ * which can't fail.
+ */
+void
+txn_state_finish_counted(HostSharedRecord makers)
+{
+	txn_state_add(makers, TXN_STATE_FINISHES, 1);
+}
+
+/*
+ * txn_state_started_dirty raises a state's Ended to the WAL's position, the
+ * flushed one or, in recovery, the replayed one, so that its next completed
+ * fold looks at every writer that ended before: a state made after a crash or
+ * a reclaim, whose marks are gone, or one made in recovery, whose replayed
+ * ends mark nothing.
+ */
+void
+txn_state_started_dirty(HostIoIo *io, HostSharedRecord record)
+{
+	HostWalStand stand = host_wal_stand(HOST_IO_IO_IO_DOORS(io));
+
+	txn_state_ended_at(record, stand.recovering ? stand.replayed : stand.flushed);
 }
 
 /*
@@ -2307,6 +2525,24 @@ txn_state_stored(HostSharedRecord record, size_t a, uint64 value)
 	txn_state_exchange(record, a, txn_state_load(record, a), value);
 }
 
+/*
+ * txn_state_fold_completed records a completed fold of a state at a point
+ * bounded from its chosen one: Folded reaches the bound; Ended reaches the
+ * position the point was chosen at when the bound fell below it, so a
+ * storage a horizon held back stays due; Kept records the finishes the
+ * point's choice read when versions stay unfolded; and the loose count the
+ * fold read before its walk is seen.
+ */
+void
+txn_state_fold_completed(HostSharedRecord record, uint64 bounded, uint64 position, uint64 finishes, uint64 loose)
+{
+	txn_state_raised_to(record, TXN_STATE_LOOSE_SEEN, loose);
+	txn_state_folded_to(record, bounded);
+	if (bounded < position)
+		txn_state_ended_at(record, position);
+	txn_state_stored(record, TXN_STATE_KEPT, txn_state_folded_all(record) ? 0 : finishes + 1);
+}
+
 /* txn_state_dropping marks a state's fold as between its install and the end of its drop, or clears the mark. */
 void
 txn_state_dropping(HostSharedRecord record, bool dropping)
@@ -2375,8 +2611,8 @@ txn_state_deferred(HostSharedRecord record, uint64 end)
 
 /*
  * txn_state_slot_frame_0_t is the state of the reads of a state's slot
- * (reach, deferring, past, and behind) across their pad: the state's guard,
- * a blob, and a base read from it, while live.
+ * (reach, past, and behind) across their pad: the state's guard, a blob,
+ * and a base read from it, while live.
  */
 typedef struct txn_state_slot_frame_0_t
 {
@@ -2558,63 +2794,6 @@ txn_state_reach(HostIoIo *io, const HostSharedHeld *held, const TxnBaseBase *bas
 	.start = start, .end = end, .result = result};
 
 	std_landing(&frame, txn_state_reach_body_0, txn_state_reach_pad_0);
-	return frame.slot.ok;
-}
-
-/* txn_state_deferring_frame_0_t is deferring's frame: the slot reads' frame, the free's end, and its answer. */
-typedef struct txn_state_deferring_frame_0_t
-{
-	txn_state_slot_frame_0_t slot;
-	uint64		end;
-	bool	   *result;
-} txn_state_deferring_frame_0_t;
-
-/* txn_state_deferring_pad_0 is deferring's pad: the slot reads'. */
-static void
-txn_state_deferring_pad_0(void *frame_)
-{
-	txn_state_deferring_frame_0_t *frame = frame_;
-
-	txn_state_slot_pad_0(&frame->slot);
-}
-
-/* txn_state_deferring_body_0 is deferring's body. */
-static void
-txn_state_deferring_body_0(void *frame_)
-{
-	txn_state_deferring_frame_0_t *frame = frame_;
-	HostSharedRecord record = host_shared_Held_record(frame->slot.held);
-	bool		some;
-	uint64		folded;
-	uint64		reached;
-
-	if (!txn_state_slot_locked(&frame->slot, true) || !txn_state_slot_folded(&frame->slot, 0, &some, &folded) ||
-		!txn_state_slot_folded(&frame->slot, 1, &some, &reached))
-	{
-		txn_state_deferring_pad_0(frame);
-		return;
-	}
-	*frame->result = (some && reached > folded) || txn_state_load(record, TXN_STATE_DEFERRED_TO) != 0;
-	if (*frame->result)
-		txn_state_deferred(record, frame->end);
-	frame->slot.ok = true;
-	txn_state_deferring_pad_0(frame);
-}
-
-/*
- * txn_state_deferring says whether a replayed free's take-outs wait for the
- * read past the slot's record, because the slot holds a point its fold
- * hasn't reached or an earlier record waits for that read, and moves
- * DeferredTo up to the free's end when they do: the fold at the slot's point
- * reads the versions as its primary's fold did.
- */
-bool
-txn_state_deferring(HostIoIo *io, const HostSharedHeld *held, uint64 end, bool *result, HostError *error)
-{
-	txn_state_deferring_frame_0_t frame = {.slot = {.io = io, .held = held, .error = error}, .end = end,
-	.result = result};
-
-	std_landing(&frame, txn_state_deferring_body_0, txn_state_deferring_pad_0);
 	return frame.slot.ok;
 }
 
@@ -3420,6 +3599,7 @@ txn_state_install_written(txn_state_install_frame_0_t *frame)
 	txn_state_add(record, TXN_STATE_BASE_GENERATION, 1);
 	if (frame->end > txn_state_load(record, TXN_STATE_BASE_END))
 		txn_state_stored(record, TXN_STATE_BASE_END, frame->end);
+	txn_state_folded_to(record, frame->base->folded);
 	txn_state_unsaved(record);
 	if (frame->window_live)
 	{
@@ -3874,6 +4054,7 @@ txn_state_uncounted_pad_0(void *frame_)
 	}
 	if (frame->hold_live)
 	{
+		host_delta_Hold_held(&frame->hold);
 		frame->hold_live = false;
 		host_delta_Hold_drop(&frame->hold);
 	}
@@ -3888,6 +4069,8 @@ txn_state_uncounted_body_0(void *frame_)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	if (!txn_memtable_table_versions(frame->io, &frame->hold, frame->record, frame->key, frame->key_len,
 									 &frame->versions, frame->error))
 	{
@@ -4290,6 +4473,7 @@ txn_state_held_back_body_0(void *frame_)
 		bool		opened;
 		HostSharedRecord record;
 		uint64		at;
+		uint64		from;
 		TxnStatePersistence persistence;
 
 		if (!txn_state_swept_open(&frame->sweep, k, &opened))
@@ -4301,7 +4485,8 @@ txn_state_held_back_body_0(void *frame_)
 			continue;
 		record = host_shared_Held_record(&frame->sweep.held);
 		at = txn_state_load(record, TXN_STATE_REACHED_AT);
-		if (at == 0 || (*frame->some && frame->result->f0 <= at))
+		from = txn_state_load(record, TXN_STATE_REACHED_FROM);
+		if (at == 0 || (*frame->some && frame->result->f0 <= from))
 		{
 			txn_state_swept_close(&frame->sweep);
 			continue;
@@ -4314,7 +4499,7 @@ txn_state_held_back_body_0(void *frame_)
 			txn_state_held_back_pad_0(frame);
 			return;
 		}
-		frame->result->f0 = at;
+		frame->result->f0 = from;
 		frame->result->f2 = std_saturating_sub_u64(now, txn_state_load(record, TXN_STATE_REACHED_SINCE));
 		*frame->some = true;
 		txn_state_swept_close(&frame->sweep);
@@ -4324,10 +4509,11 @@ txn_state_held_back_body_0(void *frame_)
 }
 
 /*
- * txn_state_held_back returns the end of the oldest replayed fold's record a
- * state's slot holds, or whose read past it isn't done, among every filled
- * state, which a restartpoint never passes, with its storage and how long it
- * has held one, or nothing for none.
+ * txn_state_held_back returns where the read of the oldest replayed fold's
+ * record a state's slot holds, or whose read past it isn't done, starts,
+ * among every filled state, which a restartpoint never passes, so the fold's
+ * statuses records stay in the WAL (bugs row 545), with its storage and how
+ * long it has held one, or nothing for none.
  */
 bool
 txn_state_held_back(HostIoIo *io, bool *some, txn_TupleU64StorageU64_t *result, HostError *error)
@@ -4336,6 +4522,46 @@ txn_state_held_back(HostIoIo *io, bool *some, txn_TupleU64StorageU64_t *result, 
 
 	std_landing(&frame, txn_state_held_back_body_0, txn_state_held_back_pad_0);
 	return frame.sweep.ok;
+}
+
+/* txn_state_all_dirty_body_0 is all_started_dirty's body, over a sweep's frame. */
+static void
+txn_state_all_dirty_body_0(void *frame_)
+{
+	txn_state_sweep_frame_0_t *frame = frame_;
+
+	if (!txn_state_swept(frame))
+		return;
+	for (size_t k = 0, k_len = frame->swept.len; k < k_len; k++)
+	{
+		bool		opened;
+
+		if (!txn_state_swept_open(frame, k, &opened))
+		{
+			txn_state_sweep_pad_0(frame);
+			return;
+		}
+		if (!opened)
+			continue;
+		txn_state_started_dirty(frame->io, host_shared_Held_record(&frame->held));
+		txn_state_swept_close(frame);
+	}
+	frame->ok = true;
+	txn_state_sweep_pad_0(frame);
+}
+
+/*
+ * txn_state_all_started_dirty starts every state of the pool dirty at the
+ * end of redo, since a replayed commit or abort marks no state (bugs row
+ * 576).
+ */
+bool
+txn_state_all_started_dirty(HostIoIo *io, HostError *error)
+{
+	txn_state_sweep_frame_0_t frame = {.io = io, .error = error};
+
+	std_landing(&frame, txn_state_all_dirty_body_0, txn_state_sweep_pad_0);
+	return frame.ok;
 }
 
 /* txn_state_TupleU64HeldState_drop is a (u64, Held<State>)'s drop glue: its handle's. */
@@ -4458,6 +4684,7 @@ typedef struct txn_state_due_frame_0_t
 	uint64		threshold;
 	uint64		timeout;
 	bool		asked;
+	uint64		finishes;
 	StdVec	   *result;
 } txn_state_due_frame_0_t;
 
@@ -4484,6 +4711,8 @@ txn_state_due_based(txn_state_due_frame_0_t *frame, bool recovering, uint64 byte
 	TxnBaseBase reached;
 	uint64		start;
 	uint64		end;
+	HostSharedRecord record;
+	bool		dirty;
 
 	if (!txn_state_behind(frame->sweep.io, &frame->sweep.held, &behind, &reached, &start, &end, frame->sweep.error))
 		return false;
@@ -4496,7 +4725,9 @@ txn_state_due_based(txn_state_due_frame_0_t *frame, bool recovering, uint64 byte
 		return false;
 	if (behind)
 		return true;
-	if (past || (!recovering && bytes != 0 && (frame->asked || old || bytes >= frame->threshold)))
+	record = host_shared_Held_record(&frame->sweep.held);
+	dirty = txn_state_dirty(record, frame->finishes);
+	if (past || (!recovering && bytes != 0 && dirty && (frame->asked || old || bytes >= frame->threshold)))
 	{
 		if (!txn_state_base_record(frame->sweep.io, &frame->sweep.held, &some, &frame->sweep.base, frame->sweep.error))
 			return false;
@@ -4516,7 +4747,7 @@ txn_state_due_body_0(void *frame_)
 
 	std_vec_new(&frame->sweep.found, sizeof(TxnStateDue), _Alignof(TxnStateDue));
 	frame->sweep.found_live = true;
-	if (!txn_state_swept(&frame->sweep))
+	if (!txn_state_finishes(&frame->finishes, frame->sweep.error) || !txn_state_swept(&frame->sweep))
 	{
 		txn_state_due_pad_0(frame);
 		return;
@@ -4584,13 +4815,16 @@ txn_state_due_body_0(void *frame_)
  * delta's bytes, so a spill never makes a storage look folded: one holding
  * at least threshold bytes, one whose oldest unfolded version is timeout
  * microseconds old, and, when asked, one holding any version, as a writer
- * refused at the delta's budget or the checkpointer asks. A storage a
- * replayed fold's record reached past its newest base is due, the record's
- * base naming its table, as is one whose read past its reached record isn't
- * done, in recovery or after a promotion, since a standby folds every one of
- * its primary's fold points in order; in recovery no other storage is. A
- * storage with no base, which no fold has made yet, is passed over
- * otherwise, since a worker opens a relation by its base's table id.
+ * refused at the delta's budget or the checkpointer asks; outside recovery
+ * each needs a writer of the storage to have ended past its last completed
+ * fold, so one holding only running transactions' versions is passed over
+ * (bugs row 576). A storage a replayed fold's record reached past its newest
+ * base is due, the record's base naming its table, as is one whose read past
+ * its reached record isn't done, in recovery or after a promotion, since a
+ * standby folds every one of its primary's fold points in order; in recovery
+ * no other storage is. A storage with no base, which no fold has made yet,
+ * is passed over otherwise, since a worker opens a relation by its base's
+ * table id.
  */
 bool
 txn_state_due(HostIoIo *io, uint64 threshold, uint64 timeout, bool asked, StdVec *result, HostError *error)
@@ -5170,6 +5404,71 @@ txn_state_Saving_saved(TxnStateSaving *self, HostIoIo *io, HostError *error)
 	return frame.ok;
 }
 
+/*
+ * txn_state_truncated loads the end of the last VACUUM truncation a state's
+ * counter holds, which a truncation's redo compares its record's end against
+ * (bugs row 590).
+ */
+HostLsn
+txn_state_truncated(HostSharedRecord record)
+{
+	return txn_state_load(record, TXN_STATE_TRUNCATED);
+}
+
+/*
+ * txn_state_cut_loaded takes a state's counter down to a loaded run's cut
+ * when the cut holds a VACUUM truncation the state's base predates and its
+ * counter doesn't hold, since a base folded before the truncation names the
+ * old fresh end, which a load only raises (bugs row 590).
+ */
+void
+txn_state_cut_loaded(HostSharedRecord record, uint64 cut, HostLsn truncated)
+{
+	if (truncated > txn_state_load(record, TXN_STATE_FOLDED) && truncated > txn_state_load(record, TXN_STATE_TRUNCATED))
+		txn_state_cut_down(record, cut, truncated);
+}
+
+/*
+ * txn_state_cut_pending returns the end of the last VACUUM truncation a
+ * state's counter holds while no fold applied it, whose removals sit past the
+ * counter's block, or zero once a fold's base holds it; a save reads it after
+ * its cut of the counter (bugs row 590).
+ */
+HostLsn
+txn_state_cut_pending(HostSharedRecord record)
+{
+	HostLsn		truncated = txn_state_load(record, TXN_STATE_TRUNCATED);
+
+	return truncated > txn_state_load(record, TXN_STATE_FOLDED) ? truncated : 0;
+}
+
+/*
+ * txn_state_cut_since reports whether a fold from a base folded at one point
+ * to another applies the last VACUUM truncation the state's counter holds,
+ * so the fold's base records the counter as its fresh end (bugs row 590).
+ */
+bool
+txn_state_cut_since(HostSharedRecord record, HostLsn folded, HostLsn point)
+{
+	HostLsn		truncated = txn_state_load(record, TXN_STATE_TRUNCATED);
+
+	return truncated > folded && truncated <= point;
+}
+
+/*
+ * txn_state_cut_down lowers a state's counter to a VACUUM truncation's end,
+ * under the range lock that holds its free space map's last key, storing the
+ * truncation's record end first, so a save that reads the counter and then
+ * the end never pairs the lowered counter with an older end (bugs row 590).
+ */
+void
+txn_state_cut_down(HostSharedRecord record, uint64 counter, HostLsn truncated)
+{
+	txn_state_stored(record, TXN_STATE_TRUNCATED, truncated);
+	txn_state_stored(record, TXN_STATE_COUNTER, counter);
+	txn_state_unsaved(record);
+}
+
 /* txn_state_counter loads a state's tuple id counter, the next fresh tuple id, with no lock. */
 uint64
 txn_state_counter(HostSharedRecord record)
@@ -5591,6 +5890,148 @@ txn_state_holds(HostIoIo *io, const HostStorage *storage, TxnStatePersistence pe
 		return false;
 	return host_owned_TableTxnStateHolds_withTxnStateFind(&TXN_STATE_HOLDS, io, handle, txn_state_holds_call, &finding,
 														  NULL, result, error);
+}
+
+/*
+ * txn_state_ended_marked_t is ended_marked's and prepared_marked's call's
+ * captures: the storages, a Vec<Storage>, the value, and whether it is Kept's
+ * rather than Ended's.
+ */
+typedef struct txn_state_ended_marked_t
+{
+	const StdVec *storages;
+	uint64		value;
+	bool		kept;
+} txn_state_ended_marked_t;
+
+/*
+ * txn_state_kept_lowered sets a state's Kept to a prepare's value when it is
+ * zero or above it, so a later prepare's mark never hides an earlier
+ * prepared transaction's finish (bugs row 576).
+ */
+static void
+txn_state_kept_lowered(HostSharedRecord record, uint64 value)
+{
+	uint64		seen = txn_state_load(record, TXN_STATE_KEPT);
+
+	while (seen == 0 || seen > value)
+	{
+		uint64		was = txn_state_exchange(record, TXN_STATE_KEPT, seen, value);
+
+		if (was == seen)
+			return;
+		seen = was;
+	}
+}
+
+/* txn_state_ended_marked_call marks the held state of each storage the captures name. */
+static bool
+txn_state_ended_marked_call(void *captures, HostIoIo *io, TxnStateHolds *holds, HostError *error)
+{
+	const txn_state_ended_marked_t *c = captures;
+
+	(void) io;
+	for (size_t k = 0; k < c->storages->len; k++)
+	{
+		const HostStorage *storage = &STD_VEC_AT(c->storages, HostStorage, k);
+		size_t		at;
+		HostSharedRecord record;
+
+		if (!txn_state_held_place(holds, txn_state_key(storage), storage->tablespace, &at))
+			continue;
+		record = host_shared_Held_record(&STD_VEC_AT(&holds->states, txn_TupleU64U32HeldState_t, at).f2);
+		if (c->kept)
+			txn_state_kept_lowered(record, c->value);
+		else
+			txn_state_ended_at(record, c->value);
+	}
+	return true;
+}
+
+/*
+ * txn_state_ended_marked raises Ended to the end of the backend's top-level
+ * transaction's commit or abort record on the state of each storage it wrote,
+ * which it still holds (bugs row 576).
+ */
+bool
+txn_state_ended_marked(HostIoIo *io, const StdVec *storages, uint64 end, HostError *error)
+{
+	txn_state_ended_marked_t marked = {storages, end, false};
+	HostOwnedHandle handle;
+
+	if (!txn_state_current(&handle))
+		return true;
+	return host_owned_TableTxnStateHolds_withUnit(&TXN_STATE_HOLDS, io, handle, txn_state_ended_marked_call, &marked,
+												  NULL, error);
+}
+
+/* txn_state_held_records_call adds the held state of each storage the captures name to the result's Vec<Record>. */
+static bool
+txn_state_held_records_call(void *captures, HostIoIo *io, TxnStateHolds *holds, HostError *error)
+{
+	const StdVec *const *c = captures;
+	const StdVec *storages = c[0];
+	StdVec	   *result = (StdVec *) c[1];
+
+	(void) io;
+	for (size_t k = 0; k < storages->len; k++)
+	{
+		const HostStorage *storage = &STD_VEC_AT(storages, HostStorage, k);
+		size_t		at;
+		HostSharedRecord record;
+
+		if (!txn_state_held_place(holds, txn_state_key(storage), storage->tablespace, &at))
+			continue;
+		record = host_shared_Held_record(&STD_VEC_AT(&holds->states, txn_TupleU64U32HeldState_t, at).f2);
+		if (!std_vec_try_reserve(result, 1, sizeof(record), _Alignof(HostSharedRecord)))
+		{
+			*error = host_Error_out_of_memory();
+			return false;
+		}
+		std_vec_push_Checked(result, &record, sizeof(record), _Alignof(HostSharedRecord));
+	}
+	return true;
+}
+
+/*
+ * txn_state_held_records gathers into an empty Vec<Record> the state of each
+ * storage the backend's top-level transaction wrote and holds, ahead of its
+ * commit, so the marks after its commit record only raise words and can't
+ * fail (bugs row 576); the holds keep each record until the transaction ends.
+ */
+bool
+txn_state_held_records(HostIoIo *io, const StdVec *storages, StdVec *result, HostError *error)
+{
+	const StdVec *captures[2] = {storages, result};
+	HostOwnedHandle handle;
+
+	std_vec_new(result, sizeof(HostSharedRecord), _Alignof(HostSharedRecord));
+	if (!txn_state_current(&handle))
+		return true;
+	return host_owned_TableTxnStateHolds_withUnit(&TXN_STATE_HOLDS, io, handle, txn_state_held_records_call,
+												  (void *) captures, NULL, error);
+}
+
+/*
+ * txn_state_prepared_marked lowers Kept, on the state of each storage the
+ * backend's top-level transaction wrote, which it still holds, to one past
+ * the count of finished prepared transactions, at the transaction's prepare,
+ * so the storages come due once a prepared transaction finishes after it,
+ * its own finish among them (bugs row 576).
+ */
+bool
+txn_state_prepared_marked(HostIoIo *io, const StdVec *storages, HostError *error)
+{
+	txn_state_ended_marked_t marked = {storages, 0, true};
+	HostOwnedHandle handle;
+
+	if (!txn_state_current(&handle))
+		return true;
+	if (!txn_state_finishes(&marked.value, error))
+		return false;
+	marked.value++;
+	return host_owned_TableTxnStateHolds_withUnit(&TXN_STATE_HOLDS, io, handle, txn_state_ended_marked_call, &marked,
+												  NULL, error);
 }
 
 /* txn_state_held_to_end_t is held_to_end's calls' captures: the storage's key and tablespace, and the state found. */
@@ -6280,12 +6721,12 @@ txn_state_tests_helds_drop(StdVec *holding)
 	std_vec_free_Checked(holding, sizeof(HostSharedHeld), _Alignof(HostSharedHeld));
 }
 
-/* txn_state_tests_full_pool asserts that an error is the pool's: the internal error that every record is in use. */
+/* txn_state_tests_full_pool asserts that an error is the pool's: out of shared memory, as Postgres' full lock table is. */
 static void
 txn_state_tests_full_pool(const HostError *error)
 {
-	static const uint8 internal[5] = {'X', 'X', '0', '0', '0'};
-	static const char text[] = "every storage state record is in use";
+	static const uint8 out_of_memory[5] = {'5', '3', '2', '0', '0'};
+	static const char text[] = "out of shared memory";
 	StdBytes	sqlstate;
 	StdBytes	want_sqlstate;
 	StdStr		message;
@@ -6298,7 +6739,7 @@ txn_state_tests_full_pool(const HostError *error)
 
 	sqlstate.ptr = host_Error_sqlstate(error);
 	sqlstate.len = 5;
-	want_sqlstate.ptr = internal;
+	want_sqlstate.ptr = out_of_memory;
 	want_sqlstate.len = 5;
 	message = host_Error_message(error);
 	want_message.ptr = text;
@@ -6410,7 +6851,7 @@ test_txn_state_tests_the_pool_holds_a_state_for_each_relation_lock_and_reclaims_
 void
 test_txn_state_tests_a_state_opened_while_a_reclaim_looks_at_it_is_kept(void)
 {
-	static const char text[] = "every storage state record is in use";
+	static const char text[] = "out of shared memory";
 	SimcTestIo	test_io = simc_io();
 	HostIoIo   *io = &test_io.io;
 	RepoRepo	repo = txn_state_tests_created(io, 9208);
@@ -6427,7 +6868,7 @@ test_txn_state_tests_a_state_opened_while_a_reclaim_looks_at_it_is_kept(void)
 	SimcRun		run;
 	SimcStep	steps[2] = {{"opener", 6, PG_UINT64_MAX}, {"maker", 5, PG_UINT64_MAX}};
 	SimcReport	report;
-	SimcEnding	expected[2] = {{.tag = SIMC_ENDING_RETURNED, .is_err = true, .sqlstate = {'X', 'X', '0', '0', '0'}},
+	SimcEnding	expected[2] = {{.tag = SIMC_ENDING_RETURNED, .is_err = true, .sqlstate = {'5', '3', '2', '0', '0'}},
 	{.tag = SIMC_ENDING_RETURNED}};
 	StdVec		keys;
 	bool		kept;

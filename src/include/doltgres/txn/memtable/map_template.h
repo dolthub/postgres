@@ -101,7 +101,8 @@ extern bool TXN_MEMTABLE_MAP_CAT(txn_memtable_map_finish_, TXN_MEMTABLE_MAP_TS) 
 																				 void (*then_drop) (void *captures),
 																				 TxnMemtableMapTaken *result
 																				 TXN_MEMTABLE_MAP_KEPT_OUT,
-																				 HostError *error);
+																				 HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool TXN_MEMTABLE_MAP_CAT(txn_memtable_map_took_, TXN_MEMTABLE_MAP_TS) (HostIoTakesShort io,
 																			   TxnMemtableTablePreparedState *prepared,
 																			   size_t take,
@@ -109,6 +110,7 @@ extern bool TXN_MEMTABLE_MAP_CAT(txn_memtable_map_took_, TXN_MEMTABLE_MAP_TS) (H
 																			   bool has_roomed, TxnStatusRoomed roomed,
 																			   bool has_lsn, uint64 lsn, bool has_claim,
 																			   HostRow claim_tid, uint64 claim_bytes,
+																			   uint64 pruner,
 																			   bool has_base, const uint8 *base,
 																			   size_t base_len,
 																			   const TxnMemtableMapRead *read,
@@ -130,7 +132,8 @@ extern bool TXN_MEMTABLE_MAP_CAT(txn_memtable_map_took_, TXN_MEMTABLE_MAP_TS) (H
 																			   void (*then_drop) (void *captures),
 																			   TxnMemtableMapTaken *result
 																			   TXN_MEMTABLE_MAP_KEPT_OUT,
-																			   HostError *error);
+																			   HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 #endif
 #endif
 
@@ -229,6 +232,7 @@ typedef struct TXN_MEMTABLE_MAP_TNAME (txn_memtable_map_took_t)
 static TxnMemtableMapStep
 TXN_MEMTABLE_MAP_TNAME(txn_memtable_map_took_step) (void *captures, bool has_current, const uint8 *current,
 													size_t current_len, StdVec *out)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TXN_MEMTABLE_MAP_TNAME(txn_memtable_map_took_t) * c = captures;
 
@@ -297,6 +301,7 @@ typedef struct TXN_MEMTABLE_MAP_TNAME (txn_memtable_map_took_frame_t)
 	bool		has_claim;
 	HostRow		claim_tid;
 	uint64		claim_bytes;
+	uint64		pruner;
 	bool		has_base;
 	const uint8 *base;
 	size_t		base_len;
@@ -325,12 +330,13 @@ TXN_MEMTABLE_MAP_TNAME(txn_memtable_map_took_pad) (void *frame_)
 /* The instance's body of finish and took: took_core, then the end of what it left. */
 static void
 TXN_MEMTABLE_MAP_TNAME(txn_memtable_map_took_body) (void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TXN_MEMTABLE_MAP_TNAME(txn_memtable_map_took_frame_t) * frame = frame_;
 
 	frame->ok = txn_memtable_map_took_core(frame->io, frame->prepared, frame->take, frame->writer, frame->has_roomed,
 										   frame->roomed, frame->has_lsn, frame->lsn, frame->has_claim,
-										   frame->claim_tid, frame->claim_bytes,
+										   frame->claim_tid, frame->claim_bytes, frame->pruner,
 										   frame->has_base, frame->base, frame->base_len, frame->read,
 										   TXN_MEMTABLE_MAP_TNAME(txn_memtable_map_took_step),
 										   TXN_MEMTABLE_MAP_TNAME(txn_memtable_map_took_tuple),
@@ -390,7 +396,7 @@ TXN_MEMTABLE_MAP_CAT(txn_memtable_map_took_, TXN_MEMTABLE_MAP_TS) (HostIoTakesSh
 																   TxnMemtableVersionWriter writer, bool has_roomed,
 																   TxnStatusRoomed roomed, bool has_lsn,
 																   uint64 lsn, bool has_claim, HostRow claim_tid,
-																   uint64 claim_bytes, bool has_base,
+																   uint64 claim_bytes, uint64 pruner, bool has_base,
 																   const uint8 *base, size_t base_len,
 																   const TxnMemtableMapRead *read,
 																   TxnMemtableMapStep (*step) (void *captures,
@@ -416,7 +422,8 @@ TXN_MEMTABLE_MAP_CAT(txn_memtable_map_took_, TXN_MEMTABLE_MAP_TS) (HostIoTakesSh
 	{
 		.io = io, .prepared = prepared, .take = take, .writer = writer, .has_roomed = has_roomed, .roomed = roomed,
 			.has_lsn = has_lsn, .lsn = lsn,
-			.has_claim = has_claim, .claim_tid = claim_tid, .claim_bytes = claim_bytes, .has_base = has_base,
+			.has_claim = has_claim, .claim_tid = claim_tid, .claim_bytes = claim_bytes, .pruner = pruner,
+			.has_base = has_base,
 			.base = base, .base_len = base_len, .read = read,
 			.captures =
 		{

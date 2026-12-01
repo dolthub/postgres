@@ -551,6 +551,7 @@ typedef struct txn_values_tests_written_t
 static bool
 txn_values_tests_written_inside(void *captures, HostIoIo *io, TxnMemtableTablePreparedState *prepared,
 								HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_values_tests_written_t *c = captures;
 	TxnStatusRoomed unroomed = {0};

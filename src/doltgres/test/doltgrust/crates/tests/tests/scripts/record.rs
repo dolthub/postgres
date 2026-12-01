@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! The fork's replacement, without the assertions of Doltgrust's own plans, which Postgres' EXPLAIN doesn't show,
+//! for Doltgrust's crates/tests/tests/scripts/record.rs at 1cc06b328cd9.
+
 use harness::oid::*;
 use harness::pgx::Time;
 use harness::plan::PlanFact;
@@ -1337,56 +1340,6 @@ fn test_records() {
                 "INSERT INTO sq VALUES (1, 2), (1, NULL), (3, 4);",
             ],
             assertions: &[
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT id FROM rf WHERE (a, b) = (1, 2);",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "rf", columns: &["a", "b"], ranges: "[{[1, 1], [2, 2]}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT id FROM rf WHERE (a, b) <> (1, 2);",
-                    expected: Expected::Plan(&[PlanFact::FullScan { table: "rf" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT id FROM rf WHERE (a, b) < (1, 3);",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "rf", columns: &["a", "b"], ranges: "[{(NULL, 1), [NULL, ∞)}, {[1, 1], (NULL, 3)}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT id FROM rf WHERE (a, b) <= (2, 0);",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "rf", columns: &["a", "b"], ranges: "[{(NULL, 2), [NULL, ∞)}, {[2, 2], (NULL, 0]}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT id FROM rf WHERE (a, b) > (1, 1);",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "rf", columns: &["a", "b"], ranges: "[{[1, 1], (1, ∞)}, {(1, ∞), [NULL, ∞)}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT id FROM rf WHERE (a, b) >= (1, 2);",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "rf", columns: &["a", "b"], ranges: "[{[1, 1], [2, ∞)}, {(1, ∞), [NULL, ∞)}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT id FROM rf WHERE (a, b) IN ((1, 2), (2, 1));",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "rf", columns: &["a", "b"], ranges: "[{[1, 1], [2, 2]}]" }, PlanFact::IndexScan { table: "rf", columns: &["a", "b"], ranges: "[{[2, 2], [1, 1]}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT id FROM (SELECT id FROM rf WHERE (a, b) < (1, 3)) s;",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "rf", columns: &["a", "b"], ranges: "[{(NULL, 1), [NULL, ∞)}, {[1, 1], (NULL, 3)}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN WITH c AS (SELECT id FROM rf WHERE (a, b) > (1, 1)) SELECT id FROM c;",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "rf", columns: &["a", "b"], ranges: "[{[1, 1], (1, ∞)}, {(1, ∞), [NULL, ∞)}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT sq.x, sq.y, rf.id FROM sq JOIN rf ON (rf.a, rf.b) > (sq.x, sq.y);",
-                    expected: Expected::Plan(&[PlanFact::Join { kind: "LookupJoin", left: "sq", right: "rf" }]),
-                    ..A
-                },
                 ScriptTestAssertion {
                     query: "SELECT id FROM (SELECT id FROM rf WHERE (a, b) < (1, 3)) s ORDER BY id;",
                     expected: Expected::Rows {

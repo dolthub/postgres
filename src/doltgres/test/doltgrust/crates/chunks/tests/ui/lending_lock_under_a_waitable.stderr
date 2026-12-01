@@ -1,0 +1,9 @@
+error[E0499]: cannot borrow `*io` as mutable more than once at a time
+  --> tests/ui/lending_lock_under_a_waitable.rs:22:20
+   |
+21 |     let state = waitable.lock(io);
+   |                               -- first mutable borrow occurs here
+22 |     drop(lock.lock(io));
+   |                    ^^ second mutable borrow occurs here
+23 |     drop(state);
+   |          ----- first borrow later used here

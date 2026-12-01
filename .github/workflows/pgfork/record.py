@@ -20,10 +20,12 @@ alternatives/<test>_1.out beside this script, for results.py to accept as Postgr
 expected file. alternatives/<test>.json lists the reorders: before which line of the script (its `occurrence`, 1 by
 default), which table, and the ORDER BY that gives the fork's order. Each reorder is the one step `reorder` writes,
 hidden from psql's echo, which only puts the table's rows in that order: it fails the recording if any table's rows or
-any sequence's state differ after it. A temporary instance of the Postgres at bindir, with dlpath holding its build of
-the regression library, runs the parallel schedule's tests before this one, one at a time, then the changed test; the
-recording is refused unless every earlier test matches its expected file. The one line psql echoes of each step,
-`\\set ECHO none`, is the recording's only change to Postgres' output."""
+any sequence's state differ after it, or if it prints anything, such as an error, before the line it comes before. The
+order may change what a later statement does, an error included, as heap order changes it in Postgres. A temporary
+instance of the Postgres at bindir, with dlpath holding its build of the regression library, runs the parallel
+schedule's tests before this one, one at a time, then the changed test; the recording is refused unless every earlier
+test matches its expected file. The one line psql echoes of each step, `\\set ECHO none`, is the recording's only change
+to Postgres' output."""
 
 import json
 import os
@@ -92,8 +94,9 @@ def schedule(regress, test):
 
 
 def changed(script, reorders):
-    """Returns a script's lines with each reorder's step before the line it names."""
-    lines = script.split("\n")
+    """Returns a script's lines with each reorder's step before the line it names, the reorders listed in the script's
+    order."""
+    lines, last = script.split("\n"), 0
     for step in reorders:
         if not set(step) <= {"before", "occurrence", "table", "order"} or not {"before", "table", "order"} <= set(step):
             sys.exit(f"a reorder names only before, occurrence, table, and order: {step}")
@@ -101,6 +104,9 @@ def changed(script, reorders):
         if len(found) < step.get("occurrence", 1):
             sys.exit(f"no line {step['before']!r} to reorder before")
         at = found[step.get("occurrence", 1) - 1]
+        if at < last:
+            sys.exit(f"the reorder before {step['before']!r} comes before the one listed ahead of it")
+        last = at
         lines[at:at] = "\n".join(reorder(step["table"], step["order"])).split("\n")
     return "\n".join(lines)
 
@@ -137,10 +143,9 @@ def main():
             sys.exit("earlier tests failed, so the recording is refused:\n" + "".join(failed))
         with open(os.path.join(output, "results", test + ".out"), encoding="utf-8") as f:
             recorded = f.read().split("\n")
-        with open(os.path.join(inputs, "expected", test + ".out"), encoding="utf-8") as f:
-            errors = sum(line.startswith("ERROR:") for line in f.read().split("\n"))
-        if (any(REFUSED in line for line in recorded) or recorded.count(HIDDEN) != len(reorders)
-                or sum(line.startswith("ERROR:") for line in recorded) != errors):
+        hidden = [i for i, line in enumerate(recorded) if line == HIDDEN]
+        if (any(REFUSED in line for line in recorded) or len(hidden) != len(reorders)
+                or any(recorded[i + 1:i + 2] not in ([step["before"]], [HIDDEN]) for i, step in zip(hidden, reorders))):
             sys.exit("a reorder changed the database or failed, so the recording is refused")
         with open(os.path.join(here, test + "_1.out"), "w", encoding="utf-8") as f:
             f.write("\n".join(line for line in recorded if line != HIDDEN))

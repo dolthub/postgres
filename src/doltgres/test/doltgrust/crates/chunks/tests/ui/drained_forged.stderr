@@ -1,0 +1,13 @@
+error[E0603]: module `packs` is private
+  --> tests/ui/drained_forged.rs:18:21
+   |
+18 |     let _ = chunks::packs::lists::Drained(std::marker::PhantomData);
+   |                     ^^^^^         ------- tuple struct `Drained` is not publicly re-exported
+   |                     |
+   |                     private module
+   |
+note: the module `packs` is defined here
+  --> src/lib.rs
+   |
+   | mod packs;
+   | ^^^^^^^^^

@@ -383,6 +383,8 @@ typedef struct ShmemRecordsResolved
 {
 	ShmemRecordsSpot spot;
 	ShmemRecordsLayout layout;
+	/* aged is an aged kind's number among the aged kinds (bugs row 512). */
+	uint32		aged;
 } ShmemRecordsResolved;
 
 /* ShmemRecordsMapped is a record in this process's mapping of the region, with its kind's counts and its layout. */
@@ -506,44 +508,66 @@ static ShmemRecordsMapped shmem_records_record(size_t kind, uint32 index);
  */
 static StdVec SHMEM_RECORDS_RESOLVED = STD_VEC_NEW;
 
+/*
+ * SHMEM_RECORDS_AGED_KINDS holds the region's aged kinds in the table's order,
+ * a Vec<usize> made and cleared with SHMEM_RECORDS_RESOLVED, so a number among
+ * the aged kinds names its kind without a search (bugs row 512).
+ */
+static StdVec SHMEM_RECORDS_AGED_KINDS = STD_VEC_NEW;
+
 /* shmem_records_unresolved clears this process's resolutions, for the region's initialize. */
 static void
 shmem_records_unresolved(void)
 {
 	std_vec_free_Checked(&SHMEM_RECORDS_RESOLVED, sizeof(ShmemRecordsResolved), _Alignof(ShmemRecordsResolved));
 	std_vec_new(&SHMEM_RECORDS_RESOLVED, sizeof(ShmemRecordsResolved), _Alignof(ShmemRecordsResolved));
+	std_vec_free_Checked(&SHMEM_RECORDS_AGED_KINDS, sizeof(size_t), _Alignof(size_t));
+	std_vec_new(&SHMEM_RECORDS_AGED_KINDS, sizeof(size_t), _Alignof(size_t));
+}
+
+/*
+ * shmem_records_resolve resolves every kind of the region from its places,
+ * and lists its aged kinds, out of line so its callers hold no kind's copy
+ * (bugs row 512).
+ */
+static pg_noinline void
+shmem_records_resolve(void)
+{
+	ShmemControl *control = shmem_records_control();
+	size_t		kinds;
+
+	STD_CHECK_ALIGNED(control, _Alignof(ShmemControl), 321, 24);
+	STD_CHECK_NULL_DEREF(control, 321, 24);
+	kinds = (size_t) control->kinds;
+	std_vec_with_capacity_Checked(&SHMEM_RECORDS_RESOLVED, kinds, sizeof(ShmemRecordsResolved),
+								  _Alignof(ShmemRecordsResolved));
+	for (size_t each = 0; each < kinds; each++)
+	{
+		ShmemRecordsResolved resolved = {0};
+
+		resolved.spot = ((ShmemRecordsPlaced *) shmem_records_part(SHMEM_RECORDS_PLACED, each,
+																   sizeof(ShmemRecordsPlaced)))->spot;
+		resolved.layout = shmem_records_layout(&resolved.spot);
+		if (resolved.spot.form == SHMEM_RECORDS_FORM_AGED)
+		{
+			resolved.aged = (uint32) SHMEM_RECORDS_AGED_KINDS.len;
+			std_vec_push_Checked(&SHMEM_RECORDS_AGED_KINDS, &each, sizeof(size_t), _Alignof(size_t));
+		}
+		std_vec_push_Checked(&SHMEM_RECORDS_RESOLVED, &resolved, sizeof(resolved), _Alignof(ShmemRecordsResolved));
+	}
 }
 
 /*
  * shmem_records_resolved returns a kind as this process resolved it, the
- * first call resolving every kind of the region from its places, refusing a
- * kind the region doesn't hold, which only a caller that passes a kind this
- * module didn't give it could ask for.
+ * first call resolving every kind of the region, refusing a kind the region
+ * doesn't hold, which only a caller that passes a kind this module didn't
+ * give it could ask for.
  */
 static const ShmemRecordsResolved *
 shmem_records_resolved(size_t kind)
 {
 	if (SHMEM_RECORDS_RESOLVED.len == 0)
-	{
-		ShmemControl *control = shmem_records_control();
-		size_t		kinds;
-
-		STD_CHECK_ALIGNED(control, _Alignof(ShmemControl), 321, 24);
-		STD_CHECK_NULL_DEREF(control, 321, 24);
-		kinds = (size_t) control->kinds;
-		std_vec_with_capacity_Checked(&SHMEM_RECORDS_RESOLVED, kinds, sizeof(ShmemRecordsResolved),
-									  _Alignof(ShmemRecordsResolved));
-		for (size_t each = 0; each < kinds; each++)
-		{
-			ShmemRecordsResolved resolved;
-
-			resolved.spot = ((ShmemRecordsPlaced *) shmem_records_part(SHMEM_RECORDS_PLACED, each,
-																	   sizeof(ShmemRecordsPlaced)))->spot;
-			resolved.layout = shmem_records_layout(&resolved.spot);
-			std_vec_push_Checked(&SHMEM_RECORDS_RESOLVED, &resolved, sizeof(resolved),
-								 _Alignof(ShmemRecordsResolved));
-		}
-	}
+		shmem_records_resolve();
 	if (!(kind < SHMEM_RECORDS_RESOLVED.len))
 		STD_PANIC(321, 9, "a shared record's kind is past the region's kinds");
 	return &STD_VEC_AT(&SHMEM_RECORDS_RESOLVED, ShmemRecordsResolved, kind);
@@ -683,21 +707,10 @@ shmem_records_initialize(const PgMayRaise *raise, ShmemControl *control, int32 t
  * region doesn't hold, which only a caller that passes a kind this module
  * didn't give it could ask for.
  */
-static ShmemRecordsSpot
+static const ShmemRecordsSpot *
 shmem_records_spot(size_t kind)
 {
-	return shmem_records_resolved(kind)->spot;
-}
-
-/* shmem_records_kinds returns the number of the region's kinds. */
-size_t
-shmem_records_kinds(void)
-{
-	ShmemControl *control = shmem_records_control();
-
-	STD_CHECK_ALIGNED(control, _Alignof(ShmemControl), 330, 14);
-	STD_CHECK_NULL_DEREF(control, 330, 14);
-	return (size_t) control->kinds;
+	return &shmem_records_resolved(kind)->spot;
 }
 
 /*
@@ -707,15 +720,51 @@ shmem_records_kinds(void)
 bool
 shmem_records_aged(size_t kind, std_TupleU32U32_t *result)
 {
-	ShmemRecordsSpot spot = shmem_records_spot(kind);
+	const ShmemRecordsSpot *spot = shmem_records_spot(kind);
 
-	if (spot.form == SHMEM_RECORDS_FORM_AGED)
+	if (spot->form == SHMEM_RECORDS_FORM_AGED)
 	{
-		result->f0 = spot.first;
-		result->f1 = spot.count;
+		result->f0 = spot->first;
+		result->f1 = spot->count;
 		return true;
 	}
 	return false;
+}
+
+/* shmem_records_aged_count returns the number of the region's aged kinds. */
+uint32
+shmem_records_aged_count(void)
+{
+	if (SHMEM_RECORDS_RESOLVED.len == 0)
+		shmem_records_resolve();
+	return (uint32) SHMEM_RECORDS_AGED_KINDS.len;
+}
+
+/*
+ * shmem_records_aged_kind returns the region's kind at a number among its
+ * aged kinds, refusing a number past them, which only a caller that passes a
+ * number this module didn't give it could ask for.
+ */
+size_t
+shmem_records_aged_kind(uint32 aged)
+{
+	if (SHMEM_RECORDS_RESOLVED.len == 0)
+		shmem_records_resolve();
+	if (!(aged < SHMEM_RECORDS_AGED_KINDS.len))
+		STD_PANIC(__LINE__, 0, "an aged kind's number is past the region's aged kinds");
+	return STD_VEC_AT(&SHMEM_RECORDS_AGED_KINDS, size_t, aged);
+}
+
+/* shmem_records_aged_number returns an aged kind's number among the region's aged kinds, or nothing for a kind that isn't aged. */
+bool
+shmem_records_aged_number(size_t kind, uint32 *result)
+{
+	const ShmemRecordsResolved *resolved = shmem_records_resolved(kind);
+
+	if (resolved->spot.form != SHMEM_RECORDS_FORM_AGED)
+		return false;
+	*result = resolved->aged;
+	return true;
 }
 
 /*
@@ -725,15 +774,12 @@ shmem_records_aged(size_t kind, std_TupleU32U32_t *result)
 bool
 shmem_records_kind(uint64 id, size_t *result)
 {
-	ShmemControl *control = shmem_records_control();
-	size_t		kinds;
-
-	STD_CHECK_ALIGNED(control, _Alignof(ShmemControl), 345, 26);
-	STD_CHECK_NULL_DEREF(control, 345, 26);
-	kinds = (size_t) control->kinds;
-	for (size_t kind = 0, kind_end = kinds; kind < kind_end; kind = std_forward_unchecked_usize_Checked(kind, 1))
+	if (SHMEM_RECORDS_RESOLVED.len == 0)
+		shmem_records_resolve();
+	for (size_t kind = 0, kind_end = SHMEM_RECORDS_RESOLVED.len; kind < kind_end;
+		 kind = std_forward_unchecked_usize_Checked(kind, 1))
 	{
-		if (shmem_records_spot(kind).id == id)
+		if (STD_VEC_AT(&SHMEM_RECORDS_RESOLVED, ShmemRecordsResolved, kind).spot.id == id)
 		{
 			*result = kind;
 			return true;
@@ -746,21 +792,21 @@ shmem_records_kind(uint64 id, size_t *result)
 uint32
 shmem_records_count(size_t kind)
 {
-	return shmem_records_spot(kind).count;
+	return shmem_records_spot(kind)->count;
 }
 
 /* shmem_records_atomics returns the number of a kind's record's atomics, a single record's run included. */
 size_t
 shmem_records_atomics(size_t kind)
 {
-	return (size_t) shmem_records_spot(kind).atomics;
+	return (size_t) shmem_records_spot(kind)->atomics;
 }
 
 /* shmem_records_form returns how the server keeps a kind's records. */
 ShmemRecordsForm
 shmem_records_form(size_t kind)
 {
-	return shmem_records_spot(kind).form;
+	return shmem_records_spot(kind)->form;
 }
 
 /*
@@ -770,12 +816,12 @@ shmem_records_form(size_t kind)
 bool
 shmem_records_pool(size_t kind, std_TupleU32U32_t *result)
 {
-	ShmemRecordsSpot spot = shmem_records_spot(kind);
+	const ShmemRecordsSpot *spot = shmem_records_spot(kind);
 
-	if (spot.form == SHMEM_RECORDS_FORM_POOL)
+	if (spot->form == SHMEM_RECORDS_FORM_POOL)
 	{
-		result->f0 = spot.first;
-		result->f1 = spot.count;
+		result->f0 = spot->first;
+		result->f1 = spot->count;
 		return true;
 	}
 	return false;
@@ -825,11 +871,11 @@ shmem_records_swap(uint32 at, uint64 loaded, uint64 word)
 uint32
 shmem_records_hand(size_t kind)
 {
-	ShmemRecordsSpot spot = shmem_records_spot(kind);
+	const ShmemRecordsSpot *spot = shmem_records_spot(kind);
 	ShmemRecordsPlaced *placed = shmem_records_part(SHMEM_RECORDS_PLACED, kind, sizeof(ShmemRecordsPlaced));
 	uint64		hand = pg_calls_atomic_add_u64(&placed->hand, 1);
 
-	return (uint32) STD_REM(u64, hand, (uint64) spot.count, 406, 6);
+	return (uint32) STD_REM(u64, hand, (uint64) spot->count, 406, 6);
 }
 
 /* shmem_records_retired loads an aged kind's retired list's head: its first record plus one, 0 for none. */
@@ -1478,7 +1524,7 @@ shmem_records_word_load(size_t kind, uint32 proc, size_t word, uint64 *result, P
 {
 	ShmemRecordsOp load = {SHMEM_RECORDS_OP_LOAD};
 
-	if (proc >= shmem_records_spot(kind).count)
+	if (proc >= shmem_records_spot(kind)->count)
 	{
 		*error = SHMEM_RECORDS_INTERNAL("a process's number is past the server's processes");
 		return false;
@@ -1999,6 +2045,17 @@ shmem_records_release_pad_0(void *frame_)
 		std_RwLockWriteGuard_drop(&frame->readers);
 }
 
+/* shmem_records_flags_held reports whether this process holds any record's flag. */
+bool
+shmem_records_flags_held(void)
+{
+	StdRwLockWriteGuard flags = shmem_records_taken(&SHMEM_RECORDS_FLAGS_LOCK, &SHMEM_RECORDS_FLAGS);
+	bool		held = ((StdVec *) flags.data)->len != 0;
+
+	std_RwLockWriteGuard_drop(&flags);
+	return held;
+}
+
 /* shmem_records_release clears the flags this process holds and its reader slot, from its exit callback. */
 void
 shmem_records_release(void)
@@ -2075,7 +2132,7 @@ shmem_records_zero_words(void)
 
 		if (!(shmem_records_form(kind) == SHMEM_RECORDS_FORM_PROCESS))
 			continue;
-		words = (size_t) shmem_records_spot(kind).atomics;
+		words = (size_t) shmem_records_spot(kind)->atomics;
 		for (size_t word = 0, word_end = words; word < word_end; word = std_forward_unchecked_usize_Checked(word, 1))
 		{
 			if (!(shmem_records_atomic(kind, proc, word, load) == 0))
@@ -2089,7 +2146,7 @@ shmem_records_zero_words(void)
 		for (size_t word = 0, word_end = words; word < word_end; word = std_forward_unchecked_usize_Checked(word, 1))
 		{
 			if (word != 0)
-				shmem_records_between(shmem_records_spot(kind).id);
+				shmem_records_between(shmem_records_spot(kind)->id);
 			shmem_records_word_store(kind, word, 0);
 		}
 	}

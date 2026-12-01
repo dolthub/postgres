@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! The fork's replacement, without the assertions of Doltgrust's own plans, which Postgres' EXPLAIN doesn't show,
+//! for Doltgrust's crates/tests/tests/scripts/functional_index_multi_expr.rs at 1cc06b328cd9.
+
 use harness::oid::*;
 use harness::pgx::Time;
 use harness::plan::PlanFact;
@@ -163,11 +166,6 @@ fn test_functional_index_multi_expr() {
                 "CREATE INDEX idx1 ON t ((c1 * 10), c2);",
             ],
             assertions: &[
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT pk FROM t WHERE c1 * 10 = 10 AND c2 > 15;",
-                    expected: Expected::Plan(&[PlanFact::FullScan { table: "t" }]),
-                    ..A
-                },
                 ScriptTestAssertion {
                     query: "SELECT pk FROM t WHERE c1 * 10 = 10 AND c2 > 15 ORDER BY pk;",
                     expected: Expected::Rows {

@@ -1,0 +1,5 @@
+error[E0599]: no method named `check` found for struct `EndIo<'_>` in the current scope
+  --> tests/ui/stop_checked_while_ending.rs:21:20
+   |
+21 |     let _ = ending.check();
+   |                    ^^^^^ method not found in `EndIo<'_>`

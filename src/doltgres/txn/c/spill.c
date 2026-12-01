@@ -72,17 +72,6 @@ txn_spill_internal(const char *text)
 	return host_Error_fork((const uint8 *) "XX000", &message);
 }
 
-/* txn_spill_corrupt returns the error of a storage's spills' manifest that doesn't read. */
-static HostError
-txn_spill_corrupt(void)
-{
-	StdString	message;
-	const char *text = "a storage's spills' manifest is corrupt";
-
-	std_string_from_Checked(&message, text, strlen(text));
-	return host_Error_fork((const uint8 *) "XX001", &message);
-}
-
 /*
  * TxnSpillHomeOps is the Home trait: a record whose spills a manifest lists,
  * its manifest's writers' long lock, its own lock, its atomics of the
@@ -171,6 +160,7 @@ txn_spill_State_Home_kind(HostIoIo *io, const HostSharedHeld *held, TxnWrittenOf
 	bool		indexed;
 	uint32		table = 0;
 	uint32		index = 0;
+	TxnRunsTail none = {.tag = TXN_RUNS_TAIL_NONE};
 
 	if (!txn_state_base_record(io, held, &some, &base, error))
 		return false;
@@ -182,7 +172,7 @@ txn_spill_State_Home_kind(HostIoIo *io, const HostSharedHeld *held, TxnWrittenOf
 	}
 	if (some)
 		txn_base_Base_drop(&base);
-	tail->tag = TXN_RUNS_TAIL_NONE;
+	*tail = none;
 	switch (of)
 	{
 		case TXN_WRITTEN_OF_ROWS:
@@ -445,6 +435,7 @@ txn_spill_Home_removed(const TxnSpillHomeOps *home, HostIoIo *io, HostSharedReco
 static bool
 txn_spill_Home_chain(const TxnSpillHomeOps *home, HostIoIo *io, const HostDeltaHold *hold, HostSharedRecord record,
 					 TxnWrittenOf of, const uint8 *key, size_t key_len, StdVec *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	const TxnMemtableTableTreeOps *tree;
 
@@ -945,7 +936,8 @@ txn_spill_read_lines(txn_spill_read_frame_0_t *frame)
 
 	if (!std_str_from_utf8(frame->bytes.ptr, len, &invalid))
 	{
-		*frame->error = txn_spill_corrupt();
+		*frame->error = txn_runs_damaged(frame->path->bytes.ptr, frame->path->bytes.len, invalid.valid_up_to,
+										 "the manifest isn't UTF-8");
 		return false;
 	}
 	if (len == 0 || text[len - 1] != '\n')
@@ -966,7 +958,8 @@ txn_spill_read_lines(txn_spill_read_frame_0_t *frame)
 
 			if (!txn_spill_File_parsed(text +at, k - at, &file))
 			{
-				*frame->error = txn_spill_corrupt();
+				*frame->error = txn_runs_damaged(frame->path->bytes.ptr, frame->path->bytes.len, at,
+												 "a line names no spill's file");
 				return false;
 			}
 			std_vec_push_Checked(frame->result, &file, sizeof(file), _Alignof(TxnSpillFile));
@@ -1007,7 +1000,8 @@ txn_spill_read_body_0(void *frame_)
 	}
 	if (size > SIZE_MAX)
 	{
-		*frame->error = txn_spill_corrupt();
+		*frame->error = txn_runs_damaged(frame->path->bytes.ptr, frame->path->bytes.len, (uint64) SIZE_MAX,
+										 "the manifest is too large to read");
 		txn_spill_read_pad_0(frame);
 		return;
 	}
@@ -1853,8 +1847,8 @@ txn_spill_hits_page(txn_spill_hits_frame_0_t *frame, uint64 page, size_t at, boo
 		return false;
 	}
 	frame->opened_live = true;
-	if (!txn_runs_spill_filter(frame->io, &frame->opened, frame->file->len, frame->file->bits, page, &frame->bytes,
-							   frame->error))
+	if (!txn_runs_spill_filter(frame->io, &frame->opened, frame->path, frame->file->len, frame->file->bits, page,
+							   &frame->bytes, frame->error))
 		return false;
 	frame->bytes_live = true;
 	if (!host_cache_install(frame->io, HOST_CACHE_PLACEMENT_SERVER, &key, frame->bytes.len,
@@ -2287,11 +2281,11 @@ txn_spill_settled(const TxnSpillHomeOps *home, HostIoIo *io, const HostSharedRec
 	return true;
 }
 
-/* txn_spill_Taking_Exit_run is Taking's Exit: a take-out an exit stopped settled, as an abort settles it. */
+/* txn_spill_Taking_Exit_run is Taking's Exit: a pend the process's abort left, listed at its exit (bugs row 484). */
 static bool
 txn_spill_Taking_Exit_run(HostIoIo *io, HostError *error)
 {
-	return txn_spill_take_settled(io, error);
+	return txn_spill_settle_pending(io, error);
 }
 
 /* TXN_SPILL_TAKING_TYPE_ID is Taking's identity, by which its exit work is registered once. */
@@ -2486,7 +2480,7 @@ txn_spill_pended_body_0(void *frame_)
  * name, a spill's tuple-id file after its row file, read only while the
  * record's count of pending spills isn't zero.
  */
-static bool
+bool
 txn_spill_pended(const TxnSpillHomeOps *home, HostSharedRecord state, const HostStorage *storage, StdVec *result,
 				 HostError *error)
 {
@@ -2649,395 +2643,6 @@ txn_spill_replayed_locked(HostIoIo *io, void (*step) (void *captures, StdVec *re
 	txn_spill_replayed_frame_0_t frame = {.io = io, .step = step, .captures = captures};
 
 	std_landing(&frame, txn_spill_replayed_body_0, txn_spill_replayed_pad_0);
-}
-
-/* taken at Vec<u64> and IoMutex<Vec<u64>>, which spill.c alone uses. */
-#define HOST_LOCK_SCOPE static
-#define HOST_LOCK_DECLARE
-#define HOST_LOCK_DEFINE
-#define HOST_LOCK_TAKEN_TS VecU64
-#define HOST_LOCK_TAKEN_T StdVec
-#define HOST_LOCK_TAKEN_DEFAULT(place) std_vec_new((place), sizeof(uint64), _Alignof(uint64))
-#define HOST_LOCK_TAKEN_DROP(place) std_vec_free_Checked((place), sizeof(uint64), _Alignof(uint64))
-#define HOST_LOCK_TAKEN_TYPE TXN_SPILL_SPILLERS_LOCK_TYPE
-#define HOST_LOCK_IO_MUTEX
-#define HOST_LOCK_TS VecU64
-#define HOST_LOCK_T StdVec
-#define HOST_LOCK_DEFAULT(place) std_vec_new((place), sizeof(uint64), _Alignof(uint64))
-#include "doltgres/host/lock_template.h"
-
-/* txn_spill_IoMutexVecU64_drop is IoMutex<Vec<u64>>' drop glue: its value's. */
-static void
-txn_spill_IoMutexVecU64_drop(void *value)
-{
-	HostLockIoMutexVecU64 *self = value;
-
-	std_vec_free_Checked(&self->value, sizeof(uint64), _Alignof(uint64));
-}
-
-/* TXN_SPILL_SPILLERS_TYPE is IoMutex<Vec<u64>>' size, Default, and drop. */
-static const StdDefaultType TXN_SPILL_SPILLERS_TYPE = {sizeof(HostLockIoMutexVecU64),
-	_Alignof(HostLockIoMutexVecU64), host_lock_IoMutexVecU64_Default_default,
-txn_spill_IoMutexVecU64_drop};
-
-/*
- * TXN_SPILL_FREE_SPILLERS is FREE_SPILLERS: the startup process's xids whose
- * free space map spills it listed, by its load of a checkpoint's runs or a
- * replayed spill, so that a replayed abort sweeps the states for its
- * transaction's spills only when it has some; its BackendLocal header and
- * the process's value, which follows it.
- */
-static struct
-{
-	HostLocalBackendLocal local;
-	HostLockIoMutexVecU64 process;
-}			TXN_SPILL_FREE_SPILLERS = {HOST_LOCAL_BACKEND_LOCAL_NEW};
-
-/* txn_spill_spillers_frame_0_t is the state of a step under FREE_SPILLERS' lock across its pad: the local and its guard, while live. */
-typedef struct txn_spill_spillers_frame_0_t
-{
-	HostIoIo   *io;
-	void		(*step) (void *captures, StdVec *spillers);
-	void	   *captures;
-	HostLocalLocal local;
-	bool		local_live;
-	HostLockLockedRwLockWriteGuard guard;
-	bool		guard_live;
-} txn_spill_spillers_frame_0_t;
-
-/* txn_spill_spillers_pad_0 is the pad of a step under FREE_SPILLERS' lock: the guard, then the local, while live. */
-static void
-txn_spill_spillers_pad_0(void *frame_)
-{
-	txn_spill_spillers_frame_0_t *frame = frame_;
-
-	if (frame->guard_live)
-	{
-		frame->guard_live = false;
-		host_lock_LockedRwLockWriteGuard_drop(&frame->guard);
-	}
-	if (frame->local_live)
-	{
-		frame->local_live = false;
-		host_local_Local_drop(&frame->local, &TXN_SPILL_SPILLERS_TYPE);
-	}
-}
-
-/* txn_spill_spillers_body_0 runs a step on FREE_SPILLERS under its lock. */
-static void
-txn_spill_spillers_body_0(void *frame_)
-{
-	txn_spill_spillers_frame_0_t *frame = frame_;
-
-	frame->local = host_local_BackendLocal_get(&TXN_SPILL_FREE_SPILLERS.local, &TXN_SPILL_SPILLERS_TYPE);
-	frame->local_live = true;
-	frame->guard = host_lock_IoMutex_lock((HostLockIoMutex *) host_local_Local_Deref_deref(&frame->local,
-																						   &TXN_SPILL_SPILLERS_TYPE),
-										  &TXN_SPILL_SPILLERS_LOCK_TYPE, &frame->io->held);
-	frame->guard_live = true;
-	frame->step(frame->captures, host_lock_LockedRwLockWriteGuard_DerefMut_deref_mut(&frame->guard));
-	txn_spill_spillers_pad_0(frame);
-}
-
-/* txn_spill_spillers_locked runs a step on the process's FREE_SPILLERS under its lock. */
-static void
-txn_spill_spillers_locked(HostIoIo *io, void (*step) (void *captures, StdVec *spillers), void *captures)
-{
-	txn_spill_spillers_frame_0_t frame = {.io = io, .step = step, .captures = captures};
-
-	std_landing(&frame, txn_spill_spillers_body_0, txn_spill_spillers_pad_0);
-}
-
-/* txn_spill_spillers_t is the steps' captures on FREE_SPILLERS: the xid, and whether the step found or recorded it. */
-typedef struct txn_spill_spillers_t
-{
-	uint64		xid;
-	bool		done;
-} txn_spill_spillers_t;
-
-/* txn_spill_spilled_free_closure_0 is spilled_free's step: the xid recorded once, done unless the list's growth failed. */
-static void
-txn_spill_spilled_free_closure_0(void *captures, StdVec *spillers)
-{
-	txn_spill_spillers_t *c = captures;
-
-	for (size_t k = 0; k < spillers->len; k++)
-		if (STD_VEC_AT(spillers, uint64, k) == c->xid)
-		{
-			c->done = true;
-			return;
-		}
-	c->done = std_vec_try_reserve(spillers, 1, sizeof(uint64), _Alignof(uint64));
-	if (c->done)
-		std_vec_push_Checked(spillers, &c->xid, sizeof(uint64), _Alignof(uint64));
-}
-
-/* txn_spill_spilled_free records, in the startup process, an xid whose free space map spill it listed. */
-bool
-txn_spill_spilled_free(HostIoIo *io, uint64 xid, HostError *error)
-{
-	txn_spill_spillers_t captures = {xid};
-
-	txn_spill_spillers_locked(io, txn_spill_spilled_free_closure_0, &captures);
-	if (!captures.done)
-		*error = host_Error_out_of_memory();
-	return captures.done;
-}
-
-/* txn_spill_redo_aborted_closure_0 is redo_aborted's step on FREE_SPILLERS: the xid taken out, done when it was there. */
-static void
-txn_spill_redo_aborted_closure_0(void *captures, StdVec *spillers)
-{
-	txn_spill_spillers_t *c = captures;
-
-	for (size_t k = 0; k < spillers->len; k++)
-		if (STD_VEC_AT(spillers, uint64, k) == c->xid)
-		{
-			uint64		taken;
-
-			std_vec_swap_remove(spillers, k, &taken, sizeof(uint64), _Alignof(uint64));
-			c->done = true;
-			return;
-		}
-}
-
-/* txn_spill_marked_t is the edit's captures that marks a transaction's free space map spills: the xid and the end. */
-typedef struct txn_spill_marked_t
-{
-	uint64		xid;
-	uint64		end;
-} txn_spill_marked_t;
-
-/* txn_spill_marked_closure_0 marks each of a transaction's free space map spills with an abort record's end. */
-static bool
-txn_spill_marked_closure_0(void *captures, HostSharedLongIo *io, StdVec *files, bool *edited, HostError *error)
-{
-	const txn_spill_marked_t *c = captures;
-
-	for (size_t k = 0; k < files->len; k++)
-	{
-		TxnSpillFile *file = &STD_VEC_AT(files, TxnSpillFile, k);
-
-		if (file->kind == TXN_RUNS_KIND_SPILLED_FREE && file->xid == c->xid && file->passed != c->end)
-		{
-			file->passed = c->end;
-			*edited = true;
-		}
-	}
-	return true;
-}
-
-/* txn_spill_redo_aborted_frame_0_t is redo_aborted's state across its pad: the swept states, a state opened, and its files, while live. */
-typedef struct txn_spill_redo_aborted_frame_0_t
-{
-	HostIoIo   *io;
-	txn_spill_marked_t marked;
-	HostError  *error;
-	bool		ok;
-	/* swept is a Vec<(u64, u64)> of the swept states' locations. */
-	StdVec		swept;
-	bool		swept_live;
-	HostSharedHeld held;
-	bool		held_live;
-	txn_TupleVecFileU64_t listed;
-	bool		listed_live;
-} txn_spill_redo_aborted_frame_0_t;
-
-/* txn_spill_redo_aborted_pad_0 is redo_aborted's pad: the files, the state, and the swept list, while live. */
-static void
-txn_spill_redo_aborted_pad_0(void *frame_)
-{
-	txn_spill_redo_aborted_frame_0_t *frame = frame_;
-
-	if (frame->listed_live)
-	{
-		frame->listed_live = false;
-		std_vec_free_Checked(&frame->listed.f0, sizeof(TxnSpillFile), _Alignof(TxnSpillFile));
-	}
-	if (frame->held_live)
-	{
-		frame->held_live = false;
-		host_shared_Held_drop(&frame->held);
-	}
-	if (frame->swept_live)
-	{
-		frame->swept_live = false;
-		std_vec_free_Checked(&frame->swept, sizeof(std_TupleU64U64_t), _Alignof(std_TupleU64U64_t));
-	}
-}
-
-/* txn_spill_redo_aborted_body_0 is redo_aborted's body, for a transaction spilled_free recorded. */
-static void
-txn_spill_redo_aborted_body_0(void *frame_)
-{
-	txn_spill_redo_aborted_frame_0_t *frame = frame_;
-
-	if (!host_shared_sweep(HOST_SHARED_IO_WITHIN(frame->io), &TXN_STATE_STATE_POOL_OPS, TXN_STATE_SPILLS_INDEX,
-						   &frame->swept, frame->error))
-		return;
-	frame->swept_live = true;
-	for (size_t k = 0; k < frame->swept.len; k++)
-	{
-		bool		some;
-		bool		spilled = false;
-		HostStorage storage;
-		TxnStatePersistence persistence;
-		HostSharedRecord record;
-
-		if (!host_shared_open(HOST_SHARED_IO_WITHIN(frame->io), &TXN_STATE_STATE_POOL_OPS,
-							  STD_VEC_AT(&frame->swept, std_TupleU64U64_t, k).f0, &some, &frame->held, frame->error))
-		{
-			txn_spill_redo_aborted_pad_0(frame);
-			return;
-		}
-		if (!some)
-			continue;
-		frame->held_live = true;
-		record = host_shared_Held_record(&frame->held);
-		if (txn_state_described(record, &storage, &persistence))
-		{
-			if (!txn_spill_listed(&TXN_SPILL_STATE_HOME_OPS, frame->io, record, &storage, &frame->listed,
-								  frame->error))
-			{
-				txn_spill_redo_aborted_pad_0(frame);
-				return;
-			}
-			frame->listed_live = true;
-			for (size_t j = 0; j < frame->listed.f0.len && !spilled; j++)
-			{
-				const TxnSpillFile *file = &STD_VEC_AT(&frame->listed.f0, TxnSpillFile, j);
-
-				spilled = file->kind == TXN_RUNS_KIND_SPILLED_FREE && file->xid == frame->marked.xid;
-			}
-			frame->listed_live = false;
-			std_vec_free_Checked(&frame->listed.f0, sizeof(TxnSpillFile), _Alignof(TxnSpillFile));
-			if (spilled && !txn_spill_changed(&TXN_SPILL_STATE_HOME_OPS, frame->io, record, &storage,
-											  txn_spill_marked_closure_0, &frame->marked, frame->error))
-			{
-				txn_spill_redo_aborted_pad_0(frame);
-				return;
-			}
-		}
-		frame->held_live = false;
-		host_shared_Held_drop(&frame->held);
-	}
-	frame->ok = true;
-	txn_spill_redo_aborted_pad_0(frame);
-}
-
-static bool txn_spill_aborted_closure_0(void *captures, const TxnSpillFile *file);
-
-/* txn_spill_redo_unchunked_frame_0_t is redo_unchunked's state across its pad: the swept deltas and a delta opened, while live. */
-typedef struct txn_spill_redo_unchunked_frame_0_t
-{
-	HostIoIo   *io;
-	uint64		xid;
-	HostError  *error;
-	bool		ok;
-	/* swept is a Vec<(u64, u64)> of the swept deltas' locations. */
-	StdVec		swept;
-	bool		swept_live;
-	HostSharedHeld held;
-	bool		held_live;
-} txn_spill_redo_unchunked_frame_0_t;
-
-/* txn_spill_redo_unchunked_pad_0 is redo_unchunked's pad: the delta and the swept list, while live. */
-static void
-txn_spill_redo_unchunked_pad_0(void *frame_)
-{
-	txn_spill_redo_unchunked_frame_0_t *frame = frame_;
-
-	if (frame->held_live)
-	{
-		frame->held_live = false;
-		host_shared_Held_drop(&frame->held);
-	}
-	if (frame->swept_live)
-	{
-		frame->swept_live = false;
-		std_vec_free_Checked(&frame->swept, sizeof(std_TupleU64U64_t), _Alignof(std_TupleU64U64_t));
-	}
-}
-
-/* txn_spill_redo_unchunked_body_0 is redo_unchunked's body. */
-static void
-txn_spill_redo_unchunked_body_0(void *frame_)
-{
-	txn_spill_redo_unchunked_frame_0_t *frame = frame_;
-
-	if (!host_shared_sweep(HOST_SHARED_IO_WITHIN(frame->io), &TXN_MEMTABLE_BRANCH_BRANCH_DELTAS_POOL_OPS,
-						   TXN_MEMTABLE_BRANCH_CHUNK_SPILLS_INDEX, &frame->swept, frame->error))
-		return;
-	frame->swept_live = true;
-	for (size_t k = 0; k < frame->swept.len; k++)
-	{
-		bool		some;
-		HostStorage storage;
-		TxnStatePersistence persistence;
-		HostSharedRecord record;
-		StdVec		gone;
-
-		if (!host_shared_open(HOST_SHARED_IO_WITHIN(frame->io), &TXN_MEMTABLE_BRANCH_BRANCH_DELTAS_POOL_OPS,
-							  STD_VEC_AT(&frame->swept, std_TupleU64U64_t, k).f0, &some, &frame->held, frame->error))
-		{
-			txn_spill_redo_unchunked_pad_0(frame);
-			return;
-		}
-		if (!some)
-			continue;
-		frame->held_live = true;
-		record = host_shared_Held_record(&frame->held);
-		if (txn_spill_BranchDeltas_Home_described(record, &storage, &persistence))
-		{
-			if (!txn_spill_removed(&TXN_SPILL_BRANCH_DELTAS_HOME_OPS, frame->io, record, &storage,
-								   txn_spill_aborted_closure_0, &frame->xid, &gone, frame->error))
-			{
-				txn_spill_redo_unchunked_pad_0(frame);
-				return;
-			}
-			std_vec_free_Checked(&gone, sizeof(TxnSpillFile), _Alignof(TxnSpillFile));
-		}
-		frame->held_live = false;
-		host_shared_Held_drop(&frame->held);
-	}
-	frame->ok = true;
-	txn_spill_redo_unchunked_pad_0(frame);
-}
-
-/*
- * txn_spill_redo_unchunked takes a replayed aborted transaction's files out
- * of every working state's chunk spills' manifest, as its abort took them out
- * on its primary (bugs row 332); a later checkpoint unlinks them.
- */
-static bool
-txn_spill_redo_unchunked(HostIoIo *io, uint64 xid, HostError *error)
-{
-	txn_spill_redo_unchunked_frame_0_t frame = {.io = io, .xid = xid, .error = error};
-
-	std_landing(&frame, txn_spill_redo_unchunked_body_0, txn_spill_redo_unchunked_pad_0);
-	return frame.ok;
-}
-
-/*
- * txn_spill_redo_aborted takes a replayed aborted transaction's chunk spills
- * out of their manifests, and marks its free space map spills with its abort
- * record's end, as its abort marked them on its primary, so a standby's folds
- * pass them where its primary's do; it sweeps the states that list spills only
- * for a transaction spilled_free recorded.
- */
-bool
-txn_spill_redo_aborted(HostIoIo *io, uint64 xid, HostLsn end, HostError *error)
-{
-	txn_spill_spillers_t known = {xid};
-	txn_spill_redo_aborted_frame_0_t frame = {.io = io, .marked = {xid, end}, .error = error};
-
-	if (!txn_spill_redo_unchunked(io, xid, error))
-		return false;
-	txn_spill_spillers_locked(io, txn_spill_redo_aborted_closure_0, &known);
-	if (!known.done)
-		return true;
-	std_landing(&frame, txn_spill_redo_aborted_body_0, txn_spill_redo_aborted_pad_0);
-	return frame.ok;
 }
 
 /* txn_spill_trees_t is redo_prepared's step's captures: REPLAYED's counted trees, a Vec<Replayed>, and whether that list couldn't grow. */
@@ -3459,6 +3064,7 @@ txn_spill_op_tid(TxnMemtableVersionOpRef op, uint64 *result)
 		case TXN_MEMTABLE_VERSION_OP_REF_UPDATE_ROW:
 			*result = op.u.update_row.f1.tuple.f0;
 			return true;
+		case TXN_MEMTABLE_VERSION_OP_REF_TAKE_OUT:
 		default:
 			return false;
 	}
@@ -3473,12 +3079,18 @@ txn_spill_tid(const uint8 *record, size_t record_len, uint64 *result)
 	return txn_spill_op_tid(txn_memtable_version_Record_op(&stored), result);
 }
 
-/* txn_spill_numbered returns the number of a transaction's next spill file of a storage's kind: one past its newest listed. */
+/*
+ * txn_spill_numbered returns the number of a transaction's next spill file
+ * of a storage's kind: one past its newest listed or pended in a process's
+ * slot, so a pend an abort left in a helper's slot keeps its number (bugs row
+ * 484).
+ */
 static bool
 txn_spill_numbered(const TxnSpillHomeOps *home, HostIoIo *io, HostSharedRecord state, const HostStorage *storage,
 				   uint64 xid, TxnRunsKind kind, uint32 *result, HostError *error)
 {
 	txn_TupleVecFileU64_t listed;
+	StdVec		slotted;
 
 	if (!txn_spill_listed(home, io, state, storage, &listed, error))
 		return false;
@@ -3491,6 +3103,16 @@ txn_spill_numbered(const TxnSpillHomeOps *home, HostIoIo *io, HostSharedRecord s
 			*result = Max(*result, STD_ADD(u32, file->number, 1, 1393, 23));
 	}
 	std_vec_free_Checked(&listed.f0, sizeof(TxnSpillFile), _Alignof(TxnSpillFile));
+	if (!txn_spill_pended(home, state, storage, &slotted, error))
+		return false;
+	for (size_t k = 0; k < slotted.len; k++)
+	{
+		const txn_TupleU64KindU32OptionU32_t *pended = &STD_VEC_AT(&slotted, txn_TupleU64KindU32OptionU32_t, k);
+
+		if (pended->f0 == xid && pended->f1 == kind)
+			*result = Max(*result, STD_ADD(u32, pended->f2, 1, 0, 0));
+	}
+	std_vec_free_Checked(&slotted, sizeof(txn_TupleU64KindU32OptionU32_t), _Alignof(txn_TupleU64KindU32OptionU32_t));
 	return true;
 }
 
@@ -3538,6 +3160,15 @@ typedef struct txn_spill_from_frame_0_t
 	 */
 	bool		walking;
 	bool		rolling;
+
+	/*
+	 * keys is a Vec<TxnMemtableTableRemoving> of the taken keys, which
+	 * removal takes out.
+	 */
+	StdVec		keys;
+	bool		keys_live;
+	TxnMemtableTableRemoval removal;
+	bool		removal_live;
 } txn_spill_from_frame_0_t;
 
 /* txn_spill_from_pad_0 is spilled_from's pad: what it holds, while live. */
@@ -3546,6 +3177,16 @@ txn_spill_from_pad_0(void *frame_)
 {
 	txn_spill_from_frame_0_t *frame = frame_;
 
+	if (frame->removal_live)
+	{
+		frame->removal_live = false;
+		txn_memtable_table_Removal_drop(&frame->removal);
+	}
+	if (frame->keys_live)
+	{
+		frame->keys_live = false;
+		std_vec_free_Checked(&frame->keys, sizeof(TxnMemtableTableRemoving), _Alignof(TxnMemtableTableRemoving));
+	}
 	if (frame->walking)
 	{
 		HostError	ended;
@@ -3740,18 +3381,54 @@ txn_spill_from_walked(txn_spill_from_frame_0_t *frame, HostSharedRecord record)
 }
 
 /*
+ * txn_spill_from_prepared prepares the spill's take-out of its keys'
+ * versions before its window, every list the take fills reserved, so the
+ * take allocates nothing (bugs row 484).
+ */
+static bool
+txn_spill_from_prepared(txn_spill_from_frame_0_t *frame, HostSharedRecord record)
+{
+	const TxnMemtableTableTreeOps *tree;
+
+	if (!frame->home->tree(frame->of, &tree, frame->error))
+		return false;
+	std_vec_with_capacity_Checked(&frame->keys, frame->taken.len, sizeof(TxnMemtableTableRemoving),
+								  _Alignof(TxnMemtableTableRemoving));
+	frame->keys_live = true;
+	for (size_t k = 0; k < frame->taken.len; k++)
+	{
+		const txn_TupleVecU8VecHandle_t *key = &STD_VEC_AT(&frame->taken, txn_TupleVecU8VecHandle_t, k);
+		TxnMemtableTableRemoving removing = {{key->f0.ptr, key->f0.len}, key->f1.ptr, key->f1.len};
+
+		std_vec_push_Checked(&frame->keys, &removing, sizeof(removing), _Alignof(TxnMemtableTableRemoving));
+	}
+	if (!txn_memtable_table_prepared_removal(tree, frame->io, record, frame->keys.ptr, frame->keys.len, NULL,
+											 &frame->removal, frame->error))
+		return false;
+	frame->removal_live = true;
+	return true;
+}
+
+/*
  * txn_spill_from_listed pends, unchains, and lists a spill's files, then
  * settles its slot and merges the transaction's files, but the committed
- * arm's; the startup process records a free space map's spiller, but the
- * committed arm's, whose committed writer has no abort for redo_aborted to
- * sweep its files at.
+ * arm's. Its window, from the take-out's begin to its end, holds
+ * only the pend and the take, which runs with the window's end in a critical
+ * stretch, so no error leaves a window open; one at the pause between them
+ * drops the pend unlisted, its versions still in the memtable, and the rest
+ * leave the pend for its owner to list (bugs row 484).
  */
 static bool
 txn_spill_from_listed(txn_spill_from_frame_0_t *frame, HostSharedRecord record, const TxnSpillFile *listing,
 					  size_t listing_len, TxnRunsTail tail)
 {
 	txn_TupleU64KindU32OptionU32_t none = {0};
+	HostCritical critical;
+	HostError	failed;
 
+	if (!txn_spill_from_prepared(frame, record))
+		return false;
+	host_delta_Hold_held(&frame->removal.hold);
 	if (!txn_spill_take_began(frame->home, frame->io, record, frame->error))
 		return false;
 	if (!txn_spill_pend(frame->home, frame->io, record, frame->storage, &listing[0], listing_len > 1, false, 0,
@@ -3763,13 +3440,20 @@ txn_spill_from_listed(txn_spill_from_frame_0_t *frame, HostSharedRecord record, 
 			host_Error_drop(&ended);
 		return false;
 	}
-	if ((frame->kind == TXN_RUNS_KIND_SPILLED_FREE && !frame->oldest &&
-		 host_wal_stand(HOST_IO_IO_IO_DOORS(frame->io)).recovering &&
-		 !txn_spill_spilled_free(frame->io, frame->xid, frame->error)) ||
-		!host_pause(HOST_SHARED_IO_PAUSES(frame->io), "doltgres-spill-pended", frame->error) ||
-		!txn_spill_removed_keys(frame->home, frame->io, record, frame->of, &frame->taken, frame->error) ||
-		!txn_spill_take_ended(frame->home, frame->io, &record, frame->error) ||
-		!txn_spill_from_walked(frame, record) ||
+	if (!host_pause(HOST_SHARED_IO_PAUSES(frame->io), "doltgres-spill-pended", frame->error))
+	{
+		HostError	settled;
+
+		if (!txn_spill_settled(frame->home, frame->io, &record, &settled))
+			host_Error_drop(&settled);
+		return false;
+	}
+	critical = host_critical();
+	if (!txn_memtable_table_Removal_take(&frame->removal, &failed) ||
+		!txn_spill_take_ended(frame->home, frame->io, &record, &failed))
+		host_Critical_failed(&critical, &failed);
+	host_Critical_end(&critical);
+	if (!txn_spill_from_walked(frame, record) ||
 		(frame->tids_live &&
 		 !frame->home->untupled(frame->io, record, frame->tids.ptr, frame->tids.len, frame->error)) ||
 		!host_pause(HOST_SHARED_IO_PAUSES(frame->io), "doltgres-spill-linking", frame->error) ||
@@ -3777,6 +3461,7 @@ txn_spill_from_listed(txn_spill_from_frame_0_t *frame, HostSharedRecord record, 
 						  frame->error) ||
 		!host_pause(HOST_SHARED_IO_PAUSES(frame->io), "doltgres-spill-linked", frame->error) ||
 		!txn_spill_settled(frame->home, frame->io, &record, frame->error) ||
+		!txn_memtable_table_Removal_tidied(&frame->removal, frame->error) ||
 		(frame->tids_live && !txn_memtable_tuples_emptied(frame->io, record, frame->error)))
 		return false;
 	return frame->oldest ||
@@ -3913,9 +3598,10 @@ txn_spill_from_body_0(void *frame_)
  * holds only the transaction's versions, or, for the budget's committed arm
  * (oldest), the oldest versions in the memtable that are the transaction's
  * alone, to a new spill file with its filter, and a row spill's tuple ids to
- * a tuple-id file of its number; it names the files in the process's slot,
- * takes the versions out of the memtable, lists the files in the storage's
- * manifest, clears the slot, and merges the transaction's files. It zeroes
+ * a tuple-id file of its number; after listing a pend an abort left in the
+ * process's slot (bugs row 484), it names the files in the slot, takes the
+ * versions out of the memtable, lists the files in the storage's manifest,
+ * clears the slot, and merges the transaction's files. It zeroes
  * the tree's count, and reports whether it spilled a key. The committed arm
  * takes its file's number through the home's ended_number, since a fold's
  * residual numbers the same transaction's files, and neither merges nor
@@ -3929,6 +3615,8 @@ txn_spill_spilled_from(const TxnSpillHomeOps *home, HostIoIo *io, const HostShar
 	txn_spill_from_frame_0_t frame = {.home = home, .io = io, .held = held, .storage = storage, .of = of, .xid = xid,
 	.oldest = oldest, .result = result, .error = error};
 
+	if (!txn_spill_settle_pending(io, error))
+		return false;
 	std_landing(&frame, txn_spill_from_body_0, txn_spill_from_pad_0);
 	return frame.ok;
 }
@@ -4882,126 +4570,6 @@ txn_spill_swept(HostIoIo *io, uint64 xid, bool *result, HostError *error)
 	return frame.ok;
 }
 
-/* txn_spill_aborted_closure_0 is aborted's test: a file of the aborted transaction. */
-static bool
-txn_spill_aborted_closure_0(void *captures, const TxnSpillFile *file)
-{
-	return file->xid == *(const uint64 *) captures;
-}
-
-/* txn_spill_aborted_pending_t is aborted's step's captures on the home of its pending spill: the backend's I/O and the spill's kind. */
-typedef struct txn_spill_aborted_pending_t
-{
-	HostIoIo   *io;
-	TxnRunsKind kind;
-} txn_spill_aborted_pending_t;
-
-/*
- * txn_spill_aborted_closure_1 is aborted's step on the home of its pending
- * spill: a free space map's spill of a storage listed from the slot, and any
- * other the slot cleared.
- */
-static bool
-txn_spill_aborted_closure_1(void *captures, const TxnSpillHomeOps *home, const HostSharedHeld *held, HostError *error)
-{
-	const txn_spill_aborted_pending_t *c = captures;
-	HostSharedRecord record = host_shared_Held_record(held);
-
-	if (home == &TXN_SPILL_STATE_HOME_OPS && c->kind == TXN_RUNS_KIND_SPILLED_FREE)
-		return txn_spill_settle_pending(c->io, error);
-	return txn_spill_settled(home, c->io, &record, error);
-}
-
-/*
- * txn_spill_aborted_kept_closure_0 is aborted's edit of a storage's manifest:
- * the transaction's files stay listed, since only a fold's logged decision
- * drops an aborted writer's versions (bugs row 432), and its free space map's
- * are marked with the abort's end.
- */
-static bool
-txn_spill_aborted_kept_closure_0(void *captures, HostSharedLongIo *io, StdVec *files, bool *edited,
-								 HostError *error)
-{
-	const txn_spill_marked_t *c = captures;
-
-	for (size_t k = 0; k < files->len; k++)
-	{
-		TxnSpillFile *file = &STD_VEC_AT(files, TxnSpillFile, k);
-
-		if (file->xid == c->xid && file->kind == TXN_RUNS_KIND_SPILLED_FREE && file->passed != c->end)
-		{
-			file->passed = c->end;
-			*edited = true;
-		}
-	}
-	return true;
-}
-
-/* txn_spill_aborted_captures_t is aborted's step's captures on a storage it spilled: the backend's I/O, the storage, and the xid. */
-typedef struct txn_spill_aborted_captures_t
-{
-	HostIoIo   *io;
-	const HostStorage *storage;
-	txn_spill_marked_t marked;
-} txn_spill_aborted_captures_t;
-
-/*
- * txn_spill_aborted_closure_2 is aborted's step on a storage it spilled: a
- * storage's files kept listed, its free space map's marked with the abort's
- * end, and another home's files taken out of its manifest.
- */
-static bool
-txn_spill_aborted_closure_2(void *captures, const TxnSpillHomeOps *home, const HostSharedHeld *held, HostError *error)
-{
-	txn_spill_aborted_captures_t *c = captures;
-	StdVec		gone;
-
-	if (home == &TXN_SPILL_STATE_HOME_OPS)
-		return txn_spill_changed(home, c->io, host_shared_Held_record(held), c->storage,
-								 txn_spill_aborted_kept_closure_0, &c->marked, error);
-	if (!txn_spill_removed(home, c->io, host_shared_Held_record(held), c->storage, txn_spill_aborted_closure_0,
-						   &c->marked.xid, &gone, error))
-		return false;
-	std_vec_free_Checked(&gone, sizeof(TxnSpillFile), _Alignof(TxnSpillFile));
-	return true;
-}
-
-/*
- * txn_spill_aborted keeps an aborted transaction's spills listed in the
- * manifests of the storages it spilled, listed from the slot when the slot
- * names one, until a fold's logged decision takes them (bugs row 432), and
- * clears the process's slot; a storage whose state is gone took its spills
- * with it. A free space map's spill is marked with the abort's end, the point
- * a fold passes it at.
- */
-bool
-txn_spill_aborted(HostIoIo *io, uint64 xid, const HostStorage *storages, size_t storages_len, HostLsn end,
-				  HostError *error)
-{
-	bool		some;
-	TxnSpillPended pended;
-
-	if (!txn_spill_pending(io, &some, &pended, error))
-		return false;
-	if (some && pended.xid == xid)
-	{
-		txn_spill_aborted_pending_t pending = {io, pended.kind};
-
-		if (!txn_spill_at_found(io, &pended.storage, txn_spill_aborted_closure_1, &pending, &some, error))
-			return false;
-		if (!some && !txn_spill_settled(&TXN_SPILL_STATE_HOME_OPS, io, NULL, error))
-			return false;
-	}
-	for (size_t k = 0; k < storages_len; k++)
-	{
-		txn_spill_aborted_captures_t captures = {io, &storages[k], {xid, end}};
-
-		if (!txn_spill_at_found(io, &storages[k], txn_spill_aborted_closure_2, &captures, &some, error))
-			return false;
-	}
-	return true;
-}
-
 /* txn_spill_counted returns how many of a spill's decoded row versions count at their transaction's entry: every one but a lock's. */
 uint64
 txn_spill_counted(const TxnRunsDecoded *decoded)
@@ -5025,14 +4593,16 @@ txn_spill_counted(const TxnRunsDecoded *decoded)
 }
 
 /*
- * TxnSpillSource is Source: a spill file a merge reads, its index's entries,
- * where its index frame starts, the entry after the stride it holds, and that
- * stride's raw bytes, raw, with each key's span in them, spans, a
- * Vec<TxnRunsSpan>, whose keys before head were taken (bugs row 487).
+ * TxnSpillSource is Source: a spill file a merge reads and its path, its
+ * index's entries, where its index frame starts, the entry after the stride
+ * it holds, and that stride's raw bytes, raw, with each key's span in them,
+ * spans, a Vec<TxnRunsSpan>, whose keys before head were taken (bugs row
+ * 487).
  */
 typedef struct TxnSpillSource
 {
 	HostFile	file;
+	StdPathBuf	path;
 	/* entries is an Index, a Vec<(Vec<u8>, u64)>. */
 	StdVec		entries;
 	uint64		index_at;
@@ -5042,13 +4612,14 @@ typedef struct TxnSpillSource
 	size_t		head;
 } TxnSpillSource;
 
-/* txn_spill_Source_drop is Source's drop glue: its file, its entries, and the stride it holds. */
+/* txn_spill_Source_drop is Source's drop glue: its file and path, its entries, and the stride it holds. */
 static void
 txn_spill_Source_drop(TxnSpillSource *self)
 {
 	std_vec_free_Checked(&self->raw, 1, 1);
 	std_vec_free_Checked(&self->spans, sizeof(TxnRunsSpan), _Alignof(TxnRunsSpan));
 	txn_runs_Index_drop(&self->entries);
+	std_vec_free_Checked(&self->path.bytes, 1, 1);
 	host_File_drop(&self->file);
 }
 
@@ -5068,7 +4639,7 @@ txn_spill_Source_front(TxnSpillSource *self, HostIoIo *io, const TxnRunsNames *n
 		std_vec_free_Checked(&self->raw, 1, 1);
 		std_vec_free_Checked(&self->spans, sizeof(TxnRunsSpan), _Alignof(TxnRunsSpan));
 		self->head = 0;
-		if (!txn_runs_spill_spans(io, &self->file, names, start, end, &self->raw, &self->spans, error))
+		if (!txn_runs_spill_spans(io, &self->file, &self->path, names, start, end, &self->raw, &self->spans, error))
 		{
 			std_vec_new(&self->raw, 1, 1);
 			std_vec_new(&self->spans, sizeof(TxnRunsSpan), _Alignof(TxnRunsSpan));
@@ -5259,22 +4830,23 @@ txn_spill_joined_opened(txn_spill_joined_frame_0_t *frame, uint64 *count)
 			return false;
 		}
 		frame->opened_live = true;
-		frame->path_live = false;
-		std_vec_free_Checked(&frame->path.bytes, 1, 1);
-		if (!txn_runs_spill_places(frame->io, &frame->opened, file->len, &source.index_at, &filter_at, frame->error) ||
-			!txn_runs_spill_index(frame->io, &frame->opened, source.index_at, filter_at, &frame->entries,
-								  frame->error))
+		if (!txn_runs_spill_places(frame->io, &frame->opened, &frame->path, file->len, &source.index_at, &filter_at,
+								   frame->error) ||
+			!txn_runs_spill_index(frame->io, &frame->opened, &frame->path, source.index_at, filter_at,
+								  &frame->entries, frame->error))
 			return false;
 		frame->entries_live = true;
-		if (!txn_runs_spill_tail_count(frame->io, &frame->opened, file->len, &keys, frame->error))
+		if (!txn_runs_spill_tail_count(frame->io, &frame->opened, &frame->path, file->len, &keys, frame->error))
 			return false;
 		*count = STD_ADD(u64, *count, keys, 1349, 9);
 		source.file = frame->opened;
+		source.path = frame->path;
 		source.entries = frame->entries;
 		std_vec_new(&source.raw, 1, 1);
 		std_vec_new(&source.spans, sizeof(TxnRunsSpan), _Alignof(TxnRunsSpan));
 		std_vec_push_Checked(&frame->sources, &source, sizeof(source), _Alignof(TxnSpillSource));
 		frame->entries_live = false;
+		frame->path_live = false;
 		frame->opened_live = false;
 	}
 	return true;
@@ -5292,12 +4864,15 @@ txn_spill_joined_key(txn_spill_joined_frame_0_t *frame)
 		bool		some;
 		StdBytes	front;
 		StdVec		taken;
+		ChunksErrorWhere where;
 
 		if (!txn_spill_Source_front(source, frame->io, frame->names, &some, &front, frame->error))
 			return false;
 		if (!some || front.len != frame->least.len || memcmp(front.ptr, frame->least.ptr, front.len) != 0)
 			continue;
-		if (!txn_runs_spill_spanned(frame->names, source->raw.ptr,
+		where = chunks_error_Where_file(source->path.bytes.ptr, source->path.bytes.len, source->raw.ptr,
+										STD_VEC_AT(&source->entries, txn_TupleVecU8U64_t, source->entry - 1).f1);
+		if (!txn_runs_spill_spanned(&where, frame->names, source->raw.ptr,
 									STD_VEC_AT(&source->spans, TxnRunsSpan, source->head), &taken, frame->error))
 			return false;
 		source->head++;
@@ -5780,6 +5355,7 @@ txn_spill_file_counted_body_0(void *frame_)
 	TxnRunsNames names;
 	ChunksErrorError failed;
 	StdPathBuf	joined;
+	ChunksErrorWhere where;
 
 	if (!txn_spill_names(&TXN_SPILL_STATE_HOME_OPS, frame->state, frame->storage, frame->file->kind,
 						 frame->file->xid, &names, frame->error))
@@ -5800,7 +5376,8 @@ txn_spill_file_counted_body_0(void *frame_)
 		return;
 	}
 	frame->bytes_live = true;
-	if (!txn_runs_decode(frame->bytes.ptr, frame->bytes.len, &names, frame->file->hash, &frame->decoded,
+	where = chunks_error_Where_file(frame->path.bytes.ptr, frame->path.bytes.len, frame->bytes.ptr, 0);
+	if (!txn_runs_decode(&where, frame->bytes.ptr, frame->bytes.len, &names, frame->file->hash, &frame->decoded,
 						 frame->error))
 	{
 		txn_spill_file_counted_pad_0(frame);
@@ -6891,6 +6468,7 @@ txn_spill_carried_pad_0(void *frame_)
 	}
 	if (frame->hold_live)
 	{
+		host_delta_Hold_held(&frame->hold);
 		frame->hold_live = false;
 		host_delta_Hold_drop(&frame->hold);
 	}
@@ -7225,6 +6803,7 @@ txn_spill_carried_made(txn_spill_carried_frame_0_t *frame)
  */
 static bool
 txn_spill_carried_counted(txn_spill_carried_frame_0_t *frame, const std_TupleU64U64_t *counted, uint64 amount)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	const TxnSpillSlot *slot = NULL;
 
@@ -7270,6 +6849,7 @@ txn_spill_carried_unlisted_closure_0(void *captures, const TxnSpillFile *file)
  */
 static void
 txn_spill_carried_unlisted(txn_spill_carried_frame_0_t *frame, size_t failed)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostSharedRecord record = host_shared_Held_record(frame->held);
 	StdVec		gone;
@@ -7406,6 +6986,8 @@ txn_spill_carried_body_0(void *frame_)
 		return;
 	}
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	if (!host_pause(HOST_SHARED_LONG_IO_PAUSES(&frame->long_io), "doltgres-carry-written", frame->error) ||
 		!txn_spill_rewrote(&TXN_SPILL_STATE_HOME_OPS, &frame->long_io, record, &frame->path, &frame->files,
 						   frame->error))
@@ -7530,6 +7112,8 @@ txn_spill_unlisted_redo_body(void *frame_)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	if (!txn_memtable_table_chain(walk->tree, frame->io, &frame->hold, walk->record, frame->key, frame->key_len,
 								  &frame->versions, frame->error))
 		return;
@@ -7588,7 +7172,10 @@ txn_spill_unlisted_redo_pad(void *frame_)
 	if (frame->versions_live)
 		txn_memtable_version_versions_drop(&frame->versions, 0);
 	if (frame->hold_live)
+	{
+		host_delta_Hold_held(&frame->hold);
 		host_delta_Hold_drop(&frame->hold);
+	}
 	frame->taken_live = frame->handles_live = frame->versions_live = frame->hold_live = false;
 }
 
@@ -7937,6 +7524,7 @@ txn_spill_unfolded_pad_0(void *frame_)
 	}
 	if (frame->hold_live)
 	{
+		host_delta_Hold_held(&frame->hold);
 		frame->hold_live = false;
 		host_delta_Hold_drop(&frame->hold);
 	}
@@ -8005,6 +7593,8 @@ txn_spill_unfolded_body_0(void *frame_)
 		return;
 	}
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	if (!txn_memtable_table_next(frame->io, &frame->hold, record, false, NULL, 0, TXN_MEMTABLE_TABLE_DIRECTION_FORWARD,
 								 &some, &frame->next, frame->error))
 	{
@@ -8313,7 +7903,7 @@ txn_spill_chunks_ended_body_0(void *frame_)
 			txn_spill_chunks_ended_pad_0(frame);
 			return;
 		}
-		if (status != HOST_STATUS_COMMITTED || !gone)
+		if (status != HOST_STATUS_ABORTED && (status != HOST_STATUS_COMMITTED || !gone))
 			continue;
 		if (!std_vec_try_reserve(&frame->ended, 1, sizeof(uint64), _Alignof(uint64)))
 		{
@@ -8351,7 +7941,8 @@ txn_spill_chunks_ended_body_0(void *frame_)
  * committed transaction whose status entry is gone, or past whose commit no
  * storage state of the repository holds an unfolded version that may name
  * one of its chunks, as Doltgrust's prune drops a branch's versions its base
- * covers (bugs row 301); a later checkpoint unlinks the files it took out,
+ * covers (bugs row 301), and of every aborted one, whose abort leaves its
+ * files to this (bugs row 484); a later checkpoint unlinks the files it took out,
  * and result says whether it took a version out. It relies on no base naming
  * a delta chunk: a fold carries its versions' chunks into its packs, and a
  * built base's install writes its entries' into its own, the index build's
@@ -8650,6 +8241,15 @@ txn_spill_identity_folded_body_0(void *frame_)
 		std_vec_push_Checked(&frame->seen, &xid, sizeof(uint64), _Alignof(uint64));
 		if (!txn_spill_identity_applied(frame->io, xid, frame->point, &applied, frame->error))
 			return;
+		if (!applied)
+		{
+			HostStatus	status;
+			HostXid		asked = {xid};
+
+			if (!host_status(HOST_IO_IO_IO_DOORS(frame->io), asked, &status, frame->error))
+				return;
+			applied = status == HOST_STATUS_ABORTED;
+		}
 		if (applied)
 			std_vec_push_Checked(&frame->folded, &xid, sizeof(uint64), _Alignof(uint64));
 	}
@@ -8667,8 +8267,10 @@ txn_spill_identity_folded_body_0(void *frame_)
 /*
  * txn_spill_identity_folded takes out of a working state's identity spills'
  * manifest the files of every committed transaction whose commit a save's
- * fold of the identity tree at a point applied (bugs row 291), answering
- * whether it took one out; a later checkpoint unlinks the files it took out.
+ * fold of the identity tree at a point applied (bugs row 291), and of every
+ * aborted one, whose abort leaves its files to this (bugs row 484),
+ * answering whether it took one out; a later checkpoint unlinks the files it
+ * took out.
  */
 bool
 txn_spill_identity_folded(HostIoIo *io, HostSharedRecord deltas, HostLsn point, bool *took, HostError *error)
@@ -8745,9 +8347,13 @@ typedef struct TxnSpillRead
 	 * has_spans is whether the read keeps the raw bytes of the stride that
 	 * starts at spans_start, raw, with each key's span in them, a
 	 * Vec<TxnRunsSpan>, which a key fetch and a scan's step both read (bugs
-	 * rows 479 and 487).
+	 * rows 479 and 487); spans holds the keys of raw's frames before
+	 * spans_to, walked only as far as a read has needed, so a key fetch walks
+	 * on no further than its key, without reading the bytes again, and a
+	 * scan's step walks to the end (bugs rows 527 and 542).
 	 */
 	bool		has_spans;
+	size_t		spans_to;
 	uint64		spans_start;
 	StdVec		raw;
 	StdVec		spans;
@@ -8877,7 +8483,7 @@ txn_spill_Read_opened(TxnSpillRead *self, HostIoIo *io, bool sized, HostError *e
 	}
 	self->has_file = true;
 	if ((sized || host_size(HOST_IO_IO_READ_DOORS(io), &self->file, &self->len, error)) &&
-		txn_runs_spill_places(io, &self->file, self->len, &self->index_at, &self->filter_at, error))
+		txn_runs_spill_places(io, &self->file, &self->path, self->len, &self->index_at, &self->filter_at, error))
 		return true;
 	host_File_drop(&self->file);
 	self->has_file = false;
@@ -8894,7 +8500,7 @@ txn_spill_Read_indexed(TxnSpillRead *self, HostIoIo *io, HostError *error)
 	if (!txn_spill_Read_opened(self, io, true, error))
 		return false;
 	heap = std_heap_reads_entered();
-	ok = txn_runs_spill_index(io, txn_spill_Read_file(self), txn_spill_Read_index_at(self),
+	ok = txn_runs_spill_index(io, txn_spill_Read_file(self), &self->path, txn_spill_Read_index_at(self),
 							  txn_spill_Read_filter_at(self), &self->entries, error);
 	std_heap_left(heap);
 	self->indexable = false;
@@ -9008,7 +8614,7 @@ txn_spill_Read_stride(const TxnSpillRead *self, HostIoIo *io, TxnRunsSeek seek, 
 	size_t		past;
 
 	if (!self->has_index)
-		return txn_runs_spill_seek(io, txn_spill_Read_file(self), txn_spill_Read_index_at(self), txn_spill_Read_filter_at(self), seek, key, key_len, some, start,
+		return txn_runs_spill_seek(io, txn_spill_Read_file(self), &self->path, txn_spill_Read_index_at(self), txn_spill_Read_filter_at(self), seek, key, key_len, some, start,
 								   end, error);
 	if (seek == TXN_RUNS_SEEK_FIRST)
 		past = Min(self->entries.len, 1);
@@ -9059,23 +8665,63 @@ txn_spill_Read_after(const TxnSpillRead *self, HostIoIo *io, uint64 start, uint6
 		*end = txn_spill_Read_stride_end(self, low);
 		return true;
 	}
-	if (!txn_runs_spill_key_at(io, txn_spill_Read_file(self), &self->names, start, txn_spill_Read_index_at(self), &raw, &span, &next, error))
+	if (!txn_runs_spill_key_at(io, txn_spill_Read_file(self), &self->path, &self->names, start, txn_spill_Read_index_at(self), &raw, &span, &next, error))
 		return false;
-	ok = txn_runs_spill_seek(io, txn_spill_Read_file(self), txn_spill_Read_index_at(self), txn_spill_Read_filter_at(self), TXN_RUNS_SEEK_AT_OR_BELOW,
+	ok = txn_runs_spill_seek(io, txn_spill_Read_file(self), &self->path, txn_spill_Read_index_at(self), txn_spill_Read_filter_at(self), TXN_RUNS_SEEK_AT_OR_BELOW,
 							 (const uint8 *) raw.ptr + span.key_at, span.key_len, &some, &found, end, error);
 	std_vec_free_Checked(&raw, 1, 1);
 	if (ok && !(some && found == start))
 	{
-		*error = txn_spill_corrupt();
+		*error = txn_runs_damaged(self->path.bytes.ptr, self->path.bytes.len, start,
+								  "the index names no stride at a stride's place");
 		ok = false;
 	}
 	return ok;
 }
 
 /*
+ * txn_spill_Read_walked walks the kept stride's frames on from spans_to as far
+ * as the first frame past a key, or to the stride's end for none, unless its
+ * walked spans already reach the key, counting the spans in chunk_bytes
+ * after any walk; a walk a damaged frame stops keeps only the spans it had
+ * (bugs row 542).
+ */
+static bool
+txn_spill_Read_walked(TxnSpillRead *self, bool has_key, const uint8 *key, size_t key_len, HostError *error)
+{
+	size_t		had = self->spans.len;
+	ChunksErrorWhere where;
+	void	   *heap;
+	size_t		to;
+	bool		ok;
+
+	if (self->spans_to == self->raw.len)
+		return true;
+	if (has_key && had > 0)
+	{
+		const TxnRunsSpan *last = &STD_VEC_AT(&self->spans, TxnRunsSpan, had - 1);
+
+		if (std_bytes_Ord_cmp((const uint8 *) self->raw.ptr + last->key_at, last->key_len, key, key_len) !=
+			STD_ORDERING_LESS)
+			return true;
+	}
+	where = chunks_error_Where_file(self->path.bytes.ptr, self->path.bytes.len, self->raw.ptr, self->spans_start);
+	heap = std_heap_reads_entered();
+	ok = txn_runs_spill_walked(&where, &self->names, self->raw.ptr, self->raw.len, self->spans_to, has_key, key,
+							   key_len, &self->spans, &to, error);
+	std_heap_left(heap);
+	if (!ok)
+		self->spans.len = had;
+	else
+		self->spans_to = to;
+	self->chunk_bytes = (uint64) self->raw.cap + (uint64) self->spans.cap * sizeof(TxnRunsSpan);
+	return ok;
+}
+
+/*
  * txn_spill_Read_spans keeps the raw bytes and key spans of a stride in the
- * read, walking the stride once (txn_runs_spill_spans, bugs rows 479 and
- * 487).
+ * read, walked to its end: the kept stride's walked on, any other read and
+ * walked once (txn_runs_spill_spans, bugs rows 479, 487, and 542).
  */
 static bool
 txn_spill_Read_spans(TxnSpillRead *self, HostIoIo *io, uint64 start, uint64 end, HostError *error)
@@ -9086,9 +8732,10 @@ txn_spill_Read_spans(TxnSpillRead *self, HostIoIo *io, uint64 start, uint64 end,
 	bool		ok;
 
 	if (self->has_spans && self->spans_start == start)
-		return true;
+		return txn_spill_Read_walked(self, false, NULL, 0, error);
 	heap = std_heap_reads_entered();
-	ok = txn_runs_spill_spans(io, txn_spill_Read_file(self), &self->names, start, end, &raw, &spans, error);
+	ok = txn_runs_spill_spans(io, txn_spill_Read_file(self), &self->path, &self->names, start, end, &raw, &spans,
+							  error);
 	std_heap_left(heap);
 	if (!ok)
 		return false;
@@ -9097,6 +8744,7 @@ txn_spill_Read_spans(TxnSpillRead *self, HostIoIo *io, uint64 start, uint64 end,
 	self->spans = spans;
 	self->spans_start = start;
 	self->has_spans = true;
+	self->spans_to = self->raw.len;
 	self->chunk_bytes = (uint64) self->raw.cap + (uint64) self->spans.cap * sizeof(TxnRunsSpan);
 	return true;
 }
@@ -9119,44 +8767,16 @@ static bool txn_spill_Read_toward(TxnSpillRead *self, HostIoIo *io, const uint8 
 								  HostError *error);
 
 /*
- * txn_spill_Read_looked_up returns a key's versions' records, newest first,
- * or none for a key the file doesn't hold, from the spans of the stride that
- * holds it, decoding only the key's records (bugs row 479), or, for the key a
- * step past the bound left the read's cursor at, from the cursor's kept bytes
- * (bugs row 487).
+ * txn_spill_Read_found answers a key's records from the kept stride's walked
+ * spans, leaving the cursor at it, or none for a key they don't hold.
  */
 static bool
-txn_spill_Read_looked_up(TxnSpillRead *self, HostIoIo *io, const uint8 *key, size_t key_len, StdVec *result,
-						 HostError *error)
+txn_spill_Read_found(TxnSpillRead *self, uint64 start, uint64 end, const uint8 *key, size_t key_len,
+					 StdVec *result, HostError *error)
 {
-	bool		some;
-	uint64		start;
-	uint64		end;
 	size_t		low = 0;
-	size_t		high;
+	size_t		high = self->spans.len;
 
-	std_vec_new(result, sizeof(StdVec), _Alignof(StdVec));
-	if (!txn_spill_Read_opened(self, io, true, error) ||
-		!txn_spill_Read_stride(self, io, TXN_RUNS_SEEK_AT_OR_BELOW, key, key_len, &some, &start, &end, error))
-		return false;
-	if (!some)
-		return true;
-	if (self->has_cursor && self->cursor_start == start && !(self->has_spans && self->spans_start == start) &&
-		std_bytes_Ord_cmp((const uint8 *) self->cursor_raw.ptr + self->cursor_span.key_at, self->cursor_span.key_len, key,
-						  key_len) != STD_ORDERING_GREATER)
-	{
-		bool		found;
-
-		if (!txn_spill_Read_toward(self, io, key, key_len, &found, error))
-			return false;
-		if (!found)
-			return true;
-		std_vec_free_Checked(result, sizeof(StdVec), _Alignof(StdVec));
-		return txn_runs_spill_spanned(&self->names, self->cursor_raw.ptr, self->cursor_span, result, error);
-	}
-	if (!txn_spill_Read_spans(self, io, start, end, error))
-		return false;
-	high = self->spans.len;
 	while (low < high)
 	{
 		size_t		middle = low + (high - low) / 2;
@@ -9166,11 +8786,13 @@ txn_spill_Read_looked_up(TxnSpillRead *self, HostIoIo *io, const uint8 *key, siz
 		if (order == STD_ORDERING_EQUAL)
 		{
 			TxnRunsSpan span = STD_VEC_AT(&self->spans, TxnRunsSpan, middle);
-			StdBytes	low = txn_spill_Read_span_key(self, middle == 0 ? 0 : middle - 1);
+			StdBytes	before = txn_spill_Read_span_key(self, middle == 0 ? 0 : middle - 1);
+			ChunksErrorWhere where = chunks_error_Where_file(self->path.bytes.ptr, self->path.bytes.len, self->raw.ptr, start);
 
 			std_vec_free_Checked(result, sizeof(StdVec), _Alignof(StdVec));
-			txn_spill_Read_cursor_set(self, start, end, self->raw.ptr, span, start + span.to, true, low.ptr, low.len);
-			return txn_runs_spill_spanned(&self->names, self->raw.ptr, span, result, error);
+			txn_spill_Read_cursor_set(self, start, end, self->raw.ptr, span, start + span.to, true, before.ptr,
+									  before.len);
+			return txn_runs_spill_spanned(&where, &self->names, self->raw.ptr, span, result, error);
 		}
 		if (order == STD_ORDERING_LESS)
 			low = middle + 1;
@@ -9178,6 +8800,69 @@ txn_spill_Read_looked_up(TxnSpillRead *self, HostIoIo *io, const uint8 *key, siz
 			high = middle;
 	}
 	return true;
+}
+
+/*
+ * txn_spill_Read_looked_up returns a key's versions' records, newest first,
+ * or none for a key the file doesn't hold, decoding only the key's records
+ * (bugs row 479): for a stride the read keeps, from its spans, walked on no
+ * further than the key, never through the cursor, so the cursor and the spans
+ * never disagree about a stride (bugs row 542); else from the cursor's kept
+ * bytes for a key at or past the cursor's (bugs row 487); or else from the
+ * stride read once and walked only as far as the key, its bytes and spans
+ * kept for the stride's next fetch (bugs row 527).
+ */
+static bool
+txn_spill_Read_looked_up(TxnSpillRead *self, HostIoIo *io, const uint8 *key, size_t key_len, StdVec *result,
+						 HostError *error)
+{
+	bool		some;
+	uint64		start;
+	uint64		end;
+	StdVec		raw;
+	StdVec		spans;
+	size_t		to;
+	void	   *heap;
+	bool		ok;
+
+	std_vec_new(result, sizeof(StdVec), _Alignof(StdVec));
+	if (!txn_spill_Read_opened(self, io, true, error) ||
+		!txn_spill_Read_stride(self, io, TXN_RUNS_SEEK_AT_OR_BELOW, key, key_len, &some, &start, &end, error))
+		return false;
+	if (!some)
+		return true;
+	if (self->has_spans && self->spans_start == start)
+		return txn_spill_Read_walked(self, true, key, key_len, error) &&
+			txn_spill_Read_found(self, start, end, key, key_len, result, error);
+	if (self->has_cursor && self->cursor_start == start &&
+		std_bytes_Ord_cmp((const uint8 *) self->cursor_raw.ptr + self->cursor_span.key_at, self->cursor_span.key_len, key,
+						  key_len) != STD_ORDERING_GREATER)
+	{
+		bool		found;
+		ChunksErrorWhere where;
+
+		if (!txn_spill_Read_toward(self, io, key, key_len, &found, error))
+			return false;
+		if (!found)
+			return true;
+		std_vec_free_Checked(result, sizeof(StdVec), _Alignof(StdVec));
+		where = chunks_error_Where_file(self->path.bytes.ptr, self->path.bytes.len, self->cursor_raw.ptr, self->cursor_next - self->cursor_span.to);
+		return txn_runs_spill_spanned(&where, &self->names, self->cursor_raw.ptr, self->cursor_span, result, error);
+	}
+	heap = std_heap_reads_entered();
+	ok = txn_runs_spill_key_read(io, txn_spill_Read_file(self), &self->path, &self->names, start, end, key, key_len,
+								 &raw, &spans, &to, error);
+	std_heap_left(heap);
+	if (!ok)
+		return false;
+	txn_spill_Read_unkept(self);
+	self->raw = raw;
+	self->spans = spans;
+	self->spans_start = start;
+	self->spans_to = to;
+	self->has_spans = true;
+	self->chunk_bytes = (uint64) self->raw.cap + (uint64) self->spans.cap * sizeof(TxnRunsSpan);
+	return txn_spill_Read_found(self, start, end, key, key_len, result, error);
 }
 
 /* txn_spill_Read_place returns the place among the kept spans of the first key past a place the way a scan goes, or the spans' count for none. */
@@ -9267,7 +8952,7 @@ txn_spill_Read_toward(TxnSpillRead *self, HostIoIo *io, const uint8 *key, size_t
 		uint64		next;
 		bool		ok;
 
-		ok = txn_runs_spill_key_at(io, txn_spill_Read_file(self), &self->names, self->cursor_next, end, &raw, &span, &next, error);
+		ok = txn_runs_spill_key_at(io, txn_spill_Read_file(self), &self->path, &self->names, self->cursor_next, end, &raw, &span, &next, error);
 		if (!ok)
 			return false;
 		std_slice_to_vec_Checked(&low, (const uint8 *) self->cursor_raw.ptr + self->cursor_span.key_at, self->cursor_span.key_len, 1,
@@ -9283,13 +8968,15 @@ txn_spill_Read_toward(TxnSpillRead *self, HostIoIo *io, const uint8 *key, size_t
 	return true;
 }
 
-/* txn_spill_Read_answered answers a key and its records decoded from its frames' bytes. */
+/* txn_spill_Read_answered answers a key and its records decoded from its frames' bytes, read from a place of the file. */
 static bool
-txn_spill_Read_answered(const TxnSpillRead *self, const uint8 *bytes, TxnRunsSpan span,
+txn_spill_Read_answered(const TxnSpillRead *self, const uint8 *bytes, uint64 at, TxnRunsSpan span,
 						txn_TupleVecU8VecVecU8_t *result, HostError *error)
 {
+	ChunksErrorWhere where = chunks_error_Where_file(self->path.bytes.ptr, self->path.bytes.len, bytes, at);
+
 	std_slice_to_vec_Checked(&result->f0, bytes + span.key_at, span.key_len, 1, 1);
-	if (txn_runs_spill_spanned(&self->names, bytes, span, &result->f1, error))
+	if (txn_runs_spill_spanned(&where, &self->names, bytes, span, &result->f1, error))
 		return true;
 	std_vec_free_Checked(&result->f0, 1, 1);
 	return false;
@@ -9314,7 +9001,8 @@ txn_spill_Read_cursored(TxnSpillRead *self, HostIoIo *io, const uint8 *after, si
 
 	if (std_bytes_Ord_cmp(after, after_len, key.ptr, key.len) == STD_ORDERING_LESS)
 	{
-		*some = txn_spill_Read_answered(self, self->cursor_raw.ptr, self->cursor_span, result, error);
+		*some = txn_spill_Read_answered(self, self->cursor_raw.ptr, self->cursor_next - self->cursor_span.to,
+										self->cursor_span, result, error);
 		return *some;
 	}
 	if (self->cursor_last)
@@ -9333,11 +9021,11 @@ txn_spill_Read_cursored(TxnSpillRead *self, HostIoIo *io, const uint8 *after, si
 		self->cursor_start = self->cursor_end;
 		self->cursor_end = end;
 	}
-	ok = txn_runs_spill_key_at(io, txn_spill_Read_file(self), &self->names, self->cursor_next, self->cursor_end, &raw, &span, &next,
+	ok = txn_runs_spill_key_at(io, txn_spill_Read_file(self), &self->path, &self->names, self->cursor_next, self->cursor_end, &raw, &span, &next,
 							   error);
 	if (!ok)
 		return false;
-	ok = txn_spill_Read_answered(self, raw.ptr, span, result, error);
+	ok = txn_spill_Read_answered(self, raw.ptr, self->cursor_next, span, result, error);
 	if (ok)
 	{
 		txn_spill_Read_cursor_set(self, self->cursor_start, self->cursor_end, raw.ptr, span, next, true, after,
@@ -9396,7 +9084,7 @@ txn_spill_Read_next(TxnSpillRead *self, HostIoIo *io, bool has_after, const uint
 		{
 			TxnRunsSpan span = STD_VEC_AT(&self->spans, TxnRunsSpan, at);
 
-			if (!txn_spill_Read_answered(self, self->raw.ptr, span, result, error))
+			if (!txn_spill_Read_answered(self, self->raw.ptr, self->spans_start, span, result, error))
 				return false;
 			if (forward)
 				txn_spill_Read_cursor_set(self, start, end, self->raw.ptr, span, start + span.to, has_after, after,
@@ -9740,7 +9428,7 @@ txn_spill_consistent(const TxnSpillHomeOps *home, HostIoIo *io, HostSharedRecord
 	}
 }
 
-/* txn_spill_files_frame_0_t is files' state across its pad: the slots, the listed files, the spills' directory, a file's path, and the readings, while live. */
+/* txn_spill_files_frame_0_t is files' state across its pad: the slots, the listed files, and the readings, while live. */
 typedef struct txn_spill_files_frame_0_t
 {
 	const TxnSpillHomeOps *home;
@@ -9759,12 +9447,6 @@ typedef struct txn_spill_files_frame_0_t
 	bool		slotted_live;
 	txn_TupleVecFileU64_t listed;
 	bool		listed_live;
-	StdPathBuf	dir;
-	bool		dir_live;
-	StdString	name;
-	bool		name_live;
-	StdPathBuf	path;
-	bool		path_live;
 	/* through is the point the newest base passed a map's spills at, or 0. */
 	HostLsn		through;
 	/* residuals is a Vec<FilesResidual> of the residuals read at that point. */
@@ -9799,21 +9481,6 @@ txn_spill_files_pad_0(void *frame_)
 	{
 		frame->residuals_live = false;
 		std_vec_free_Checked(&frame->residuals, sizeof(TxnSpillFilesResidual), _Alignof(TxnSpillFilesResidual));
-	}
-	if (frame->path_live)
-	{
-		frame->path_live = false;
-		std_vec_free_Checked(&frame->path.bytes, 1, 1);
-	}
-	if (frame->name_live)
-	{
-		frame->name_live = false;
-		std_vec_free_Checked(&frame->name, 1, 1);
-	}
-	if (frame->dir_live)
-	{
-		frame->dir_live = false;
-		std_vec_free_Checked(&frame->dir.bytes, 1, 1);
 	}
 	if (frame->listed_live)
 	{
@@ -9920,8 +9587,9 @@ txn_spill_files_residuals(txn_spill_files_frame_0_t *frame)
  * txn_spill_files_passed reports whether a listed file is left out of the
  * read: of a residual's transaction and kind every file but that residual,
  * any other residual, and a map's spill the newest base passed, a committed
- * transaction's whose commit ends at or below the base's point or one
- * marked with a passing point there.
+ * transaction's whose commit ends at or below the base's point, an aborted
+ * one's whose abort does (bugs row 484), or one marked with a passing point
+ * there.
  */
 static bool
 txn_spill_files_passed(txn_spill_files_frame_0_t *frame, const TxnSpillFile *file, bool *result)
@@ -9964,7 +9632,8 @@ txn_spill_files_passed(txn_spill_files_frame_0_t *frame, const TxnSpillFile *fil
 			HostXid		xid = {file->xid};
 			TxnStatusCommit commit;
 
-			if (!txn_status_committed(frame->io, xid, &commit, frame->error))
+			if (!txn_status_committed(frame->io, xid, &commit, frame->error) ||
+				(commit.tag != TXN_STATUS_COMMIT_AT && !txn_status_aborted_at(frame->io, xid, &commit, frame->error)))
 				return false;
 			if (commit.tag == TXN_STATUS_COMMIT_AT)
 				passing.f1 = commit.u.at;
@@ -9995,8 +9664,6 @@ txn_spill_files_body_0(void *frame_)
 	}
 	txn_spill_reads_unlisted(frame->io, frame->home->own(frame->state), frame->home->named(frame->state, frame->storage),
 							 frame->storage, &frame->listed);
-	txn_runs_spill_directory(frame->storage->database, frame->home->own(frame->state), &frame->dir);
-	frame->dir_live = true;
 	std_vec_new(frame->result, sizeof(TxnSpillReading), _Alignof(TxnSpillReading));
 	frame->result_live = true;
 	std_vec_new(&frame->passing, sizeof(std_TupleU64U64_t), _Alignof(std_TupleU64U64_t));
@@ -10255,12 +9922,15 @@ txn_spill_versions(const TxnSpillHomeOps *home, HostIoIo *io, const HostDeltaHol
 /*
  * txn_spill_outcome_of answers ordered's outcome of a version's top-level
  * writer, the commit log asked first as the fold's applied asks it: the end
- * of its commit record, 0 for a writer below the first normal xid or one
- * whose status entry a fold through it took (oldest), and the most for a
- * writer running, committing, or aborted, with whether it aborted.
+ * of its commit record, a take-out's own LSN when it has one (bugs row 557),
+ * 0 for another writer below the first normal xid, as a rewrite's frozen
+ * rows are, or one whose status entry a fold through it took (oldest; bugs
+ * row 571), and the most for a writer running, committing, or aborted, with
+ * whether it aborted.
  */
 static bool
 txn_spill_outcome_of(HostIoIo *io, TxnMemtableVersionVersion *version, uint64 *at, bool *aborted, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableVersionRecord record = txn_memtable_version_Version_record(version);
 	TxnMemtableVersionWriter writer = txn_memtable_version_Record_writer(&record);
@@ -10277,7 +9947,10 @@ txn_spill_outcome_of(HostIoIo *io, TxnMemtableVersionVersion *version, uint64 *a
 		return true;
 	if (top.f0 < TXN_STATUS_FIRST_NORMAL)
 	{
-		*at = 0;
+		uint64		lsn;
+
+		*at = txn_memtable_version_Record_op(&record).tag == TXN_MEMTABLE_VERSION_OP_REF_TAKE_OUT &&
+			txn_memtable_version_Record_lsn(&record, &lsn) ? lsn : 0;
 		return true;
 	}
 	if (!txn_status_committed(io, top, &commit, error))
@@ -10292,6 +9965,7 @@ txn_spill_outcome_of(HostIoIo *io, TxnMemtableVersionVersion *version, uint64 *a
 /* txn_spill_top returns a version's writer's top-level xid. */
 static uint64
 txn_spill_top(const TxnMemtableVersionVersion *version)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableVersionRecord record = txn_memtable_version_Version_record(version);
 	TxnMemtableVersionWriter writer = txn_memtable_version_Record_writer(&record);
@@ -10303,10 +9977,14 @@ txn_spill_top(const TxnMemtableVersionVersion *version)
  * txn_spill_ordered moves a key's versions in spill files, as versions gives
  * them, into its chain in the memtable, as Doltgrust's spill merge places
  * them (bugs row 397): each file's run, newest-listed file first, just above
- * the first version of another writer that committed before the run's writer
- * or aborted, and below every version of its own writer already placed, so a
+ * the first version of another writer that committed before the run's
+ * writer, and below every version of its own writer already placed, so a
  * writer's older run goes beneath its newer one and a key's
  * versions read in commit order whatever order the files are listed in. It
+ * passes over an aborted writer's version, where Doltgrust's merge stops,
+ * since an aborted version stays in the chain until a fold (bugs row 432)
+ * and may lie above a version that committed after the run's writer (bugs
+ * row 599). It
  * is for the kinds whose versions are each their writer's own, never for the
  * free space and value maps, whose versions are computed on the entry below
  * them and keep their creation order (txn_memtable_map_spilled, the fold's
@@ -10348,7 +10026,7 @@ txn_spill_ordered(HostIoIo *io, StdVec *chain, StdVec *spilled, HostError *error
 				continue;
 			if (!txn_spill_outcome_of(io, version, &ended, &ended_aborted, error))
 				return false;
-			if (ended_aborted || ended < outcome)
+			if (!ended_aborted && ended < outcome)
 				at = k;
 		}
 		at = Max(at, below_own);
@@ -10611,6 +10289,7 @@ txn_spill_held_pad_0(void *frame_)
 	}
 	if (frame->hold_live)
 	{
+		host_delta_Hold_held(&frame->hold);
 		frame->hold_live = false;
 		host_delta_Hold_drop(&frame->hold);
 	}
@@ -10625,6 +10304,8 @@ txn_spill_held_body_0(void *frame_)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	if (!txn_spill_versions(frame->home, frame->io, &frame->hold, frame->state, frame->kind, frame->key,
 							frame->key_len, NULL, &frame->versions, frame->error))
 	{
@@ -10661,6 +10342,7 @@ typedef struct txn_spill_twinned_captures_t
 /* txn_spill_twinned_closure_0 is twinned's step: whether a version's record is the bytes. */
 static bool
 txn_spill_twinned_closure_0(void *captures, const StdVec *versions, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_spill_twinned_captures_t *c = captures;
 
@@ -10691,6 +10373,7 @@ txn_spill_twinned(HostIoIo *io, HostSharedRecord state, TxnRunsKind kind, const 
 /* txn_spill_holds_closure_0 is holds' step: whether a version's record carries the LSN. */
 static bool
 txn_spill_holds_closure_0(void *captures, const StdVec *versions, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_spill_twinned_captures_t *c = captures;
 
@@ -10727,6 +10410,7 @@ typedef struct txn_spill_newest_value_captures_t
 /* txn_spill_newest_value_closure_0 is newest_value's step: the newest version's put or removal. */
 static bool
 txn_spill_newest_value_closure_0(void *captures, const StdVec *versions, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_spill_newest_value_captures_t *c = captures;
 	TxnMemtableVersionRecord record;
@@ -10787,6 +10471,7 @@ txn_spill_chunk_versions(HostIoIo *io, const HostDeltaHold *hold, HostSharedReco
 /* txn_spill_chunk_closure_0 is chunk's step: the newest spilled version's chunk. */
 static bool
 txn_spill_chunk_closure_0(void *captures, const StdVec *versions, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_spill_newest_value_captures_t *c = captures;
 	TxnMemtableVersionRecord record;
@@ -11130,9 +10815,12 @@ txn_spill_named_listed(txn_spill_named_frame_0_t *frame)
 	return true;
 }
 
-/* txn_spill_named_read reads a pending file's length and its trailer's xxh3 from the file. */
+/*
+ * txn_spill_named_synced syncs a file the checkpoint names, and reads a
+ * pending file's length and its trailer's xxh3 from it (bugs row 575).
+ */
 static bool
-txn_spill_named_read(txn_spill_named_frame_0_t *frame, const TxnSpillNaming *naming, uint64 *len, uint64 *hash)
+txn_spill_named_synced(txn_spill_named_frame_0_t *frame, const TxnSpillNaming *naming, uint64 *len, uint64 *hash)
 {
 	TxnRunsNames names;
 	ChunksErrorError failed;
@@ -11153,8 +10841,14 @@ txn_spill_named_read(txn_spill_named_frame_0_t *frame, const TxnSpillNaming *nam
 		return false;
 	}
 	frame->file_live = true;
-	if (!host_size(HOST_IO_IO_READ_DOORS(frame->io), &frame->file, len, frame->error) ||
-		!txn_runs_spill_tail_hash(frame->io, &frame->file, *len, hash, frame->error))
+	if (!chunks_file_sync(HOST_IO_IO_IO_DOORS(frame->io), &frame->file, &failed))
+	{
+		*frame->error = txn_base_storage(&failed);
+		return false;
+	}
+	if (!naming->has_read &&
+		(!host_size(HOST_IO_IO_READ_DOORS(frame->io), &frame->file, len, frame->error) ||
+		 !txn_runs_spill_tail_hash(frame->io, &frame->file, &frame->path, *len, hash, frame->error)))
 		return false;
 	frame->file_live = false;
 	host_File_drop(&frame->file);
@@ -11264,7 +10958,7 @@ txn_spill_named_body_0(void *frame_)
 			.spilled = {naming->xid, naming->number, naming->passed != 0, naming->passed, naming->from != 0,
 		naming->from}, .space = frame->home->named(frame->state, frame->storage)};
 
-		if (!naming->has_read && !txn_spill_named_read(frame, naming, &run.len, &run.hash))
+		if (!txn_spill_named_synced(frame, naming, &run.len, &run.hash))
 		{
 			txn_spill_named_pad_0(frame);
 			return;
@@ -11278,8 +10972,10 @@ txn_spill_named_body_0(void *frame_)
 
 /*
  * txn_spill_named returns the manifest's entries of a storage's spill files
- * a checkpoint names, each synced at its write: the listed oldest-linked
- * first, then those processes' slots name. It reads the slots and then the
+ * a checkpoint names, syncing each, since a spill's write leaves its bytes
+ * unsynced until a checkpoint names it and its creation made its entry
+ * durable (bugs row 575): the listed oldest-linked first, then those
+ * processes' slots name. It reads the slots and then the
  * manifest under the manifest's writers' lock, so a merge pending its file
  * names that file and not the sources it replaces, and a carry that took the
  * lock before it logged its versions' records lists their files before this
@@ -11372,6 +11068,7 @@ txn_spill_settled_from_pad_0(void *frame_)
 	}
 	if (frame->hold_live)
 	{
+		host_delta_Hold_held(&frame->hold);
 		frame->hold_live = false;
 		host_delta_Hold_drop(&frame->hold);
 	}
@@ -11408,6 +11105,7 @@ txn_spill_settled_from_read(txn_spill_settled_from_frame_0_t *frame, const TxnRu
 							bool *live, bool bits, TxnSpillFile *result)
 {
 	ChunksErrorError failed;
+	ChunksErrorWhere where;
 
 	txn_runs_spill_name(names, frame->pended->number, &frame->name);
 	frame->name_live = true;
@@ -11439,8 +11137,9 @@ txn_spill_settled_from_read(txn_spill_settled_from_frame_0_t *frame, const TxnRu
 	{
 		.xid = frame->pended->xid, .kind = names->kind, .number = frame->pended->number, .len = (uint64) bytes->len
 	};
-	return txn_runs_spill_hash(bytes->ptr, bytes->len, &result->hash, frame->error) &&
-		(!bits || txn_runs_spill_bits(bytes->ptr, bytes->len, &result->bits, frame->error));
+	where = chunks_error_Where_file(frame->path.bytes.ptr, frame->path.bytes.len, bytes->ptr, 0);
+	return txn_runs_spill_hash(&where, bytes->ptr, bytes->len, &result->hash, frame->error) &&
+		(!bits || txn_runs_spill_bits(&where, bytes->ptr, bytes->len, &result->bits, frame->error));
 }
 
 /* txn_spill_settled_from_twins gathers each version of a key the file holds whose record the memtable's chain holds too, by its bytes, and takes them out. */
@@ -11452,6 +11151,8 @@ txn_spill_settled_from_twins(txn_spill_settled_from_frame_0_t *frame, TxnWritten
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return false;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	for (size_t k = 0; k < frame->decoded.keys.len; k++)
 	{
 		const TxnRunsKey *key = &STD_VEC_AT(&frame->decoded.keys, TxnRunsKey, k);
@@ -11516,11 +11217,18 @@ txn_spill_settled_from_body_0(void *frame_)
 	size_t		listing_len = 1;
 	TxnWrittenOf of;
 	txn_TupleU64KindU32OptionU32_t replacing = {pended->xid, pended->kind, pended->number, true, pended->sources};
+	ChunksErrorWhere where;
 
 	if (!txn_spill_names(frame->home, frame->record, &pended->storage, pended->kind, pended->xid, &names,
 						 frame->error) ||
-		!txn_spill_settled_from_read(frame, &names, &frame->bytes, &frame->bytes_live, true, &listing[0]) ||
-		!txn_runs_decode(frame->bytes.ptr, frame->bytes.len, &names, listing[0].hash, &frame->decoded, frame->error))
+		!txn_spill_settled_from_read(frame, &names, &frame->bytes, &frame->bytes_live, true, &listing[0]))
+	{
+		txn_spill_settled_from_pad_0(frame);
+		return;
+	}
+	where = chunks_error_Where_file(frame->path.bytes.ptr, frame->path.bytes.len, frame->bytes.ptr, 0);
+	if (!txn_runs_decode(&where, frame->bytes.ptr, frame->bytes.len, &names, listing[0].hash, &frame->decoded,
+						 frame->error))
 	{
 		txn_spill_settled_from_pad_0(frame);
 		return;
@@ -11566,10 +11274,11 @@ txn_spill_settled_from_body_0(void *frame_)
 			txn_spill_settled_from_pad_0(frame);
 			return;
 		}
+		where = chunks_error_Where_file(frame->path.bytes.ptr, frame->path.bytes.len, frame->tuple_bytes.ptr, 0);
 		if (!pended->has_sources)
 		{
-			if (!txn_runs_decode_tuples(frame->tuple_bytes.ptr, frame->tuple_bytes.len, &tuple_names, listing[1].hash,
-										&frame->rows, frame->error))
+			if (!txn_runs_decode_tuples(&where, frame->tuple_bytes.ptr, frame->tuple_bytes.len, &tuple_names,
+										listing[1].hash, &frame->rows, frame->error))
 			{
 				txn_spill_settled_from_pad_0(frame);
 				return;
@@ -11586,7 +11295,8 @@ txn_spill_settled_from_body_0(void *frame_)
 				return;
 			}
 		}
-		if (!txn_runs_spill_bits(frame->tuple_bytes.ptr, frame->tuple_bytes.len, &listing[1].bits, frame->error))
+		if (!txn_runs_spill_bits(&where, frame->tuple_bytes.ptr, frame->tuple_bytes.len, &listing[1].bits,
+								 frame->error))
 		{
 			txn_spill_settled_from_pad_0(frame);
 			return;
@@ -11653,24 +11363,6 @@ txn_spill_settle_pending(HostIoIo *io, HostError *error)
 	if (!txn_spill_at_found(io, &pended.storage, txn_spill_settle_pending_closure_0, &captures, &some, error))
 		return false;
 	return some || txn_spill_settled(&TXN_SPILL_STATE_HOME_OPS, io, NULL, error);
-}
-
-/*
- * txn_spill_take_settled settles the spill the process's slot names, as
- * settle_pending does, when an error or an exit stopped its take-out of
- * versions from the memtable, so the take-out ends and readers wait no
- * longer.
- */
-bool
-txn_spill_take_settled(HostIoIo *io, HostError *error)
-{
-	HostSharedMine mine;
-
-	if (!host_shared_ready())
-		return true;
-	if (!txn_spill_mine(io, &mine, error))
-		return false;
-	return host_shared_Mine_load(&mine, TXN_SPILL_PENDING_TAKING) == 0 || txn_spill_settle_pending(io, error);
 }
 
 #ifdef DOLTGRES_TEST_TXN
@@ -12204,7 +11896,7 @@ test_txn_spill_tests_a_large_filter_takes_several_pages(void)
 								 chunks_error_Error_Debug_fmt);
 	for (uint64 at = 0; at < 3; at++)
 	{
-		if (!txn_runs_spill_filter(io, &opened, file.len, file.bits, at, &page, &error))
+		if (!txn_runs_spill_filter(io, &opened, &path, file.len, file.bits, at, &page, &error))
 			STD_RESULT_EXPECT_FAILED(1962, 92, "called `Result::unwrap()` on an `Err` value", &error,
 									 host_Error_Debug_fmt);
 		pages[at] = page.len;
@@ -12215,7 +11907,7 @@ test_txn_spill_tests_a_large_filter_takes_several_pages(void)
 	wanted[2] = (size_t) (file.bits - 2 * TXN_SPILL_PAGE_BITS) / 8;
 	STD_ASSERT_EQ(1963, 9, pages[0] == wanted[0] && pages[1] == wanted[1] && pages[2] == wanted[2], &pages_vec,
 				  txn_memtable_table_tests_usizes_Debug_fmt, &wanted_vec, txn_memtable_table_tests_usizes_Debug_fmt);
-	refused = !txn_runs_spill_filter(io, &opened, file.len, file.bits, 3, &page, &error);
+	refused = !txn_runs_spill_filter(io, &opened, &path, file.len, file.bits, 3, &page, &error);
 	if (refused)
 		host_Error_drop(&error);
 	else
@@ -12349,7 +12041,7 @@ txn_spill_tests_chain_Debug_fmt(const void *value, StdFormatter *f)
 static void
 txn_spill_tests_chain_is(uint32 line, StdVec *chain, const uint64 *xids, const char *const *values, size_t len)
 {
-	txn_spill_tests_versioned_t wanted[2];
+	txn_spill_tests_versioned_t wanted[3];
 	StdVec		wanted_vec = {wanted, len, len};
 	bool		eq = chain->len == len;
 
@@ -12376,6 +12068,7 @@ txn_spill_tests_chain_is(uint32 line, StdVec *chain, const uint64 *xids, const c
 /* txn_spill_tests_chain returns a key's versions in a state's memtable and spills, each its writer's xid and its value, as the spill case's chain closure does. */
 static StdVec
 txn_spill_tests_chain(HostIoIo *io, const HostDeltaHold *hold, HostSharedRecord state, const char *key)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	StdVec		versions;
 	StdVec		chain;
@@ -12434,6 +12127,7 @@ test_txn_spill_tests_a_spill_takes_every_version_of_its_transaction(void)
 	uint64		d_xids[2] = {mine, other};
 	uint32		zero = 0;
 	uint64		sized[2];
+	ChunksErrorWhere where;
 	txn_spill_tests_read_t entries[3] = {{.key = {(const uint8 *) "a", 1}}, {.key = {(const uint8 *) "b", 1}},
 	{.key = {(const uint8 *) "d", 1}}};
 	StdTupleRef left_tuple;
@@ -12520,7 +12214,8 @@ test_txn_spill_tests_a_spill_takes_every_version_of_its_transaction(void)
 	if (!chunks_file_read_file(HOST_IO_IO_READ_DOORS(io), path.bytes.ptr, path.bytes.len, &bytes, &failed))
 		STD_RESULT_EXPECT_FAILED(2013, 56, "called `Result::unwrap()` on an `Err` value", &failed,
 								 chunks_error_Error_Debug_fmt);
-	if (!txn_runs_spill_hash(bytes.ptr, bytes.len, &hash, &error))
+	where = chunks_error_Where_file(path.bytes.ptr, path.bytes.len, bytes.ptr, 0);
+	if (!txn_runs_spill_hash(&where, bytes.ptr, bytes.len, &hash, &error))
 		STD_RESULT_EXPECT_FAILED(2014, 66, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	sized[0] = bytes.len;
@@ -12529,7 +12224,7 @@ test_txn_spill_tests_a_spill_takes_every_version_of_its_transaction(void)
 	right_tuple = STD_TUPLE(2, STD_ITEM(&file.len, std_u64_Debug_fmt), STD_ITEM(&file.hash, std_u64_Debug_fmt));
 	STD_ASSERT_EQ(2014, 9, sized[0] == file.len && sized[1] == file.hash, &left_tuple, std_tuple_Debug_fmt,
 				  &right_tuple, std_tuple_Debug_fmt);
-	if (!txn_runs_decode(bytes.ptr, bytes.len, &names, file.hash, &decoded, &error))
+	if (!txn_runs_decode(&where, bytes.ptr, bytes.len, &names, file.hash, &decoded, &error))
 		STD_RESULT_EXPECT_FAILED(2015, 63, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	std_vec_with_capacity_Checked(&read, decoded.keys.len, sizeof(txn_spill_tests_read_t),
@@ -12597,6 +12292,7 @@ txn_spill_tests_versions_free(StdVec *versions)
 static void
 txn_spill_tests_one_version(uint32 line, uint32 col, uint32 unwrap_col, HostIoIo *io, const HostDeltaHold *hold,
 							HostSharedRecord state, uint64 number, bool numbered)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	static const StdFmtPiece pieces[] = {STD_FMT_ARG(0)};
 	StdFmtArg	args[1] = {{&number, std_u64_Display_fmt}};
@@ -13224,7 +12920,7 @@ txn_spill_tests_folded(const txn_spill_tests_three_t *three, HostIoIo *io, const
 			HostStorage storage = txn_spill_tests_tree(STD_VEC_AT(all, uint32, k), tree);
 			txn_spill_tests_based_t based;
 			StdVec		warned;
-			HostLsn		point;
+			TxnFoldPoint point;
 			bool		has_point;
 			bool		folded;
 			bool		ok;
@@ -13233,7 +12929,7 @@ txn_spill_tests_folded(const txn_spill_tests_three_t *three, HostIoIo *io, const
 				return false;
 			std_vec_new(&warned, sizeof(StdString), _Alignof(StdString));
 			ok = txn_fold_point(io, &has_point, &point, error) &&
-				txn_fold_fold_now(io, &based.repo, &based.reading, &based.held, &order, false, has_point, point,
+				txn_fold_fold_now(io, &based.repo, &based.reading, &based.held, &order, false, has_point, &point,
 								  PG_UINT64_MAX, &warned, &page, NULL, false, &folded, error);
 			std_vec_drop_Checked(&warned, sizeof(StdString), _Alignof(StdString), std_String_drop);
 			txn_spill_tests_based_drop(&based);
@@ -13664,6 +13360,7 @@ txn_spill_tests_kind_numbers_Debug_fmt(const void *value, StdFormatter *f)
 static void
 txn_spill_tests_tuple_key_is(uint32 line, HostIoIo *io, const HostDeltaHold *hold, HostSharedRecord state,
 							 uint64 number)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	static const StdFmtPiece pieces[] = {STD_FMT_ARG(0)};
 	HostRow		tid = {number + 1};
@@ -14312,7 +14009,7 @@ test_txn_spill_tests_an_abort_leaves_its_spills_in_the_chain_for_a_fold(void)
 								 host_Error_Debug_fmt);
 	STD_ASSERT(2701, 9, spilled, "spilled(io, &storage(9747), Of::Rows, mine).unwrap()");
 	simc_abort(aborted);
-	if (!txn_written_aborted(io, 0, &error))
+	if (!txn_written_aborted(io, &error))
 		STD_RESULT_EXPECT_FAILED(2703, 30, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	files = txn_spill_tests_files_of(io, state);
@@ -14482,6 +14179,7 @@ txn_spill_tests_put_by(HostIoIo *io, HostSharedRecord state, uint64 xid, const c
 static void
 txn_spill_tests_values_are(uint32 line, HostIoIo *io, const HostDeltaHold *hold, HostSharedRecord state,
 						   const char *key, const char *const *wanted, size_t len)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	StdVec		versions;
 	StdVec		values;
@@ -14764,12 +14462,6 @@ test_txn_spill_tests_two_transactions_spilling_the_same_storages_crosswise_compl
 		}
 		host_shared_Held_drop(&state);
 	}
-	if (!txn_spill_aborted(io, one, storages, lengthof(storages), 0, &error))
-		STD_RESULT_EXPECT_FAILED(2875, 41, "called `Result::unwrap()` on an `Err` value", &error,
-								 host_Error_Debug_fmt);
-	if (!txn_spill_aborted(io, two, storages, lengthof(storages), 0, &error))
-		STD_RESULT_EXPECT_FAILED(2875, 41, "called `Result::unwrap()` on an `Err` value", &error,
-								 host_Error_Debug_fmt);
 	for (size_t k = 0; k < 2; k++)
 	{
 		const HostStorage *at = &storages[k == 0 ? 0 : 299];
@@ -15129,13 +14821,13 @@ test_txn_spill_tests_a_lookup_reads_an_evicted_filter_page_again(void)
 	STD_ASSERT(3016, 9, contains, "cache::contains(io, Placement::Server, &page).unwrap()");
 	for (uint8 other = 0; other < 4; other++)
 	{
-		uint8		address[HOST_CACHE_ADDRESS];
+		uint8		other_address[HOST_CACHE_ADDRESS];
 		uint8		locator[HOST_CACHE_LOCATOR] = {0};
 		HostCacheKey key;
 		HostCacheRead read;
 
-		memset(address, other, sizeof(address));
-		key = host_cache_key(1, address, locator);
+		memset(other_address, other, sizeof(other_address));
+		key = host_cache_key(1, other_address, locator);
 		if (!host_cache_install(io, HOST_CACHE_PLACEMENT_SERVER, &key, 8, txn_spill_tests_ones, NULL, NULL, &read,
 								&error))
 			STD_RESULT_EXPECT_FAILED(3019, 86, "called `Result::unwrap()` on an `Err` value", &error,
@@ -15224,8 +14916,10 @@ test_txn_spill_tests_a_spilled_free_space_maps_entries_are_read_below_the_memtab
 		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	STD_ASSERT(__LINE__, 9, spilled, "spilled(io, &storage(9762), Of::Free, mine).unwrap()");
-	if (!host_delta_hold(io, &hold, &error) ||
-		!txn_memtable_map_versions(&TXN_MEMTABLE_MAP_FREE_TREE_OPS, io, &hold, state, 7, &versions, &error))
+	if (!host_delta_hold(io, &hold, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	if (!txn_memtable_map_versions(&TXN_MEMTABLE_MAP_FREE_TREE_OPS, io, &hold, state, 7, &versions, &error))
 		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	STD_ASSERT(__LINE__, 9, versions.len == 0, "map::versions::<map::Free>(io, &hold, state, 7).unwrap().is_empty()");
@@ -15358,9 +15052,6 @@ test_txn_spill_tests_an_aborted_free_space_map_spill_stays_listed_until_a_fold(v
 								 host_Error_Debug_fmt);
 	STD_ASSERT(__LINE__, 9, spilled, "spilled(io, &storage(9763), Of::Free, aborting.0).unwrap()");
 	simc_abort(aborting);
-	if (!txn_spill_aborted(io, aborting.f0, &storage, 1, 150, &error))
-		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
-								 host_Error_Debug_fmt);
 	if (!txn_spill_listed(&TXN_SPILL_STATE_HOME_OPS, io, state, &storage, &listed, &error))
 		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
@@ -15507,8 +15198,10 @@ test_txn_spill_tests_the_committed_arm_spills_a_keys_oldest_committed_versions_a
 		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	STD_ASSERT_MSG(__LINE__, 9, relieved, "the committed arm spills the third writer's versions");
-	if (!host_delta_hold(io, &hold, &error) ||
-		!txn_memtable_table_chain(&TXN_MEMTABLE_TABLE_ROWS_TREE_OPS, io, &hold, state, (const uint8 *) "k", 1, &chain,
+	if (!host_delta_hold(io, &hold, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	if (!txn_memtable_table_chain(&TXN_MEMTABLE_TABLE_ROWS_TREE_OPS, io, &hold, state, (const uint8 *) "k", 1, &chain,
 								  &error))
 		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
@@ -15645,8 +15338,10 @@ test_txn_spill_tests_the_committed_arms_spill_reads_back_in_order_after_a_restar
 				STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
 										 host_Error_Debug_fmt);
 		}
-		if (!host_delta_hold(io, &hold, &error) ||
-			!txn_memtable_table_chain(&TXN_MEMTABLE_TABLE_ROWS_TREE_OPS, io, &hold, host_shared_Held_record(&held),
+		if (!host_delta_hold(io, &hold, &error))
+			STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
+									 host_Error_Debug_fmt);
+		if (!txn_memtable_table_chain(&TXN_MEMTABLE_TABLE_ROWS_TREE_OPS, io, &hold, host_shared_Held_record(&held),
 									  (const uint8 *) "k", 1, &chain, &error))
 			STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
 									 host_Error_Debug_fmt);
@@ -15854,8 +15549,10 @@ test_txn_spill_tests_a_prepared_transactions_spills_are_never_taken_out(void)
 		}
 		if (!txn_spill_listed(&TXN_SPILL_STATE_HOME_OPS, io, host_shared_Held_record(&held), &storage, &listed,
 							  &error) ||
-			!host_delta_hold(io, &hold, &error) ||
-			!txn_spill_versions(&TXN_SPILL_STATE_HOME_OPS, io, &hold, host_shared_Held_record(&held),
+			!host_delta_hold(io, &hold, &error))
+			STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
+									 host_Error_Debug_fmt);
+		if (!txn_spill_versions(&TXN_SPILL_STATE_HOME_OPS, io, &hold, host_shared_Held_record(&held),
 								TXN_RUNS_KIND_SPILLED_ROWS, (const uint8 *) "k", 1, NULL, &versions, &error))
 			STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
 									 host_Error_Debug_fmt);
@@ -16879,7 +16576,16 @@ txn_spill_tests_cursor_closure_0(void *captures, HostIoIo *io, TxnSpillRead *rea
 	if (!txn_spill_Read_looked_up(read, io, c->keys[i].ptr, c->keys[i].len, &records, error))
 		return false;
 	std_vec_free_Checked(&records, sizeof(StdVec), _Alignof(StdVec));
-	STD_ASSERT_MSG(__LINE__, 9, read->has_spans, "a key fetch behind the cursor reads its stride");
+	STD_ASSERT_MSG(__LINE__, 9, read->has_spans && read->spans_to < read->raw.len &&
+				   std_bytes_Ord_cmp(txn_spill_Read_cursor_key(read).ptr, txn_spill_Read_cursor_key(read).len,
+									 c->keys[i].ptr, c->keys[i].len) == STD_ORDERING_EQUAL,
+				   "a key fetch behind the cursor walks its stride only as far as its key, keeping its bytes");
+	if (!txn_spill_Read_looked_up(read, io, c->keys[i + 1].ptr, c->keys[i + 1].len, &records, error))
+		return false;
+	std_vec_free_Checked(&records, sizeof(StdVec), _Alignof(StdVec));
+	STD_ASSERT_MSG(__LINE__, 9,
+				   read->has_spans && read->spans_to < read->raw.len && read->spans_start == read->cursor_start,
+				   "a later key fetch in the stride walks the bytes the first kept on only as far as its key");
 	txn_spill_tests_stepped(__LINE__, read, io, c, c->keys[c->keys_len - 2].ptr, c->keys[c->keys_len - 2].len,
 							true);
 	txn_spill_tests_stepped(__LINE__, read, io, c, c->keys[c->keys_len - 1].ptr, c->keys[c->keys_len - 1].len,
@@ -17203,6 +16909,653 @@ test_txn_spill_tests_a_filter_check_through_a_fresh_read_opens_nothing(void)
 		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	std_vec_free_Checked(&path.bytes, 1, 1);
+	host_shared_Held_drop(&held);
+	simc_TestIo_drop(&test_io);
+}
+
+/*
+ * Bugs row 533's manifest: a storage's spills' manifest whose second line
+ * names no spill's file is refused as XX001 naming the manifest's path, with
+ * '/' between its parts on every platform, and the line's offset; the test
+ * IO's root, an absolute path that differs by run, ends before
+ * "/pg_versioned".
+ */
+void
+test_txn_spill_tests_a_manifests_damaged_line_names_its_file_and_offset(void)
+{
+	SimcTestIo	test_io = simc_io();
+	HostIoIo   *io = &test_io.io;
+	HostSharedHeld held = txn_memtable_testing_created(io, 9835);
+	HostSharedRecord state = host_shared_Held_record(&held);
+	HostStorage storage = txn_memtable_testing_storage(9835);
+	uint8		key[4] = {0};
+	StdBytes	keys[1] = {{key, 4}};
+	TxnSpillFile listed = {.xid = 750, .kind = TXN_RUNS_KIND_SPILLED_ROWS, .number = 1, .len = 100, .hash = 5,
+	.bits = 64};
+	StdString	lines;
+	StdPathBuf	path;
+	StdPathBuf	manifest;
+	HostFile	file;
+	StdVec		files;
+	ChunksErrorError failed;
+	HostError	error;
+	char		wanted[160];
+	StdStr		want;
+	StdStr		got;
+
+	(void) txn_spill_tests_written(io, state, 750, 0, keys, lengthof(keys), &path);
+	std_vec_free_Checked(&path.bytes, 1, 1);
+	std_vec_new(&lines, 1, 1);
+	txn_spill_File_line(&listed, &lines);
+	snprintf(wanted, sizeof(wanted),
+			 "/pg_versioned/9835/delta/spill/spills-0-16384\" is damaged at offset %zu, a line names no spill's file",
+			 lines.len);
+	std_vec_extend_from_slice_Checked(&lines, "not a spill\n", 12, 1, 1);
+	txn_spill_manifest(&TXN_SPILL_STATE_HOME_OPS, state, &storage, &manifest);
+	if (!chunks_file_create(HOST_IO_IO_IO_DOORS(io), manifest.bytes.ptr, manifest.bytes.len, &file, &failed) ||
+		!chunks_file_write_at(HOST_IO_IO_IO_DOORS(io), &file, manifest.bytes.ptr, manifest.bytes.len, 0, lines.ptr,
+							  lines.len, &failed))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &failed,
+								 chunks_error_Error_Debug_fmt);
+	host_File_drop(&file);
+	STD_ASSERT_MSG(__LINE__, 9,
+				   !txn_spill_read(HOST_IO_IO_READ_DOORS(io), HOST_SHARED_IO_PAUSES(io), &manifest, &files, &error),
+				   "the manifest's read refuses its damaged line");
+	got = host_Error_message(&error);
+	STD_ASSERT_MSG(__LINE__, 9, memcmp(host_Error_sqlstate(&error), "XX001", 5) == 0, "the refusal is XX001");
+	want.ptr = wanted;
+	want.len = strlen(wanted);
+	STD_ASSERT_EQ(__LINE__, 9,
+				  got.len > want.len && strncmp(got.ptr, "file \"", 6) == 0 &&
+				  memcmp(got.ptr + got.len - want.len, want.ptr, want.len) == 0 && memchr(got.ptr, '\\', got.len) == NULL,
+				  &got, std_str_Debug_fmt, &want, std_str_Debug_fmt);
+	host_Error_drop(&error);
+	std_vec_free_Checked(&manifest.bytes, 1, 1);
+	std_vec_free_Checked(&lines, 1, 1);
+	host_shared_Held_drop(&held);
+	simc_TestIo_drop(&test_io);
+}
+
+/* txn_spill_tests_at_cursor reports whether a read's cursor is at a key. */
+static bool
+txn_spill_tests_at_cursor(const TxnSpillRead *read, const StdBytes *key)
+{
+	StdBytes	cursor = txn_spill_Read_cursor_key(read);
+
+	return read->has_cursor && std_bytes_Ord_cmp(cursor.ptr, cursor.len, key->ptr, key->len) == STD_ORDERING_EQUAL;
+}
+
+/* txn_spill_tests_counted reports whether a read counts exactly the stride's bytes and the spans it keeps. */
+static bool
+txn_spill_tests_counted(const TxnSpillRead *read)
+{
+	return read->chunk_bytes == (uint64) read->raw.cap + (uint64) read->spans.cap * sizeof(TxnRunsSpan);
+}
+
+/* txn_spill_tests_walked_closure_0 is the walked case's read: its lookups in one stride, then a walk to its end. */
+static bool
+txn_spill_tests_walked_closure_0(void *captures, HostIoIo *io, TxnSpillRead *read, HostError *error)
+{
+	const txn_spill_tests_cursor_t *c = captures;
+	size_t		first = 0;
+	size_t		walked;
+	uint8		between[16];
+	StdVec		records;
+	uint64		start;
+	uint64		end;
+
+	if (!read->has_index && !txn_spill_Read_indexed(read, io, error))
+		return false;
+	STD_ASSERT_MSG(__LINE__, 9, read->entries.len > 2, "the file holds several strides");
+	start = STD_VEC_AT(&read->entries, txn_TupleVecU8U64_t, 1).f1;
+	end = STD_VEC_AT(&read->entries, txn_TupleVecU8U64_t, 2).f1;
+	while (std_bytes_Ord_cmp(c->keys[first].ptr, c->keys[first].len,
+							 STD_VEC_AT(&read->entries, txn_TupleVecU8U64_t, 1).f0.ptr,
+							 STD_VEC_AT(&read->entries, txn_TupleVecU8U64_t, 1).f0.len) == STD_ORDERING_LESS)
+		first++;
+	txn_spill_Read_unkept(read);
+	read->has_cursor = false;
+	if (!txn_spill_Read_looked_up(read, io, c->keys[first + 5].ptr, c->keys[first + 5].len, &records, error))
+		return false;
+	std_vec_free_Checked(&records, sizeof(StdVec), _Alignof(StdVec));
+	walked = read->spans_to;
+	STD_ASSERT_MSG(__LINE__, 9, read->has_spans && read->spans_start == start && walked < read->raw.len &&
+				   txn_spill_tests_at_cursor(read, &c->keys[first + 5]) && txn_spill_tests_counted(read),
+				   "a key fetch keeps its stride walked only as far as its key, counting the spans walked");
+	if (!txn_spill_Read_looked_up(read, io, c->keys[first + 5].ptr, c->keys[first + 5].len, &records, error))
+		return false;
+	std_vec_free_Checked(&records, sizeof(StdVec), _Alignof(StdVec));
+	STD_ASSERT_MSG(__LINE__, 9, read->spans_to == walked && txn_spill_tests_at_cursor(read, &c->keys[first + 5]),
+				   "a second fetch of the key answers from the walked spans, walking no further");
+	if (!txn_spill_Read_looked_up(read, io, c->keys[first + 2].ptr, c->keys[first + 2].len, &records, error))
+		return false;
+	std_vec_free_Checked(&records, sizeof(StdVec), _Alignof(StdVec));
+	STD_ASSERT_MSG(__LINE__, 9, read->spans_to == walked && txn_spill_tests_at_cursor(read, &c->keys[first + 2]),
+				   "a fetch of a lower key answers from the walked spans, walking no further");
+	if (!txn_spill_Read_looked_up(read, io, c->keys[first + 8].ptr, c->keys[first + 8].len, &records, error))
+		return false;
+	std_vec_free_Checked(&records, sizeof(StdVec), _Alignof(StdVec));
+	STD_ASSERT_MSG(__LINE__, 9,
+				   read->spans_to > walked && read->spans_to < read->raw.len &&
+				   txn_spill_tests_at_cursor(read, &c->keys[first + 8]) && txn_spill_tests_counted(read),
+				   "a fetch of a higher key walks on only as far as its key");
+	walked = read->spans_to;
+	memcpy(between, c->keys[first + 3].ptr, c->keys[first + 3].len);
+	between[c->keys[first + 3].len] = 0;
+	if (!txn_spill_Read_looked_up(read, io, between, c->keys[first + 3].len + 1, &records, error))
+		return false;
+	STD_ASSERT_MSG(__LINE__, 9,
+				   records.len == 0 && read->spans_to == walked && txn_spill_tests_at_cursor(read, &c->keys[first + 8]),
+				   "a key between two walked spans that the stride doesn't hold answers none, walking no further");
+	std_vec_free_Checked(&records, sizeof(StdVec), _Alignof(StdVec));
+	if (!txn_spill_Read_spans(read, io, start, end, error))
+		return false;
+	STD_ASSERT_MSG(__LINE__, 9, read->spans_to == read->raw.len && txn_spill_tests_counted(read),
+				   "a step's read of the stride's spans walks to its end, counting every span");
+	return true;
+}
+
+/*
+ * Bugs row 542's walked spans: a read's lookups in a stride it keeps walk its
+ * frames only as far as their keys: a key, the same key again, and a lower
+ * key from the spans walked, a higher key walking on, and a key between two
+ * walked spans that the stride doesn't hold answering none, each without the
+ * cursor, the read counting exactly the bytes and spans it keeps until a
+ * step's read walks to the stride's end.
+ */
+void
+test_txn_spill_tests_a_kept_strides_lookups_walk_only_as_far_as_their_keys(void)
+{
+	SimcTestIo	test_io = simc_io();
+	HostIoIo   *io = &test_io.io;
+	HostSharedHeld held = txn_memtable_testing_created(io, 9836);
+	HostSharedRecord state = host_shared_Held_record(&held);
+	HostStorage storage = txn_memtable_testing_storage(9836);
+	uint8	   *bytes = palloc(TXN_SPILL_TESTS_CURSOR_KEYS * 9);
+	StdBytes   *keys = palloc(TXN_SPILL_TESTS_CURSOR_KEYS * sizeof(StdBytes));
+	txn_spill_tests_cursor_t captures = {keys, TXN_SPILL_TESTS_CURSOR_KEYS, false};
+	StdPathBuf	path;
+	TxnSpillFile file;
+	TxnRunsNames names;
+	TxnSpillReading reading;
+	HostError	error;
+
+	for (size_t k = 0; k < TXN_SPILL_TESTS_CURSOR_KEYS; k++)
+	{
+		snprintf((char *) bytes + k * 9, 10, "k%08zu", k);
+		keys[k].ptr = bytes + k * 9;
+		keys[k].len = 9;
+	}
+	file = txn_spill_tests_written(io, state, 751, 0, keys, TXN_SPILL_TESTS_CURSOR_KEYS, &path);
+	if (!txn_spill_names(&TXN_SPILL_STATE_HOME_OPS, state, &storage, TXN_RUNS_KIND_SPILLED_ROWS, 751, &names, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	reading = (TxnSpillReading)
+	{
+		751, TXN_RUNS_KIND_SPILLED_ROWS, 0, true, file.len, file.hash
+	};
+	if (!txn_spill_reading(io, txn_state_own(state), &names, &reading, txn_spill_tests_walked_closure_0, &captures,
+						   &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	std_vec_free_Checked(&path.bytes, 1, 1);
+	pfree(keys);
+	pfree(bytes);
+	host_shared_Held_drop(&held);
+	simc_TestIo_drop(&test_io);
+}
+
+/*
+ * Bugs row 557: a take-out pushed above a committed writer's version that a
+ * spill already took reads above it, ordered at its own LSN, past the end of
+ * the writer's commit record, as the fold applies it; a writerless version ordered as
+ * the oldest would read beneath the spilled run and hide from the fold that
+ * the take-out names the row.
+ */
+void
+test_txn_spill_tests_a_take_out_reads_above_a_spilled_version_it_names(void)
+{
+	static const char *const k_values[] = {"", "1"};
+	SimcTestIo	test_io = simc_io();
+	HostIoIo   *io = &test_io.io;
+	HostSharedHeld held = txn_memtable_testing_created(io, 9795);
+	HostSharedRecord state = host_shared_Held_record(&held);
+	HostStorage storage = txn_memtable_testing_storage(9795);
+	HostXid		writer = simc_begin();
+	TxnMemtableOp out = {.tag = TXN_MEMTABLE_OP_TAKE_OUT, .u.take_out = {1}};
+	TxnMemtableVersionChange change = {.writer = TXN_MEMTABLE_VERSION_NO_TRANSACTION, .op = &out,
+		.lock = TXN_MEMTABLE_LOCK_MODE_UPDATE, .shown = {.tag = TXN_MEMTABLE_VERSION_SHOWN_COMMAND},
+	.has_lsn = true, .lsn = UINT64CONST(1) << 40};
+	TxnStatusOutcome committed = {.tag = TXN_STATUS_OUTCOME_COMMITTED, .u.committed = 1000};
+	TxnStatusRoomed roomed;
+	bool		took;
+	TxnMemtableVersionHandle handle;
+	uint64		k_xids[2];
+	HostDeltaHold hold;
+	HostError	error;
+	StdVec		chain;
+
+	txn_spill_tests_row_put(io, state, writer.f0, "k", "1");
+	if (!txn_status_take(io, writer, committed, &roomed, &took, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	simc_commit(writer);
+	txn_spill_tests_rows_spilled(__LINE__, io, &storage, writer.f0);
+	if (!txn_memtable_table_push(io, state, (const uint8 *) "k", 1, &change, &handle, &error) ||
+		!host_delta_hold(io, &hold, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	k_xids[0] = TXN_MEMTABLE_VERSION_NO_TRANSACTION.xid;
+	k_xids[1] = writer.f0;
+	chain = txn_spill_tests_chain(io, &hold, state, "k");
+	txn_spill_tests_chain_is(__LINE__, &chain, k_xids, k_values, 2);
+	host_delta_Hold_drop(&hold);
+	host_shared_Held_drop(&held);
+	simc_TestIo_drop(&test_io);
+}
+
+/*
+ * Bugs row 571: a writerless version other than a take-out, as a rewrite's
+ * frozen rows are, reads beneath a committed writer's spilled version though
+ * its own LSN lies past the end of the writer's commit record, since it is
+ * the oldest.
+ */
+void
+test_txn_spill_tests_a_frozen_version_reads_beneath_a_spilled_version_whatever_its_lsn(void)
+{
+	static const char *const k_values[] = {"1", "0"};
+	SimcTestIo	test_io = simc_io();
+	HostIoIo   *io = &test_io.io;
+	HostSharedHeld held = txn_memtable_testing_created(io, 9797);
+	HostSharedRecord state = host_shared_Held_record(&held);
+	HostStorage storage = txn_memtable_testing_storage(9797);
+	HostXid		writer = simc_begin();
+	TxnMemtableOp frozen = txn_memtable_testing_put((const uint8 *) "0", 1);
+	TxnMemtableVersionChange change = {.writer = TXN_MEMTABLE_VERSION_NO_TRANSACTION, .op = &frozen,
+		.lock = TXN_MEMTABLE_LOCK_MODE_UPDATE, .shown = {.tag = TXN_MEMTABLE_VERSION_SHOWN_COMMAND},
+	.has_lsn = true, .lsn = UINT64CONST(1) << 40};
+	TxnStatusOutcome committed = {.tag = TXN_STATUS_OUTCOME_COMMITTED, .u.committed = 1000};
+	TxnStatusRoomed roomed;
+	bool		took;
+	TxnMemtableVersionHandle handle;
+	uint64		k_xids[2];
+	HostDeltaHold hold;
+	HostError	error;
+	StdVec		chain;
+
+	txn_spill_tests_row_put(io, state, writer.f0, "k", "1");
+	if (!txn_status_take(io, writer, committed, &roomed, &took, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	simc_commit(writer);
+	txn_spill_tests_rows_spilled(__LINE__, io, &storage, writer.f0);
+	if (!txn_memtable_table_push(io, state, (const uint8 *) "k", 1, &change, &handle, &error) ||
+		!host_delta_hold(io, &hold, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	k_xids[0] = writer.f0;
+	k_xids[1] = TXN_MEMTABLE_VERSION_NO_TRANSACTION.xid;
+	chain = txn_spill_tests_chain(io, &hold, state, "k");
+	txn_spill_tests_chain_is(__LINE__, &chain, k_xids, k_values, 2);
+	host_delta_Hold_drop(&hold);
+	txn_memtable_Op_drop(&frozen);
+	host_shared_Held_drop(&held);
+	simc_TestIo_drop(&test_io);
+}
+
+/*
+ * txn_spill_tests_spill_path returns the path of the one spill file of a
+ * storage's spills' directory whose name ends in a transaction and number.
+ */
+static void
+txn_spill_tests_spill_path(HostIoIo *io, HostSharedRecord state, const HostStorage *storage, uint64 xid,
+						   uint64 number, StdPathBuf *result)
+{
+	StdPathBuf	dir;
+	StdVec		names;
+	ChunksErrorError failed;
+	char		suffix[48];
+	size_t		suffix_len = (size_t) snprintf(suffix, sizeof(suffix), "-" UINT64_FORMAT "-" UINT64_FORMAT, xid,
+											   number);
+	size_t		found = 0;
+
+	txn_runs_spill_directory(storage->database, txn_state_own(state), &dir);
+	if (!chunks_file_file_names(HOST_IO_IO_READ_DOORS(io), dir.bytes.ptr, dir.bytes.len, &names, &failed))
+		STD_ASSERT(__LINE__, 9, false, "the spills' directory lists");
+	for (size_t k = 0; k < names.len; k++)
+	{
+		const StdString *name = &STD_VEC_AT(&names, StdString, k);
+
+		if (name->len <= suffix_len ||
+			memcmp((const uint8 *) name->ptr + name->len - suffix_len, suffix, suffix_len) != 0)
+			continue;
+		if (found++ == 0)
+			std_path_join(dir.bytes.ptr, dir.bytes.len, (const char *) name->ptr, name->len, result);
+	}
+	STD_ASSERT_EQ_U64(__LINE__, 9, found, 1);
+	std_vec_drop_Checked(&names, sizeof(StdString), _Alignof(StdString), std_String_drop);
+	std_vec_free_Checked(&dir.bytes, 1, 1);
+}
+
+/*
+ * txn_spill_tests_torn writes four bytes over the one spill file of a
+ * storage's spills' directory whose name ends in a transaction and number, as
+ * a write a crash tore.
+ */
+static void
+txn_spill_tests_torn(HostIoIo *io, HostSharedRecord state, const HostStorage *storage, uint64 xid, uint64 number)
+{
+	StdPathBuf	path;
+	ChunksErrorError failed;
+
+	txn_spill_tests_spill_path(io, state, storage, xid, number, &path);
+	if (!chunks_file_write_file(HOST_IO_IO_IO_DOORS(io), path.bytes.ptr, path.bytes.len, (const uint8 *) "torn", 4,
+								&failed))
+		STD_ASSERT(__LINE__, 9, false, "the spill's name is torn");
+	std_vec_free_Checked(&path.bytes, 1, 1);
+}
+
+/* txn_spill_tests_spilled_len returns the length of the one spill file of a storage whose name ends in a transaction and number 0. */
+static uint64
+txn_spill_tests_spilled_len(HostIoIo *io, HostSharedRecord state, const HostStorage *storage, uint64 xid)
+{
+	StdPathBuf	path;
+	HostFile	file;
+	ChunksErrorError failed;
+	HostError	error;
+	uint64		len;
+
+	txn_spill_tests_spill_path(io, state, storage, xid, 0, &path);
+	if (!chunks_file_open_rw(HOST_IO_IO_IO_DOORS(io), path.bytes.ptr, path.bytes.len, false, &file, &failed))
+		STD_ASSERT(__LINE__, 9, false, "the spill file opens");
+	if (!host_size(HOST_IO_IO_READ_DOORS(io), &file, &len, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	host_File_drop(&file);
+	std_vec_free_Checked(&path.bytes, 1, 1);
+	return len;
+}
+
+/*
+ * Bugs row 580: a fold's residual of a transaction's spilled free space map
+ * versions, which a checkpoint names but whose fold never installed, is
+ * passed over at the next start unread, its versions uncounted; a spill of
+ * its transaction's free space map versions after the start may take the
+ * residual's name and rewrite its file, and a second start before a
+ * checkpoint still loads the repository, as does one after a write under that
+ * name is torn by a crash.
+ */
+void
+test_txn_spill_tests_a_spill_after_a_start_numbers_past_a_passed_over_residual(void)
+{
+	const TxnInsertPage page = {.bytes = 8160, .most = 291};
+	SimcTestIo	test_io = simc_io();
+	HostIoIo   *io = &test_io.io;
+	HostSharedHeld held = txn_memtable_testing_created(io, 9798);
+	HostStorage storage = txn_memtable_testing_storage(9798);
+	HostXid		writer = simc_begin();
+	TxnMemtableOp op = txn_memtable_testing_put((const uint8 *) "e", 1);
+	TxnMemtableVersionWriter written = txn_memtable_testing_writer(writer.f0);
+	TxnMemtableVersionShown shown = {.tag = TXN_MEMTABLE_VERSION_SHOWN_COMMAND};
+	TxnSpillKept kept = {.kind = TXN_RUNS_KIND_SPILLED_FREE};
+	txn_spill_tests_residual_t residual = {.io = io, .state = host_shared_Held_record(&held), .kept = &kept,
+	.must = true};
+	uint8		key[4];
+	HostError	error;
+	bool		removed;
+
+	op.u.put.heap_bytes = 0;
+	std_u32_to_be_bytes(7, key);
+	std_slice_to_vec_Checked(&kept.key, key, sizeof(key), 1, 1);
+	std_vec_new(&kept.bytes, 1, 1);
+	txn_memtable_version_encode(&written, &op, TXN_MEMTABLE_LOCK_MODE_UPDATE, shown, false, 0, &kept.bytes);
+	txn_spill_tests_crashed_spill(io, host_shared_Held_record(&held), &storage, writer, TXN_WRITTEN_OF_FREE);
+	{
+		TxnStatusOutcome committed = {.tag = TXN_STATUS_OUTCOME_COMMITTED, .u.committed = 100};
+		TxnStatusRoomed roomed;
+		bool		took;
+
+		if (!txn_status_take(io, writer, committed, &roomed, &took, &error))
+			STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
+									 host_Error_Debug_fmt);
+		simc_commit(writer);
+	}
+	txn_spill_tests_residual_body(&residual);
+	STD_ASSERT_EQ_U64(__LINE__, 9, residual.files.len, 1);
+	std_vec_free_Checked(&residual.files, sizeof(TxnSpillFile), _Alignof(TxnSpillFile));
+	host_shared_Held_drop(&held);
+	simc_checkpointed(UINT64CONST(0x100000b27));
+	if (!txn_runs_checkpoint(io, UINT64CONST(0x100000b28), &error) || !txn_state_unlinked(io, &storage, &error) ||
+		!txn_status_remove(io, writer, &removed, &error) || !txn_runs_loaded(io, &page, &error) ||
+		!txn_memtable_testing_stated(io, 9798, &held, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	{
+		TxnMemtableVersionChange change = {.writer = written, .op = &op, .lock = TXN_MEMTABLE_LOCK_MODE_UPDATE,
+		.shown = shown};
+		TxnMemtableVersionHandle handle;
+		bool		spilled;
+
+		std_u32_to_be_bytes(8, key);
+		if (!txn_memtable_table_alone_State(io, host_shared_Held_record(&held), true, TXN_MEMTABLE_MAP_MAP_FREE, key,
+											sizeof(key), &change, &handle, &error) ||
+			!txn_spill_spilled(io, &storage, TXN_WRITTEN_OF_FREE, writer.f0, &spilled, &error))
+			STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
+									 host_Error_Debug_fmt);
+		STD_ASSERT(__LINE__, 9, spilled, "the writer's free space map version spilled after the start");
+	}
+	host_shared_Held_drop(&held);
+	if (!txn_state_unlinked(io, &storage, &error) || !txn_status_remove(io, writer, &removed, &error) ||
+		!txn_runs_loaded(io, &page, &error) || !txn_memtable_testing_stated(io, 9798, &held, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "a second start before a checkpoint loads the repository", &error,
+								 host_Error_Debug_fmt);
+	STD_ASSERT_EQ_U64(__LINE__, 9, txn_spill_tests_entry_count(io, writer), 1);
+	txn_spill_tests_torn(io, host_shared_Held_record(&held), &storage, writer.f0, 1);
+	host_shared_Held_drop(&held);
+	if (!txn_state_unlinked(io, &storage, &error) || !txn_status_remove(io, writer, &removed, &error) ||
+		!txn_runs_loaded(io, &page, &error) || !txn_memtable_testing_stated(io, 9798, &held, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "a start after a torn write under the residual's name loads", &error,
+								 host_Error_Debug_fmt);
+	std_vec_free_Checked(&kept.key, 1, 1);
+	std_vec_free_Checked(&kept.bytes, 1, 1);
+	txn_memtable_Op_drop(&op);
+	host_shared_Held_drop(&held);
+	simc_TestIo_drop(&test_io);
+}
+
+/*
+ * Bugs row 580: a start passes over a fold's residual that a checkpoint names
+ * and whose fold never installed, the only spill of its storage, without
+ * reading it, so it loads the repository, as does a start after a write under
+ * the residual's name is torn by a crash.
+ */
+void
+test_txn_spill_tests_a_start_passes_over_a_lone_residual_unread(void)
+{
+	const TxnInsertPage page = {.bytes = 8160, .most = 291};
+	SimcTestIo	test_io = simc_io();
+	HostIoIo   *io = &test_io.io;
+	HostSharedHeld held = txn_memtable_testing_created(io, 9799);
+	HostStorage storage = txn_memtable_testing_storage(9799);
+	HostXid		writer = simc_begin();
+	TxnMemtableOp op = txn_memtable_testing_put((const uint8 *) "e", 1);
+	TxnMemtableVersionWriter written = txn_memtable_testing_writer(writer.f0);
+	TxnMemtableVersionShown shown = {.tag = TXN_MEMTABLE_VERSION_SHOWN_COMMAND};
+	TxnSpillKept kept = {.kind = TXN_RUNS_KIND_SPILLED_FREE};
+	txn_spill_tests_residual_t residual = {.io = io, .state = host_shared_Held_record(&held), .kept = &kept,
+	.must = true};
+	TxnStatusOutcome committed = {.tag = TXN_STATUS_OUTCOME_COMMITTED, .u.committed = 100};
+	TxnStatusRoomed roomed;
+	bool		took;
+	StdPathBuf	dir;
+	StdStr		parent;
+	ChunksErrorError failed;
+	uint8		key[4];
+	uint64		number;
+	HostError	error;
+	bool		removed;
+
+	op.u.put.heap_bytes = 0;
+	std_u32_to_be_bytes(7, key);
+	std_slice_to_vec_Checked(&kept.key, key, sizeof(key), 1, 1);
+	std_vec_new(&kept.bytes, 1, 1);
+	txn_memtable_version_encode(&written, &op, TXN_MEMTABLE_LOCK_MODE_UPDATE, shown, false, 0, &kept.bytes);
+	if (!txn_status_take(io, writer, committed, &roomed, &took, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	simc_commit(writer);
+	txn_runs_spill_directory(storage.database, txn_state_own(host_shared_Held_record(&held)), &dir);
+	if (!std_path_parent(dir.bytes.ptr, dir.bytes.len, &parent) ||
+		!chunks_file_create_dir(HOST_IO_IO_IO_DOORS(io), parent.ptr, parent.len, &failed) ||
+		!chunks_file_create_dir(HOST_IO_IO_IO_DOORS(io), dir.bytes.ptr, dir.bytes.len, &failed))
+		STD_ASSERT(__LINE__, 9, false, "the spills' directory is made, as the residual's spilled source made it");
+	std_vec_free_Checked(&dir.bytes, 1, 1);
+	txn_spill_tests_residual_body(&residual);
+	STD_ASSERT_EQ_U64(__LINE__, 9, residual.files.len, 1);
+	number = STD_VEC_AT(&residual.files, TxnSpillFile, 0).number;
+	std_vec_free_Checked(&residual.files, sizeof(TxnSpillFile), _Alignof(TxnSpillFile));
+	host_shared_Held_drop(&held);
+	simc_checkpointed(UINT64CONST(0x100000b27));
+	if (!txn_runs_checkpoint(io, UINT64CONST(0x100000b28), &error) || !txn_state_unlinked(io, &storage, &error) ||
+		!txn_status_remove(io, writer, &removed, &error) || !txn_runs_loaded(io, &page, &error) ||
+		!txn_memtable_testing_stated(io, 9799, &held, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "a start passes over a lone residual", &error, host_Error_Debug_fmt);
+	txn_spill_tests_torn(io, host_shared_Held_record(&held), &storage, writer.f0, number);
+	host_shared_Held_drop(&held);
+	if (!txn_state_unlinked(io, &storage, &error) || !txn_status_remove(io, writer, &removed, &error) ||
+		!txn_runs_loaded(io, &page, &error) || !txn_memtable_testing_stated(io, 9799, &held, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "a start after a torn write under the residual's name loads", &error,
+								 host_Error_Debug_fmt);
+	std_vec_free_Checked(&kept.key, 1, 1);
+	std_vec_free_Checked(&kept.bytes, 1, 1);
+	txn_memtable_Op_drop(&op);
+	host_shared_Held_drop(&held);
+	simc_TestIo_drop(&test_io);
+}
+
+/*
+ * Bugs row 575: a spill's write leaves its bytes unsynced, so a power loss
+ * before a checkpoint names the spill takes them back, leaving its file
+ * empty, which redo's versions replace.
+ */
+void
+test_txn_spill_tests_a_spills_write_leaves_its_bytes_unsynced(void)
+{
+	SimcTestIo	test_io = simc_io();
+	HostIoIo   *io = &test_io.io;
+	HostSharedHeld held = txn_memtable_testing_created(io, 9801);
+	HostStorage storage = txn_memtable_testing_storage(9801);
+	HostXid		writer = simc_begin();
+	StdPathBuf	root = simc_data_dir();
+	SimcSim		power = simc_Sim_start(root.bytes.ptr, root.bytes.len, 31);
+	StdIoError	io_error;
+
+	std_vec_free_Checked(&root.bytes, 1, 1);
+	txn_spill_tests_crashed_spill(io, host_shared_Held_record(&held), &storage, writer, TXN_WRITTEN_OF_FREE);
+	STD_ASSERT(__LINE__, 9, txn_spill_tests_spilled_len(io, host_shared_Held_record(&held), &storage, writer.f0) > 0,
+			   "the spill's file holds its bytes before the power loss");
+	if (!simc_Sim_recover(&power, false, &io_error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &io_error,
+								 std_io_Error_Debug_fmt);
+	simc_Sim_stop(&power);
+	STD_ASSERT_EQ_U64(__LINE__, 9, txn_spill_tests_spilled_len(io, host_shared_Held_record(&held), &storage, writer.f0),
+					  0);
+	simc_Sim_drop(&power);
+	host_shared_Held_drop(&held);
+	simc_TestIo_drop(&test_io);
+}
+
+/*
+ * Bugs row 575: the checkpoint that names a spill syncs it, so after a power
+ * loss right after that checkpoint the start loads the spill whole and counts
+ * its version at its transaction's entry.
+ */
+void
+test_txn_spill_tests_a_spill_a_checkpoint_names_survives_a_power_loss(void)
+{
+	const TxnInsertPage page = {.bytes = 8160, .most = 291};
+	SimcTestIo	test_io = simc_io();
+	HostIoIo   *io = &test_io.io;
+	HostSharedHeld held = txn_memtable_testing_created(io, 9802);
+	HostStorage storage = txn_memtable_testing_storage(9802);
+	HostXid		writer = simc_begin();
+	TxnStatusOutcome committed = {.tag = TXN_STATUS_OUTCOME_COMMITTED, .u.committed = 100};
+	TxnStatusRoomed roomed;
+	bool		took;
+	bool		removed;
+	StdPathBuf	root = simc_data_dir();
+	SimcSim		power = simc_Sim_start(root.bytes.ptr, root.bytes.len, 31);
+	StdIoError	io_error;
+	HostError	error;
+
+	std_vec_free_Checked(&root.bytes, 1, 1);
+	txn_spill_tests_crashed_spill(io, host_shared_Held_record(&held), &storage, writer, TXN_WRITTEN_OF_FREE);
+	if (!txn_status_take(io, writer, committed, &roomed, &took, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	simc_commit(writer);
+	host_shared_Held_drop(&held);
+	simc_checkpointed(UINT64CONST(0x100000c27));
+	if (!txn_runs_checkpoint(io, UINT64CONST(0x100000c28), &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	if (!simc_Sim_recover(&power, false, &io_error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &io_error,
+								 std_io_Error_Debug_fmt);
+	simc_Sim_stop(&power);
+	if (!txn_state_unlinked(io, &storage, &error) || !txn_status_remove(io, writer, &removed, &error) ||
+		!txn_runs_loaded(io, &page, &error) || !txn_memtable_testing_stated(io, 9802, &held, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "a start after a power loss loads the spill the checkpoint named",
+								 &error, host_Error_Debug_fmt);
+	STD_ASSERT_EQ_U64(__LINE__, 9, txn_spill_tests_entry_count(io, writer), 1);
+	simc_Sim_drop(&power);
+	host_shared_Held_drop(&held);
+	simc_TestIo_drop(&test_io);
+}
+
+/*
+ * Bugs row 599: an aborted writer's version stays in a key's chain until a
+ * fold (bugs row 432), and a spilled run passes over it to its place in
+ * commit order. A writer's version spills, as PREPARE TRANSACTION spills it,
+ * then commits; a later writer's version commits above it; then an aborted
+ * writer's version tops the chain. The spilled run reads under the later
+ * writer's version, not above the aborted one.
+ */
+void
+test_txn_spill_tests_a_spilled_run_passes_over_an_aborted_version_to_its_commit_order(void)
+{
+	static const char *const values[] = {"3", "2", "1"};
+	SimcTestIo	test_io = simc_io();
+	HostIoIo   *io = &test_io.io;
+	HostSharedHeld held = txn_memtable_testing_created(io, 9599);
+	HostSharedRecord state = host_shared_Held_record(&held);
+	HostStorage storage = txn_memtable_testing_storage(9599);
+	HostXid		spilled = simc_begin();
+	HostXid		later;
+	HostXid		aborted;
+	uint64		xids[3];
+	HostDeltaHold hold;
+	HostError	error;
+	StdVec		chain;
+
+	txn_spill_tests_row_put(io, state, spilled.f0, "k", "1");
+	txn_spill_tests_rows_spilled(__LINE__, io, &storage, spilled.f0);
+	simc_commit(spilled);
+	later = simc_begin();
+	txn_spill_tests_row_put(io, state, later.f0, "k", "2");
+	simc_commit(later);
+	aborted = simc_begin();
+	txn_spill_tests_row_put(io, state, aborted.f0, "k", "3");
+	simc_abort(aborted);
+	if (!host_delta_hold(io, &hold, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	xids[0] = aborted.f0;
+	xids[1] = later.f0;
+	xids[2] = spilled.f0;
+	chain = txn_spill_tests_chain(io, &hold, state, "k");
+	txn_spill_tests_chain_is(__LINE__, &chain, xids, values, 3);
+	host_delta_Hold_drop(&hold);
 	host_shared_Held_drop(&held);
 	simc_TestIo_drop(&test_io);
 }

@@ -287,15 +287,10 @@ host_shared_make(const HostSharedPoolOps *s, HostIoIo *io, HostSharedOwned *resu
 			}
 			else
 			{
-				static const StdFmtPiece pieces[] = {
-					STD_FMT_LIT("every "), STD_FMT_ARG(0), STD_FMT_LIT(" record is in use"),
-				};
-				StdFmtArg	args[] = {{&s->name, std_str_Display_fmt}};
-				StdFmtArguments arguments = {pieces, lengthof(pieces), args};
-				StdString	message;
+				static const char message[] = "out of shared memory";
 
-				std_fmt_format_Checked(&message, &arguments);
-				*error = host_Error_fork((const uint8 *) "XX000", &message);
+				*error = host_Error_hinted((const uint8 *) "53200", message, sizeof(message) - 1, s->hint.ptr,
+										   s->hint.len);
 				return false;
 			}
 		}

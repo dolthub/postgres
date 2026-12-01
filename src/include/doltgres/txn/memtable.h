@@ -90,6 +90,8 @@ typedef enum TxnMemtableOpTag
 	TXN_MEMTABLE_OP_UPDATE_ROW,
 	TXN_MEMTABLE_OP_DELETE_ROW,
 	TXN_MEMTABLE_OP_LOCK_ROW,
+	/* A take-out of a dead row version (PLAN's take-out versions). */
+	TXN_MEMTABLE_OP_TAKE_OUT,
 } TxnMemtableOpTag;
 
 /* TxnMemtableOp is Op: what a new version does to its key. */
@@ -132,6 +134,7 @@ typedef struct TxnMemtableOp
 			HostRow		f0;
 			TxnMemtableLockMode f1;
 		}			lock_row;
+		HostRow		take_out;
 	}			u;
 } TxnMemtableOp;
 

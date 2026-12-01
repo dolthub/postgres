@@ -312,6 +312,8 @@ pub enum WalKind {
     /// FoldStatuses is a fold's aborted and killed writers at its point, which the `BaseAdvanced` after it counts,
     /// appended only by `txn`'s fold (bugs row 432).
     FoldStatuses,
+    /// TidsTruncated is a VACUUM's cut of a storage's empty tail, appended only by `txn`'s vacuum (bugs row 590).
+    TidsTruncated,
 }
 
 impl WalKind {
@@ -333,6 +335,7 @@ impl WalKind {
             13 => Some(WalKind::DatabaseChange),
             14 => Some(WalKind::CarryUnlisted),
             16 => Some(WalKind::FoldStatuses),
+            17 => Some(WalKind::TidsTruncated),
             _ => None,
         }
     }
@@ -355,6 +358,7 @@ impl WalKind {
             WalKind::DatabaseChange => 13,
             WalKind::CarryUnlisted => 14,
             WalKind::FoldStatuses => 16,
+            WalKind::TidsTruncated => 17,
         }
     }
 
@@ -376,6 +380,7 @@ impl WalKind {
             WalKind::DatabaseChange => c"DatabaseChange",
             WalKind::CarryUnlisted => c"CarryUnlisted",
             WalKind::FoldStatuses => c"FoldStatuses",
+            WalKind::TidsTruncated => c"TidsTruncated",
         }
     }
 }
@@ -617,8 +622,16 @@ pub trait Host: ReadHost {
     fn warn_kept_wal(&self, raise: &MayRaise, from: Lsn, to: Lsn, timeline: u32, upto: Lsn) -> Result<(), Error>;
 
     /// next_fork_record reads the first of the fork's records whose kind is in a mask, bit `n` for kind `n`, past a
-    /// record's end and up to the replayed WAL in recovery, the flushed WAL otherwise, as its kind, end, and data.
-    fn next_fork_record(&self, raise: &MayRaise, from: Lsn, kinds: u32) -> Result<Option<ForkRecord>, Error>;
+    /// record's end and up to a position on a timeline when `upto` isn't 0, else up to the replayed WAL in recovery and
+    /// the flushed WAL otherwise, as its kind, end, data, and start.
+    fn next_fork_record(
+        &self,
+        raise: &MayRaise,
+        from: Lsn,
+        kinds: u32,
+        upto: Lsn,
+        timeline: u32,
+    ) -> Result<Option<ForkRecord>, Error>;
 
     /// warn reports an error at WARNING with a context before its message, for work that goes on past it.
     fn warn(&self, raise: &MayRaise, error: Error, context: &CStr) -> Result<(), Error>;
@@ -1681,13 +1694,21 @@ pub fn warn_kept_wal(io: &mut impl IoDoors, from: Lsn, to: Lsn, timeline: u32, u
     current().warn_kept_wal(&doors(io), from, to, timeline, upto)
 }
 
-/// ForkRecord is one of the fork's WAL records as a read of the WAL finds it: its kind, its end, and its data.
-pub type ForkRecord = (u8, Lsn, Vec<u8>);
+/// ForkRecord is one of the fork's WAL records as a read of the WAL finds it: its kind, its end, its data, and its
+/// start.
+pub type ForkRecord = (u8, Lsn, Vec<u8>, Lsn);
 
-/// next_fork_record reads the first of the fork's records whose kind is in a mask past a record's end, up to the
-/// replayed WAL in recovery and the flushed WAL otherwise (PLAN item 8's "Standbys' roots").
-pub fn next_fork_record(io: &mut impl IoDoors, from: Lsn, kinds: u32) -> Result<Option<ForkRecord>, Error> {
-    current().next_fork_record(&doors(io), from, kinds)
+/// next_fork_record reads the first of the fork's records whose kind is in a mask past a record's end, up to a position
+/// on a timeline when `upto` isn't 0, else up to the replayed WAL in recovery and the flushed WAL otherwise (PLAN item
+/// 8's "Standbys' roots", and a start's replay of a database's records from its behind record).
+pub fn next_fork_record(
+    io: &mut impl IoDoors,
+    from: Lsn,
+    kinds: u32,
+    upto: Lsn,
+    timeline: u32,
+) -> Result<Option<ForkRecord>, Error> {
+    current().next_fork_record(&doors(io), from, kinds, upto, timeline)
 }
 
 /// warn reports an error at WARNING with a context before its message, for work that goes on past it in place of
@@ -2028,7 +2049,7 @@ mod tests {
             unreachable!("these tests make no capability a WAL seam takes")
         }
 
-        fn next_fork_record(&self, _: &MayRaise, _: Lsn, _: u32) -> Result<Option<ForkRecord>, Error> {
+        fn next_fork_record(&self, _: &MayRaise, _: Lsn, _: u32, _: Lsn, _: u32) -> Result<Option<ForkRecord>, Error> {
             unreachable!("these tests make no capability a WAL seam takes")
         }
 

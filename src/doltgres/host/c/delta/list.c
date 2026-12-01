@@ -74,7 +74,8 @@ StaticAssertDecl(HOST_DELTA_LIST_FANOUT * HOST_DELTA_LIST_FANOUT * HOST_DELTA_LI
 static uint64 host_delta_list_List_word(const HostDeltaListList *self, uint64 word);
 static void host_delta_list_List_set_word(const HostDeltaListList *self, uint64 word, uint64 value);
 static HostDeltaListEntry host_delta_list_List_inline(const HostDeltaListList *self, uint64 word);
-static void host_delta_list_Entry_store(const HostDeltaListEntry *self, uint64 value);
+static void host_delta_list_Entry_store(const HostDeltaListEntry *self, uint64 value)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 
 /* host_delta_list_internal returns the fork's internal error with a message. */
 static HostError
@@ -327,12 +328,9 @@ host_delta_list_Made_fill_list(const HostDeltaMade *self, const HostSharedShapeO
 		for (size_t count = 0; count < inline_len;)
 		{
 			size_t		index = count;
-			HostDeltaListEntry entry;
 
 			count = std_Enumerate_count_step(count);
-			entry = host_delta_list_List_inline(&list, (uint64) index);
-
-			host_delta_list_Entry_store(&entry, inline_[index]);
+			host_delta_list_List_set_word(&list, (uint64) index, inline_[index]);
 		}
 		host_delta_list_List_set_word(&list, HOST_DELTA_LIST_DEPTH,
 									  STD_SHL_FOLDED(u64, length, HOST_DELTA_LIST_REACH) | depth);
@@ -412,6 +410,7 @@ host_delta_list_Entry_store(const HostDeltaListEntry *self, uint64 value)
 /* host_delta_list_Entry_Takes_take stores a page's name in the entry. */
 static void
 host_delta_list_Entry_Takes_take(void *self, uint64 name)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	host_delta_list_Entry_store((const HostDeltaListEntry *) self, name);
 }
@@ -518,12 +517,14 @@ host_delta_list_List_open(const HostDeltaListList *self, uint64 *result, HostErr
 
 static bool host_delta_list_List_at(const HostDeltaListList *self, const HostDeltaHold *hold,
 									HostDeltaListCursor *cursor, uint64 index, HostDeltaListEntry *result,
-									HostError *error);
+									HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 
 /* host_delta_list_List_entry returns the entry at an index, refusing one past the list's length. */
 static bool
 host_delta_list_List_entry(const HostDeltaListList *self, const HostDeltaHold *hold, HostDeltaListCursor *cursor,
 						   uint64 index, HostDeltaListEntry *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	if (index >= host_delta_list_List_len(self))
 	{
@@ -543,6 +544,7 @@ host_delta_list_List_entry(const HostDeltaListList *self, const HostDeltaHold *h
 static bool
 host_delta_list_List_span(const HostDeltaListList *self, const HostDeltaHold *hold, uint64 from, uint64 to,
 						  StdVec *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	volatile StdVec entries;
 	volatile bool entries_live = false;
@@ -594,6 +596,7 @@ host_delta_list_List_span(const HostDeltaListList *self, const HostDeltaHold *ho
 static bool
 host_delta_list_List_leaf(const HostDeltaListList *self, const HostDeltaHold *hold, uint64 entry,
 						  HostDeltaPageRef *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	uint64		level_end = 2;
 	uint64		level = host_delta_list_List_depth(self);
@@ -815,7 +818,8 @@ host_delta_list_ListMut_set_page(HostDeltaListListMut *self, const HostDeltaHold
 }
 
 static bool host_delta_list_ListMut_grow(HostDeltaListListMut *self, const HostDeltaHold *hold, uint64 entry,
-										 uint64 depth, StdVec *spare, HostError *error);
+										 uint64 depth, StdVec *spare, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 
 /*
  * host_delta_list_ListMut_slot makes room for the entry past the last,
@@ -826,6 +830,7 @@ static bool host_delta_list_ListMut_grow(HostDeltaListListMut *self, const HostD
 static bool
 host_delta_list_ListMut_slot(HostDeltaListListMut *self, const HostDeltaHold *hold, StdVec *spare, uint64 *result,
 							 HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	uint64		length;
 
@@ -1356,6 +1361,7 @@ host_delta_list_Pages_on_level(const HostDeltaListPages *self, uint64 level)
 static bool
 host_delta_list_Pages_name(const HostDeltaListPages *self, uint64 level, uint64 index, HostDeltaPagePage *result,
 						   HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	uint64		entry = STD_MUL(u64, index, host_delta_list_capacity(level), 601, 21);
 	uint64		name = self->root;
@@ -1413,6 +1419,3 @@ host_delta_list_Pages_Iterator_next(void *self, void *result)
 		pages->level = 0;
 	return true;
 }
-
-/* HOST_DELTA_LIST_PAGES_ITERATOR_OPS is Pages' table of Iterator; its drop does nothing. */
-const StdIteratorOps HOST_DELTA_LIST_PAGES_ITERATOR_OPS = {host_delta_list_Pages_Iterator_next, std_Iterator_size_hint, NULL};

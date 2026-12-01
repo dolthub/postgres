@@ -32,7 +32,8 @@
 extern const HostSharedAgedOps TXN_MEMTABLE_TUPLES_TUPLES_AGED_OPS;
 
 extern bool txn_memtable_tuples_finish(HostIoTakesShort io, TxnMemtableTablePreparedState *prepared, HostRow tid,
-									   HostError *error);
+									   HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_tuples_get(HostIoIo *io, HostSharedRecord state, HostRow tid, bool *some, StdVec *result,
 									HostError *error);
 extern bool txn_memtable_tuples_emptied(HostIoIo *io, HostSharedRecord state, HostError *error);
@@ -68,7 +69,8 @@ typedef struct txn_memtable_tuples_tests_stored_t
 } txn_memtable_tuples_tests_stored_t;
 
 extern bool txn_memtable_tuples_tests_stored_inside(void *captures, HostIoIo *io,
-													TxnMemtableTablePreparedState *prepared, HostError *error);
+													TxnMemtableTablePreparedState *prepared, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 #endif
 
 #endif							/* DOLTGRES_TXN_MEMTABLE_TUPLES_H */

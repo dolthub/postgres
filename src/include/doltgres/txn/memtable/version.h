@@ -178,6 +178,8 @@ typedef enum TxnMemtableVersionOpRefTag
 	TXN_MEMTABLE_VERSION_OP_REF_UPDATE_ROW,
 	TXN_MEMTABLE_VERSION_OP_REF_DELETE_ROW,
 	TXN_MEMTABLE_VERSION_OP_REF_LOCK_ROW,
+	/* A take-out of a dead row version (PLAN's take-out versions). */
+	TXN_MEMTABLE_VERSION_OP_REF_TAKE_OUT,
 } TxnMemtableVersionOpRefTag;
 
 /* TxnMemtableVersionOpRef is OpRef: what a version does to its key, read in place. */
@@ -219,6 +221,7 @@ typedef struct TxnMemtableVersionOpRef
 			HostRow		f0;
 			TxnMemtableLockMode f1;
 		}			lock_row;
+		HostRow		take_out;
 	}			u;
 } TxnMemtableVersionOpRef;
 
@@ -360,65 +363,88 @@ extern TxnMemtableLockMode txn_memtable_version_Record_lock(const TxnMemtableVer
 extern TxnMemtableVersionOpRef txn_memtable_version_Record_op(const TxnMemtableVersionRecord *self);
 extern bool txn_memtable_version_speculate(const TxnMemtableIndexKeyedOps *keyed,
 										   const HostSharedGuard *guard, const HostDeltaHold *hold,
-										   TxnMemtableVersionHandle handle, uint32 token, HostError *error);
+										   TxnMemtableVersionHandle handle, uint32 token, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_version_show(const TxnMemtableIndexKeyedOps *keyed,
 									  const HostSharedGuard *guard, const HostDeltaHold *hold,
-									  TxnMemtableVersionHandle handle, uint32 combo, HostError *error);
+									  TxnMemtableVersionHandle handle, uint32 combo, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_version_held(const TxnMemtableVersionVersion *versions, size_t versions_len,
 									  TxnMemtableVersionHandle *result);
 extern TxnMemtableVersionVersion txn_memtable_version_Version_spilled(TxnMemtableVersionHandle handle,
 																	  StdVec *record);
-extern TxnMemtableVersionRecord txn_memtable_version_Version_record(const TxnMemtableVersionVersion *self);
-extern TxnMemtableVersionHint txn_memtable_version_Version_hint(const TxnMemtableVersionVersion *self);
-extern uint32 txn_memtable_version_Version_raw(const TxnMemtableVersionVersion *self);
-extern bool txn_memtable_version_Version_ender(const TxnMemtableVersionVersion *self, uint32 *result);
-extern void txn_memtable_version_Version_end(TxnMemtableVersionVersion *self, uint32 ender);
-extern void txn_memtable_version_Version_set_hint(TxnMemtableVersionVersion *self, TxnMemtableVersionHint hint);
-extern bool txn_memtable_version_Version_counted(const TxnMemtableVersionVersion *self);
-extern bool txn_memtable_version_Version_killed(const TxnMemtableVersionVersion *self);
+extern TxnMemtableVersionRecord txn_memtable_version_Version_record(const TxnMemtableVersionVersion *self)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
+extern TxnMemtableVersionHint txn_memtable_version_Version_hint(const TxnMemtableVersionVersion *self)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
+extern uint32 txn_memtable_version_Version_raw(const TxnMemtableVersionVersion *self)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
+extern bool txn_memtable_version_Version_ender(const TxnMemtableVersionVersion *self, uint32 *result)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
+extern void txn_memtable_version_Version_end(TxnMemtableVersionVersion *self, uint32 ender)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
+extern void txn_memtable_version_Version_set_hint(TxnMemtableVersionVersion *self, TxnMemtableVersionHint hint)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
+extern bool txn_memtable_version_Version_counted(const TxnMemtableVersionVersion *self)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
+extern bool txn_memtable_version_Version_killed(const TxnMemtableVersionVersion *self)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern TxnMemtableOp txn_memtable_version_OpRef_owned(const TxnMemtableVersionOpRef *self);
-extern void txn_memtable_version_Version_stored(const TxnMemtableVersionVersion *self, StdVec *result);
+extern void txn_memtable_version_Version_stored(const TxnMemtableVersionVersion *self, StdVec *result)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_version_carried(const TxnMemtableIndexKeyedOpen *open, const HostDeltaHold *hold,
 										 const uint64 *heads, size_t heads_len, uint64 entry, HostDeltaOwned *copy,
-										 HostError *error);
+										 HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_version_version(const TxnMemtableIndexKeyedOps *keyed,
 										 const HostSharedGuard *guard, const HostDeltaHold *hold,
 										 TxnMemtableVersionHandle handle, TxnMemtableVersionVersion *result,
-										 HostError *error);
+										 HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_version_head(const TxnMemtableIndexKeyedOps *keyed,
 									  const HostSharedGuard *guard, const HostDeltaHold *hold,
 									  TxnMemtableIndexNode node, bool *has_result, TxnMemtableVersionHandle *result,
-									  HostError *error);
+									  HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_version_chain(const TxnMemtableIndexKeyedOps *keyed,
 									   const HostSharedGuard *guard, const HostDeltaHold *hold,
-									   TxnMemtableIndexNode node, TxnMemtableVersionChain *result, HostError *error);
+									   TxnMemtableIndexNode node, TxnMemtableVersionChain *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_version_Chain_Iterator_next(TxnMemtableVersionChain *self, bool *has_result,
-													 TxnMemtableVersionVersion *result, HostError *error);
+													 TxnMemtableVersionVersion *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_version_push(TxnMemtableIndexKeyedOpen *open, const HostDeltaHold *hold, const uint8 *key,
 									  size_t key_len, const TxnMemtableVersionChange *change, bool counted,
 									  bool *has_fresh,
 									  HostDeltaOwned *fresh, StdVec *spare, StdVec *buffer,
-									  TxnMemtableVersionPushed *result, HostError *error);
+									  TxnMemtableVersionPushed *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_version_push_found(TxnMemtableIndexKeyedOpen *open, const HostDeltaHold *hold,
 											TxnMemtableIndexFound found, const uint8 *key, size_t key_len,
 											const TxnMemtableVersionChange *change, bool counted, bool *has_fresh,
 											HostDeltaOwned *fresh, StdVec *spare, StdVec *buffer,
-											TxnMemtableVersionPushed *result, HostError *error);
+											TxnMemtableVersionPushed *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_version_removed(const TxnMemtableIndexKeyedOpen *open, const HostDeltaHold *hold,
 										 TxnMemtableIndexNode node, const TxnMemtableVersionHandle *handles,
 										 size_t handles_len, bool *taken, size_t taken_len, StdVec *counted,
 										 bool *result_0,
-										 StdVec *result_1, uint64 *result_2, HostError *error);
+										 StdVec *result_1, uint64 *result_2, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 
 extern TxnMemtableVersionAddresses txn_memtable_version_PutRef_addresses(const TxnMemtableVersionPutRef *self);
 extern bool txn_memtable_version_Addresses_Iterator_next(TxnMemtableVersionAddresses *self,
 														 chunks_TupleU32Locator_t *result);
 extern TxnMemtableVersionValues txn_memtable_version_PutRef_values(const TxnMemtableVersionPutRef *self);
 extern bool txn_memtable_version_Values_Iterator_next(TxnMemtableVersionValues *self, uint32 *result);
-extern TxnMemtableVersionDeleter txn_memtable_version_Version_deleter(const TxnMemtableVersionVersion *self);
-extern bool txn_memtable_version_Version_token(const TxnMemtableVersionVersion *self, uint32 *result);
-extern void txn_memtable_version_Version_confirm(TxnMemtableVersionVersion *self);
-extern void txn_memtable_version_Version_kill(TxnMemtableVersionVersion *self);
+extern TxnMemtableVersionDeleter txn_memtable_version_Version_deleter(const TxnMemtableVersionVersion *self)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
+extern bool txn_memtable_version_Version_token(const TxnMemtableVersionVersion *self, uint32 *result)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
+extern void txn_memtable_version_Version_confirm(TxnMemtableVersionVersion *self)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
+extern void txn_memtable_version_Version_kill(TxnMemtableVersionVersion *self)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern void txn_memtable_version_Version_drop(TxnMemtableVersionVersion *self);
 extern void txn_memtable_version_versions_drop(StdVec *versions, size_t from);
 extern void txn_memtable_version_ended(StdVec *record, uint32 ender);

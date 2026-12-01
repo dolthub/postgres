@@ -18,6 +18,7 @@
 harness and regression runner (crates/harness/src/order.rs and crates/regress/src/order.rs), with tests of the COPY
 rule only this runner has."""
 
+import json
 import os
 import shutil
 import subprocess
@@ -344,6 +345,13 @@ class Exceptions(unittest.TestCase):
             self.assertFalse(same("limit", script, expected, out("BEGIN", [], *wrong, "COMMIT")), wrong)
         self.assertFalse(same("other", script, expected, received))
 
+    def test_listed_outputs_are_taken_whole(self):
+        query = ["SELECT * FROM (SELECT DISTINCT a FROM pdt) s WHERE a *= ROW(1.0)::t_rec;"]
+        none, one = [" a ", "---", "(0 rows)", ""], ["   a   ", "-------", " (1.0)", "(1 row)", ""]
+        self.assertTrue(excepted("subselect", query, none, one))
+        self.assertFalse(excepted("subselect", query, none, ["   a    ", "--------", " (1.00)", "(1 row)", ""]))
+        self.assertFalse(excepted("aggregates", query, none, one))
+
     def test_an_either_column_takes_any_listed_value(self):
         query = [results.EXCEPTIONS[[e[2][0] for e in results.EXCEPTIONS].index("either")][1]]
         expected = aligned([("i", "7.00", "t"), ("j", "6.00", "t")], ("query", "removed", "match"))
@@ -385,6 +393,112 @@ class Copies(unittest.TestCase):
         self.assertFalse(same("t", script, expected, expected[:3] + ["2", "3"]))
 
 
+def plan(query, lines, before=(), name="QUERY PLAN", after=()):
+    """Returns psql's output of a query that returns a plan's lines under a column name."""
+    width = max(len(name), *(len(line) + 1 for line in lines))
+    return [query, *before, f" {name:^{width - 1}}", "-" * (width + 1), *[f" {line}" for line in lines],
+            f"({len(lines)} {'row' if len(lines) == 1 else 'rows'})", *after, ""]
+
+
+# A function that runs the EXPLAIN it is given, as the regression tests' explain_filter does, and one that doesn't.
+FILTER = ["create function explain_filter(text) returns setof text language plpgsql as", "$$",
+          "declare ln text;", "begin", "    for ln in execute $1", "    loop", "        return next ln;",
+          "    end loop;", "end;", "$$;"]
+OTHER = ["create function explain_other(text) returns setof text language sql as", "$$ select $1 $$;"]
+
+
+class Plans(unittest.TestCase):
+    """EXPLAIN's plans, which the fork's planner chooses by costing its own storage."""
+
+    QUERY = "explain (costs off) select * from t where a = 1;"
+    BITMAP = ["Bitmap Heap Scan on t", "  Recheck Cond: (a = 1)", "  ->  Bitmap Index Scan on t_a",
+              "        Index Cond: (a = 1)"]
+    INDEX = ["Index Scan using t_a on t", "  Index Cond: (a = 1)"]
+
+    def judged(self, query, expected, received, functions=()):
+        """Returns whether a script of functions and a query passes with outputs of the query, each a plan's lines or
+        a whole output."""
+        output = lambda lines: lines if lines and lines[0] == query else plan(query, lines)
+        return same("t", [*functions, query], [*functions, *output(expected)], [*functions, *output(received)])
+
+    def test_another_plan_passes(self):
+        self.assertTrue(self.judged(self.QUERY, self.BITMAP, self.INDEX))
+        self.assertTrue(self.judged("explain select * from t where a = 1;",
+                                    ["Seq Scan on t  (cost=0.00..1.01 rows=1 width=4)"],
+                                    ["Index Scan using t_a on t  (cost=0.12..8.14 rows=1 width=4)"]))
+
+    def test_planned_workers_are_a_choice(self):
+        gather = lambda workers: ["Gather", f"  Workers Planned: {workers}", "  ->  Parallel Seq Scan on t"]
+        self.assertTrue(self.judged(self.QUERY, gather(2), gather(1)))
+
+    def test_the_same_choices_must_match(self):
+        self.assertFalse(self.judged(self.QUERY, self.INDEX, ["Index Scan using t_a on t", "  Index Cond: (a = 2)"]))
+        query = "explain (analyze, costs off) select * from t where a > 1;"
+        scan = lambda removed: ["Seq Scan on t (actual rows=1.00 loops=1)", "  Filter: (a > 1)",
+                                f"  Rows Removed by Filter: {removed}"]
+        self.assertFalse(self.judged(query, scan(1), scan(2)))
+
+    def test_the_first_node_returns_the_same_rows(self):
+        query = "explain (analyze, costs off) select * from t where a = 1;"
+        seq = lambda rows: [f"Seq Scan on t (actual rows={rows}.00 loops=1)", "  Filter: (a = 1)"]
+        index = lambda rows: [f"Index Scan using t_a on t (actual rows={rows}.00 loops=1)", "  Index Cond: (a = 1)"]
+        self.assertTrue(self.judged(query, seq(1), index(1)))
+        self.assertFalse(self.judged(query, seq(1), index(2)))
+
+    def test_the_lines_around_a_plan_must_match(self):
+        self.assertFalse(self.judged(self.QUERY, plan(self.QUERY, self.BITMAP, ["NOTICE:  n"]),
+                                     plan(self.QUERY, self.INDEX, ["NOTICE:  m"])))
+        self.assertFalse(self.judged(self.QUERY, self.BITMAP, plan(self.QUERY, self.INDEX, name="plan")))
+        self.assertFalse(self.judged(self.QUERY, self.BITMAP, plan(self.QUERY, self.INDEX, after=["ERROR:  e"])))
+        self.assertFalse(self.judged(self.QUERY, self.BITMAP, [self.QUERY, 'ERROR:  relation "t" does not exist', ""]))
+
+    def test_every_other_output_of_the_unit_compares_whole(self):
+        query = "select a from t; " + self.QUERY
+        rows = lambda value: [" a ", "---", f" {value}", "(1 row)", ""]
+        self.assertTrue(self.judged(query, plan(query, self.BITMAP, rows(1)), plan(query, self.INDEX, rows(1))))
+        self.assertFalse(self.judged(query, plan(query, self.BITMAP, rows(1)), plan(query, self.INDEX, rows(2))))
+        self.assertFalse(self.judged(query, plan(query, self.BITMAP, rows(1)), plan(query, self.BITMAP, rows(2))))
+
+    def test_the_plan_is_the_units_last_statement(self):
+        script = ["create function f(int) returns int as :'regresslib', 'f' language c;", self.QUERY]
+        expected, received = plan(self.QUERY, self.BITMAP), plan(self.QUERY, self.INDEX)
+        self.assertTrue(same("t", script, [script[0], *expected], [script[0], *received]))
+
+    def test_only_text_plans_are_set_aside(self):
+        query = "explain (costs off, format yaml) select * from t where a = 1;"
+        self.assertFalse(self.judged(query, ["- Plan: ", '    Node Type: "Seq Scan"'],
+                                     ["- Plan: ", '    Node Type: "Index Scan"']))
+
+    def test_functions_the_script_creates_to_explain_return_plans(self):
+        query = "select explain_filter('explain (costs off) select * from t where a = 1');"
+        self.assertTrue(self.judged(query, self.BITMAP, self.INDEX, FILTER))
+        self.assertFalse(self.judged(query, self.BITMAP, self.INDEX))
+        xml = "select explain_filter('explain (costs off, format xml) select * from t where a = 1');"
+        self.assertFalse(self.judged(xml, self.BITMAP, self.INDEX, FILTER))
+        query = "select explain_filter('select * from t where a = 1');"
+        self.assertFalse(self.judged(query, self.BITMAP, self.INDEX, FILTER))
+        query = "select explain_other('explain (costs off) select * from t where a = 1');"
+        self.assertFalse(self.judged(query, self.BITMAP, self.INDEX, OTHER))
+
+    def test_only_plan_nodes_are_plans(self):
+        query = "select get_query_id('select 1');"
+        function = ["create function get_query_id(text) returns bigint language plpgsql as",
+                    "$$ begin execute 'explain (verbose, format text) ' || $1; return 1; end $$;"]
+        self.assertFalse(self.judged(query, ["123"], ["456"], function))
+        query = "select explain_ok('select 1');"
+        function = ["create function explain_ok(text) returns boolean language plpgsql as",
+                    "$$ begin execute 'explain (costs off) ' || $1; return true; end $$;"]
+        self.assertFalse(self.judged(query, ["t"], ["f"], function))
+        self.assertFalse(self.judged(self.QUERY, ["Seq Scan on t"], ["Scan on t"]))
+        self.assertTrue(self.judged(self.QUERY, ["Finalize HashAggregate", "  ->  Parallel Seq Scan on t"],
+                                    ["Custom Scan (pg_x) on t"]))
+
+    def test_rows_still_compare_strictly(self):
+        query = "select a from t order by a;"
+        self.assertFalse(same("t", [query], [query, *render([("1",), ("2",)], ("a",))],
+                              [query, *render([("1",), ("3",)], ("a",))]))
+
+
 class Recordings(unittest.TestCase):
     """record.py's reorders, which only put a table's rows in the fork's order; the cases that record need a stock
     Postgres's bindir and its regression library's dlpath in PGFORK_RECORD_BINDIR and PGFORK_RECORD_DLPATH."""
@@ -394,14 +508,18 @@ class Recordings(unittest.TestCase):
         lines = record.changed(script, [{"before": "SELECT * FROM t;", "occurrence": 2, "table": "t", "order": "a"}])
         self.assertEqual(lines.split("\n"), script.split("\n")[:2] + "\n".join(record.reorder("t", "a")).split("\n")
                          + script.split("\n")[2:])
+        with self.assertRaises(SystemExit):
+            record.changed(script, [{"before": "SELECT * FROM t;", "occurrence": 2, "table": "t", "order": "a"},
+                                    {"before": "SELECT * FROM t;", "table": "t", "order": "a"}])
         for step in [{"before": "SELECT * FROM t;", "table": "t", "order": "a", "sql": "DELETE FROM u;"},
                      {"before": "SELECT * FROM t;", "table": "t"}, {"before": "SELECT * FROM u;", "table": "t",
                                                                     "order": "a"}]:
             with self.assertRaises(SystemExit):
                 record.changed(script, [step])
 
-    def recorded(self, order):
-        """Records a two-line test whose reorder of t uses an order, returning whether the recording was kept."""
+    def recorded(self, order, last="SELECT * FROM t;"):
+        """Records a test whose reorders of t, before its last line, use an order or each of a list of them, returning
+        whether the recording was kept."""
         bindir, dlpath = os.environ.get("PGFORK_RECORD_BINDIR"), os.environ.get("PGFORK_RECORD_DLPATH")
         if not bindir:
             self.skipTest("no stock Postgres to record with")
@@ -411,7 +529,7 @@ class Recordings(unittest.TestCase):
                 os.makedirs(os.path.join(regress, part))
             sql = ["CREATE TABLE t (a int); CREATE TABLE u (a int); CREATE SEQUENCE s;",
                    "CREATE FUNCTION f(int) RETURNS int LANGUAGE sql AS 'INSERT INTO u VALUES (1) RETURNING $1';",
-                   "INSERT INTO t VALUES (1), (2), (3);", "SELECT * FROM t;"]
+                   "INSERT INTO t VALUES (1), (2), (3);", "CREATE UNIQUE INDEX ON t (a);", last]
             with open(os.path.join(regress, "sql", "probe.sql"), "w", encoding="utf-8") as f:
                 f.write("\n".join(sql) + "\n")
             shutil.copy(os.path.join(regress, "sql", "probe.sql"), os.path.join(regress, "expected", "probe.out"))
@@ -421,7 +539,8 @@ class Recordings(unittest.TestCase):
             os.makedirs(os.path.join(work, "pgfork", "alternatives"))
             shutil.copy(record.__file__, script)
             with open(os.path.join(work, "pgfork", "alternatives", "probe.json"), "w", encoding="utf-8") as f:
-                f.write(f'[{{"before": "SELECT * FROM t;", "table": "t", "order": "{order}"}}]')
+                f.write(json.dumps([{"before": last, "table": "t", "order": each}
+                                    for each in (order if isinstance(order, list) else [order])]))
             done = subprocess.run([sys.executable, script, regress, bindir, dlpath or work, "probe"],
                                   capture_output=True, text=True, check=False)
             return done.returncode == 0 and os.path.exists(os.path.join(work, "pgfork", "alternatives", "probe_1.out"))
@@ -439,6 +558,18 @@ class Recordings(unittest.TestCase):
         self.assertTrue(self.recorded("array_position(ARRAY['(3)', '(1)'], record_rows::text)"))
         self.assertFalse(self.recorded("array_position(ARRAY['(3)'], record_rows::text)"))
         self.assertFalse(self.recorded("a / 10"))
+
+    def test_a_reorder_that_fails_is_refused(self):
+        self.assertFalse(self.recorded("1 / (a - 2)"))
+
+    def test_two_reorders_before_one_line_are_kept(self):
+        self.assertTrue(self.recorded(["a DESC", "a"]))
+        self.assertFalse(self.recorded(["1 / (a - 2)", "a"]))
+
+    def test_an_error_the_order_chooses_is_kept(self):
+        self.assertTrue(self.recorded("a DESC", "UPDATE t SET a = a + 1;"))
+        self.assertTrue(self.recorded("a", "UPDATE t SET a = a + 1;"))
+
 
 if __name__ == "__main__":
     unittest.main()

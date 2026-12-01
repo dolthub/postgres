@@ -1,0 +1,9 @@
+error[E0499]: cannot borrow `*io` as mutable more than once at a time
+  --> tests/ui/io_door_under_a_lock.rs:23:30
+   |
+22 |     let guard = lock.lock(io);
+   |                           -- first mutable borrow occurs here
+23 |     chunks::file::write_file(io, std::path::Path::new("file"), b"bytes").unwrap();
+   |                              ^^ second mutable borrow occurs here
+24 |     drop(guard);
+   |          ----- first borrow later used here

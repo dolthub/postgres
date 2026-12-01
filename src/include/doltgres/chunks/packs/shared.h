@@ -42,7 +42,8 @@
 
 /*
  * The pack record's atomics: Generation, Reserved, Rotations, Repository,
- * Marked, Own, and Differs.
+ * Marked, Own, Differs, and FallsBack, set while this server reads the
+ * previous manifest generation its start opened (bugs row 556).
  */
 #define CHUNKS_PACKS_SHARED_GENERATION_INDEX 0
 #define CHUNKS_PACKS_SHARED_RESERVED_INDEX 1
@@ -51,6 +52,7 @@
 #define CHUNKS_PACKS_SHARED_MARKED_INDEX 4
 #define CHUNKS_PACKS_SHARED_OWN_INDEX 5
 #define CHUNKS_PACKS_SHARED_DIFFERS_INDEX 6
+#define CHUNKS_PACKS_SHARED_FALLS_BACK_INDEX 7
 
 /* CHUNKS_PACKS_SHARED_SNAPSHOT_BLOB is the place among the record's blobs of the snapshot's. */
 #define CHUNKS_PACKS_SHARED_SNAPSHOT_BLOB 0
@@ -122,7 +124,7 @@ extern bool chunks_packs_shared_Snapshot_Debug_fmt(const void *value, StdFormatt
 extern bool chunks_packs_shared_Snapshot_PartialEq_eq(const ChunksPacksSharedSnapshot *self,
 													  const ChunksPacksSharedSnapshot *other);
 extern HostError chunks_packs_shared_raised(ChunksErrorError *error);
-extern bool chunks_packs_shared_even_manifests(HostIoIo *io, ChunksErrorError *error);
+extern bool chunks_packs_shared_even_manifests(HostIoIo *io, StdVec *uneven, ChunksErrorError *error);
 extern bool chunks_packs_shared_marked(HostIoIo *io, bool *result, ChunksErrorError *error);
 
 /*

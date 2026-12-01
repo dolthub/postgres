@@ -1,0 +1,15 @@
+error[E0308]: mismatched types
+  --> tests/ui/short_lender_reaches_the_stop_door.rs:23:23
+   |
+23 |     let _ = stop.wait(&mut state);
+   |                  ---- ^^^^^^^^^^ expected `&mut Waiting<'_, _, CanWait<'_>>`, found `&mut Waiting<'_, u32>`
+   |                  |
+   |                  arguments to this method are incorrect
+   |
+   = note: expected mutable reference `&mut Waiting<'_, _, CanWait<'_>>`
+              found mutable reference `&mut Waiting<'_, u32, NoWait>`
+note: method defined here
+  --> src/stop.rs
+   |
+   |     pub fn wait<T: Send + 'static>(&self, waiting: &mut Waiting<'_, T, CanWait<'_>>) -> Result<()> {
+   |            ^^^^

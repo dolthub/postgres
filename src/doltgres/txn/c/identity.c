@@ -521,6 +521,7 @@ txn_identity_found_dropped(void *captures)
 /* txn_identity_found_read is found's read: the key's versions in the memtable, then in its spills (bugs row 291). */
 static bool
 txn_identity_found_read(void *captures, uint64 *listed, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_identity_found_frame_t *frame = captures;
 
@@ -544,6 +545,7 @@ txn_identity_found_read(void *captures, uint64 *listed, HostError *error)
  */
 static void
 txn_identity_found_body(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_identity_found_frame_t *frame = frame_;
 	ChunksErrorError storage;
@@ -647,6 +649,7 @@ static bool
 txn_identity_found(HostIoIo *io, const HostDeltaHold *hold, const RepoRepo *repo, const HostSharedReader *reading,
 				   HostSharedRecord deltas, const uint8 *key, size_t key_len, TxnIdentityFound *result,
 				   HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_identity_found_frame_t frame = {.io = io, .hold = hold, .repo = repo, .reading = reading, .deltas = deltas,
 	.key = key, .key_len = key_len, .result = result, .error = error};
@@ -693,6 +696,8 @@ txn_identity_looked_up_body(void *frame_)
 		if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 			return;
 		frame->hold_live = true;
+		host_delta_Hold_keep(&frame->hold);
+		host_delta_Hold_held(&frame->hold);
 		if (!txn_identity_found(frame->io, &frame->hold, frame->database.f0, frame->database.f1,
 								host_shared_Held_record(&frame->deltas), frame->key, frame->key_len, &read,
 								frame->error))
@@ -726,7 +731,10 @@ txn_identity_looked_up_pad(void *frame_)
 	txn_identity_looked_up_frame_t *frame = frame_;
 
 	if (frame->hold_live)
+	{
+		host_delta_Hold_held(&frame->hold);
 		host_delta_Hold_drop(&frame->hold);
+	}
 	if (frame->deltas_live)
 		host_shared_Held_drop(&frame->deltas);
 	frame->hold_live = frame->deltas_live = false;
@@ -874,6 +882,7 @@ typedef struct txn_identity_changed_closure_4_frame_t
  */
 static void
 txn_identity_changed_closure_4_body(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_identity_changed_closure_4_frame_t *frame = frame_;
 	txn_identity_changed_frame_t *changed = frame->changed;
@@ -933,6 +942,7 @@ txn_identity_changed_closure_4_pad(void *frame_)
 static bool
 txn_identity_changed_closure_4(void *captures, HostIoIo *io, TxnMemtableTablePreparedBranchDeltas *prepared,
 							   HostIoStriping striping, bool *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_identity_changed_closure_4_frame_t frame = {.changed = captures, .io = io, .prepared = prepared,
 	.striping = striping, .result = result, .error = error};
@@ -1116,6 +1126,7 @@ typedef struct txn_identity_derived_frame_t
 static bool
 txn_identity_derived_probe(txn_identity_derived_frame_t *frame, TxnIdentityFound *found, bool *has_derivation,
 						   uint64 *derivation)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostSharedRecord deltas = host_shared_Held_record(&frame->deltas);
 	uint64		candidate;
@@ -1188,6 +1199,8 @@ txn_identity_derived_body(void *frame_)
 		if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 			return;
 		frame->hold_live = true;
+		host_delta_Hold_keep(&frame->hold);
+		host_delta_Hold_held(&frame->hold);
 		if (!txn_identity_derived_probe(frame, &found, &has_derivation, &derivation))
 			return;
 		if (!has_derivation && found.tag == TXN_IDENTITY_FOUND_VALUE)
@@ -1252,7 +1265,10 @@ txn_identity_derived_pad(void *frame_)
 	if (frame->key_live)
 		std_vec_free_Checked(&frame->key, TXN_IDENTITY_BYTES);
 	if (frame->hold_live)
+	{
+		host_delta_Hold_held(&frame->hold);
 		host_delta_Hold_drop(&frame->hold);
+	}
 	if (frame->deltas_live)
 		host_shared_Held_drop(&frame->deltas);
 	if (frame->keyed_live && frame->keyed_drop != NULL)
@@ -1375,6 +1391,7 @@ typedef struct txn_identity_folded_closure_0_captures_t
 static bool
 txn_identity_folded_key(HostIoIo *io, HostLsn point, const uint8 *key, size_t key_len, StdVec *versions, size_t *at,
 						StdVec *pairs, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	for (; *at < versions->len; (*at)++)
 	{
@@ -1419,6 +1436,7 @@ txn_identity_folded_key(HostIoIo *io, HostLsn point, const uint8 *key, size_t ke
  */
 static bool
 txn_identity_spilled_ordered(HostIoIo *io, StdVec *versions, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	StdVec		ordered;
 
@@ -1473,6 +1491,7 @@ txn_identity_folded_closure_0_dropped(void *captures)
 /* txn_identity_folded_closure_0_read reads the key's memtable versions, then its spills'. */
 static bool
 txn_identity_folded_closure_0_read(void *captures, uint64 *listed, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_identity_folded_closure_0_frame_t *frame = captures;
 
@@ -1499,6 +1518,8 @@ txn_identity_folded_closure_0_body(void *frame_)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	if (!txn_spill_taken(&TXN_SPILL_IDENTITY_HOME_OPS, frame->io, walk->deltas, txn_identity_folded_closure_0_read,
 						 txn_identity_folded_closure_0_dropped, frame, frame->error) ||
 		!txn_spill_ordered(frame->io, &frame->versions, &frame->spilled, frame->error))
@@ -1527,7 +1548,10 @@ txn_identity_folded_closure_0_pad(void *frame_)
 	if (frame->versions_live)
 		txn_memtable_version_versions_drop(&frame->versions, frame->at);
 	if (frame->hold_live)
+	{
+		host_delta_Hold_held(&frame->hold);
 		host_delta_Hold_drop(&frame->hold);
+	}
 	frame->spilled_live = frame->versions_live = frame->hold_live = false;
 }
 
@@ -1623,6 +1647,8 @@ txn_identity_folded_body(void *frame_)
 		if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 			return;
 		frame->hold_live = true;
+		host_delta_Hold_keep(&frame->hold);
+		host_delta_Hold_held(&frame->hold);
 		if (!txn_spill_next(&TXN_SPILL_IDENTITY_HOME_OPS, frame->io, &frame->hold, walk.deltas,
 							TXN_RUNS_KIND_SPILLED_IDENTITY, frame->has_after, frame->after.ptr, frame->after.len,
 							TXN_MEMTABLE_TABLE_DIRECTION_FORWARD, NULL, &some, &frame->next, frame->error))
@@ -1666,7 +1692,10 @@ txn_identity_folded_pad(void *frame_)
 	if (frame->has_after)
 		std_vec_free_Checked(&frame->after, TXN_IDENTITY_BYTES);
 	if (frame->hold_live)
+	{
+		host_delta_Hold_held(&frame->hold);
 		host_delta_Hold_drop(&frame->hold);
+	}
 	if (frame->walked_live)
 		std_vec_drop_Checked(&frame->walked, TXN_IDENTITY_VEC, txn_identity_bytes_drop);
 	if (frame->pairs_live)
@@ -1752,6 +1781,8 @@ txn_identity_dropped_closure_0_body(void *frame_)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	std_vec_new(&frame->applied, TXN_IDENTITY_HANDLE);
 	frame->applied_live = true;
 	if (!txn_memtable_branch_identity_versions(frame->io, &frame->hold, walk->deltas, frame->key, frame->key_len,
@@ -1802,7 +1833,10 @@ txn_identity_dropped_closure_0_pad(void *frame_)
 	if (frame->applied_live)
 		std_vec_free_Checked(&frame->applied, TXN_IDENTITY_HANDLE);
 	if (frame->hold_live)
+	{
+		host_delta_Hold_held(&frame->hold);
 		host_delta_Hold_drop(&frame->hold);
+	}
 	frame->versions_live = frame->applied_live = frame->hold_live = false;
 }
 
@@ -1937,6 +1971,7 @@ typedef struct txn_identity_redo_closure_0_captures_t
 static bool
 txn_identity_redo_closure_0(void *captures, HostIoIo *io, TxnMemtableTablePreparedBranchDeltas *prepared,
 							TxnMemtableVersionHandle *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_identity_redo_closure_0_captures_t *inside = captures;
 
@@ -2433,9 +2468,11 @@ txn_identity_tests_versions(HostIoIo *io, uint32 repository, const StdVec *key)
 	size_t		count;
 	HostError	error;
 
-	txn_identity_tests_ok(txn_memtable_branch_deltas(io, repository, HOST_PG_DEFAULT, &deltas, &error) &&
-						  host_delta_hold(io, &hold, &error) &&
-						  txn_memtable_branch_identity_versions(io, &hold, host_shared_Held_record(&deltas), key->ptr,
+	txn_identity_tests_ok(txn_memtable_branch_deltas(io, repository, HOST_PG_DEFAULT, &deltas, &error), &error,
+						  __LINE__);
+	if (!host_delta_hold(io, &hold, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 0, TXN_IDENTITY_TESTS_UNWRAP, &error, host_Error_Debug_fmt);
+	txn_identity_tests_ok(txn_memtable_branch_identity_versions(io, &hold, host_shared_Held_record(&deltas), key->ptr,
 																key->len, &versions, &error), &error, __LINE__);
 	count = versions.len;
 	for (size_t k = 0; k < versions.len; k++)
@@ -2519,7 +2556,7 @@ test_txn_identity_tests_an_aborted_transactions_pairs_go_at_the_take_back(void)
 	repository = txn_identity_tests_repository(io, 9471);
 	id = txn_identity_tests_table(io, repository, "t", 16384);
 	simc_end(false);
-	txn_identity_tests_ok(txn_written_aborted(io, 0, &error), &error, __LINE__);
+	txn_identity_tests_ok(txn_written_aborted(io, &error), &error, __LINE__);
 	STD_ASSERT_MSG(__LINE__, 9, txn_identity_tests_pairs_gone(io, repository, 16384, id),
 				   "an aborted transaction's pairs went at its abort");
 	txn_identity_by_id(TXN_IDENTITY_KIND_RELATION, id, &by_id);
@@ -2829,7 +2866,7 @@ test_txn_identity_tests_a_saves_fold_keeps_its_committed_pairs_and_leaves_runnin
 	STD_ASSERT_MSG(__LINE__, 9, pairs.len == 2, "pairs.len() == 2");
 	txn_identity_tests_pairs_drop(&pairs);
 	simc_end(false);
-	txn_identity_tests_ok(txn_written_aborted(io, 0, &error), &error, __LINE__);
+	txn_identity_tests_ok(txn_written_aborted(io, &error), &error, __LINE__);
 	txn_identity_tests_dropped(io, repository, __LINE__);
 	STD_ASSERT_MSG(__LINE__, 9, txn_identity_tests_pairs_read(io, repository, 16384, id),
 				   "the folded pairs read from the tree alone");

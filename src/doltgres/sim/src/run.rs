@@ -678,7 +678,7 @@ mod tests {
     }
 
     impl Pool for Counter {
-        const NAME: &'static str = "counter";
+        const HINT: &'static str = "A test pool holds a fixed count of records.";
 
         fn count(_: &Limits) -> usize {
             1024

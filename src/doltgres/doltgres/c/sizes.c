@@ -26,6 +26,7 @@
 
 #include "doltgres/doltgres/sizes.h"
 #include "doltgres/std/num.h"
+#include "doltgres/txn/vacuum.h"
 #ifdef DOLTGRES_TEST_DOLTGRES
 #include "doltgres/std/test.h"
 #endif
@@ -36,13 +37,14 @@
  * doltgres_sizes_blocks returns a table's block count from its tree's
  * totals, its tuple id counter, and a page's usable bytes: the larger of its
  * heap pages, its rows packed uniformly at their mean heap bytes, and the
- * blocks its rows' ctids name, the counter's block plus one; a table whose
- * counter names no row has none. A mean below one byte counts as one.
+ * blocks the tuple ids it handed out name, the counter's block counted only
+ * once one of its tuple ids was, as heap extends a relation only for a row
+ * (bugs row 590). A mean below one byte counts as one.
  */
 uint64
 doltgres_sizes_blocks(const TxnBaseSizes *totals, uint64 counter, uint64 usable)
 {
-	uint64		named = counter > 1 ? (counter >> 16) + 1 : 0;
+	uint64		named = txn_vacuum_counted(counter);
 	uint64		per_page;
 
 	if (totals->rows == 0)
@@ -119,7 +121,7 @@ test_doltgres_sizes_tests_a_tables_blocks_are_its_rows_packed_and_at_least_its_c
 	sizes = doltgres_sizes_tests_sized(292, 292 * 28);
 	STD_ASSERT_EQ_U64(69, 9, doltgres_sizes_blocks(&sizes, 1 << 16 | 1, usable), 2);
 	sizes = doltgres_sizes_tests_sized(10, 10 * 28);
-	STD_ASSERT_EQ_U64(70, 9, doltgres_sizes_blocks(&sizes, 5 << 16 | 1, usable), 6);
+	STD_ASSERT_EQ_U64(70, 9, doltgres_sizes_blocks(&sizes, 5 << 16 | 1, usable), 5);
 	sizes = doltgres_sizes_tests_sized(5000, 5000 * 44);
 	STD_ASSERT_EQ_U64(71, 9, doltgres_sizes_blocks(&sizes, 1, usable / 2), 55);
 	sizes = doltgres_sizes_tests_sized(1, 0);

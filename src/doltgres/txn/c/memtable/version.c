@@ -89,6 +89,7 @@
 #define TXN_MEMTABLE_VERSION_REMOVE_TAG 5
 #define TXN_MEMTABLE_VERSION_ROW_TAG 8
 #define TXN_MEMTABLE_VERSION_NAMED_TAG 13
+#define TXN_MEMTABLE_VERSION_TAKE_OUT_TAG 14
 #define TXN_MEMTABLE_VERSION_ROW_LOCK_TAG 15
 #define TXN_MEMTABLE_VERSION_LOCK_TAG 19
 
@@ -271,6 +272,10 @@ txn_memtable_version_fields(const TxnMemtableOp *op)
 			fields.tag = (uint8) (TXN_MEMTABLE_VERSION_ROW_LOCK_TAG + (uint8) op->u.lock_row.f1);
 			fields.has_row = true;
 			fields.row = op->u.lock_row.f0;
+			break;
+		case TXN_MEMTABLE_OP_TAKE_OUT:
+			fields.tag = TXN_MEMTABLE_VERSION_TAKE_OUT_TAG;
+			fields.tuple = op->u.take_out;
 			break;
 	}
 	return fields;
@@ -654,6 +659,10 @@ txn_memtable_version_Record_op(const TxnMemtableVersionRecord *self)
 			op.tag = tuple.f0 == 0 ? TXN_MEMTABLE_VERSION_OP_REF_DELETE : TXN_MEMTABLE_VERSION_OP_REF_EMPTIED;
 			op.u.emptied = tuple;
 			break;
+		case TXN_MEMTABLE_VERSION_TAKE_OUT_TAG:
+			op.tag = TXN_MEMTABLE_VERSION_OP_REF_TAKE_OUT;
+			op.u.take_out = tuple;
+			break;
 		case TXN_MEMTABLE_VERSION_NAMED_TAG:
 			op.tag = TXN_MEMTABLE_VERSION_OP_REF_NAMED;
 			op.u.named.f0 = tuple;
@@ -847,6 +856,10 @@ txn_memtable_version_fields_ref(const TxnMemtableVersionOpRef *op)
 			fields.has_row = true;
 			fields.row = op->u.lock_row.f0;
 			break;
+		case TXN_MEMTABLE_VERSION_OP_REF_TAKE_OUT:
+			fields.tag = TXN_MEMTABLE_VERSION_TAKE_OUT_TAG;
+			fields.tuple = op->u.take_out;
+			break;
 	}
 	return fields;
 }
@@ -913,9 +926,11 @@ txn_memtable_version_corrupt(void)
  * txn_memtable_version_stored reads a version's record from stored bytes, a
  * run's, refusing as data corruption every record encode doesn't write: first
  * what can't be read, a record shorter than its header, a tag no op has, a
- * value shorter than the row its op names, and a length its flags, value
- * length, and counts don't give; then any difference from the record its
- * fields encode again, with a run's ENDER and its xid added before the compare.
+ * take-out with a writer, a top, or a value (PLAN's take-out versions), a
+ * value shorter than the row its op names, and a length its
+ * flags, value length, and counts don't give; then any difference from the
+ * record its fields encode again, with a run's ENDER and its xid added before
+ * the compare.
  */
 bool
 txn_memtable_version_stored(const uint8 *bytes, size_t bytes_len, TxnMemtableVersionRecord *result,
@@ -938,7 +953,9 @@ txn_memtable_version_stored(const uint8 *bytes, size_t bytes_len, TxnMemtableVer
 	value = std_u32_from_le_bytes(bytes + 20);
 	rowed = (tag >= TXN_MEMTABLE_VERSION_ROW_TAG + 1 && tag < TXN_MEMTABLE_VERSION_NAMED_TAG) ||
 		(tag >= TXN_MEMTABLE_VERSION_ROW_LOCK_TAG && tag < TXN_MEMTABLE_VERSION_LOCK_TAG);
-	if ((tag >= TXN_MEMTABLE_VERSION_NAMED_TAG + 1 && tag < TXN_MEMTABLE_VERSION_ROW_LOCK_TAG) ||
+	if ((tag == TXN_MEMTABLE_VERSION_TAKE_OUT_TAG &&
+		 (txn_memtable_version_word8(bytes, 0) != TXN_MEMTABLE_VERSION_NO_TRANSACTION.xid ||
+		  (flags & TXN_MEMTABLE_VERSION_TOP) != 0 || value != 0)) ||
 		(rowed && value < TXN_MEMTABLE_VERSION_ROW))
 	{
 		*error = txn_memtable_version_corrupt();
@@ -1112,6 +1129,10 @@ txn_memtable_version_owned_body(void *frame_)
 			op->u.lock_row.f0 = self->u.lock_row.f0;
 			op->u.lock_row.f1 = self->u.lock_row.f1;
 			break;
+		case TXN_MEMTABLE_VERSION_OP_REF_TAKE_OUT:
+			op->tag = TXN_MEMTABLE_OP_TAKE_OUT;
+			op->u.take_out = self->u.take_out;
+			break;
 	}
 	frame->live = 0;
 }
@@ -1162,6 +1183,7 @@ static void *txn_memtable_version_tests_raced_captures;
  */
 static void
 txn_memtable_version_updated(const HostDeltaWord *word, uint64 keep, uint64 set)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	uint64		current = host_delta_Word_load(word);
 
@@ -1229,6 +1251,7 @@ txn_memtable_version_Version_record(const TxnMemtableVersionVersion *self)
 /* txn_memtable_version_Version_word loads the version's hint word, zero for a spilled version. */
 static uint64
 txn_memtable_version_Version_word(const TxnMemtableVersionVersion *self)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	return self->has_hint ? host_delta_Word_load(&self->hint) : 0;
 }
@@ -1236,6 +1259,7 @@ txn_memtable_version_Version_word(const TxnMemtableVersionVersion *self)
 /* txn_memtable_version_Version_update changes the version's hint word, which a spilled version has none of. */
 static void
 txn_memtable_version_Version_update(const TxnMemtableVersionVersion *self, uint64 keep, uint64 set)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	if (self->has_hint)
 		txn_memtable_version_updated(&self->hint, keep, set);
@@ -1444,6 +1468,7 @@ txn_memtable_version_linked(uint32 offset, uint64 older)
 /* txn_memtable_version_recorded returns the length of the record at an offset of a page, from its header. */
 static bool
 txn_memtable_version_recorded(const HostDeltaPageRef *page, uint64 offset, uint64 *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostDeltaLent header;
 	StdBytes	bytes;
@@ -1481,6 +1506,7 @@ static bool
 txn_memtable_version_line(const TxnMemtableIndexKeyedOps *keyed, const HostSharedGuard *guard,
 						  const HostDeltaHold *hold, TxnMemtableVersionHandle handle, HostDeltaPageRef *page,
 						  uint64 *word, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostDeltaListListView list = host_delta_list_Guard_list(guard, keyed->closes.shape, TXN_MEMTABLE_INDEX_PAGES);
 	uint64		named;
@@ -1777,10 +1803,7 @@ txn_memtable_version_push_found(TxnMemtableIndexKeyedOpen *open, const HostDelta
 	return true;
 }
 
-/*
- * txn_memtable_version_removed_frame_t is removed's state across its pad:
- * the pages' list entries it took versions from, while live.
- */
+/* txn_memtable_version_removed_frame_t is removed's state: its arguments, its results, and whether it finished. */
 typedef struct txn_memtable_version_removed_frame_t
 {
 	const TxnMemtableIndexKeyedOpen *open;
@@ -1791,8 +1814,6 @@ typedef struct txn_memtable_version_removed_frame_t
 	bool	   *taken;
 	size_t		taken_len;
 	StdVec	   *counted;
-	StdVec		touched;
-	bool		touched_live;
 	bool	   *result_0;
 	StdVec	   *result_1;
 	uint64	   *result_2;
@@ -1805,6 +1826,7 @@ static bool
 txn_memtable_version_removed_closure_0(const txn_memtable_version_removed_frame_t *frame,
 									   TxnMemtableVersionHandle handle, HostDeltaPageRef *page, uint64 *word,
 									   HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	return txn_memtable_version_line(frame->open->keyed, frame->open->open.guard, frame->hold, handle, page, word,
 									 error);
@@ -1818,6 +1840,7 @@ txn_memtable_version_removed_closure_0(const txn_memtable_version_removed_frame_
 static bool
 txn_memtable_version_removed_counted(txn_memtable_version_removed_frame_t *frame, const HostDeltaPageRef *page,
 									 uint64 word, uint64 offset, uint64 bytes)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostDeltaWord hint;
 	HostDeltaLent lent;
@@ -1826,6 +1849,8 @@ txn_memtable_version_removed_counted(txn_memtable_version_removed_frame_t *frame
 	TxnMemtableVersionWriter writer;
 	uint64		top;
 
+	if (frame->counted == NULL)
+		return true;
 	if (!host_delta_PageRef_word(page, word + 1, &hint, frame->error))
 		return false;
 	if ((host_delta_Word_load(&hint) & TXN_MEMTABLE_VERSION_COUNTED) == 0)
@@ -1853,6 +1878,7 @@ txn_memtable_version_removed_counted(txn_memtable_version_removed_frame_t *frame
  */
 static void
 txn_memtable_version_removed_body(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_version_removed_frame_t *frame = frame_;
 	const TxnMemtableIndexKeyedOpen *open = frame->open;
@@ -1863,9 +1889,8 @@ txn_memtable_version_removed_body(void *frame_)
 	bool		has;
 	bool		kept = false;
 	uint64		removed = 0;
+	size_t		first = frame->result_1->len;
 
-	std_vec_new(&frame->touched, sizeof(uint64), _Alignof(uint64));
-	frame->touched_live = true;
 	if (!txn_memtable_index_head(open->keyed, open->open.guard, frame->hold, frame->node, &head, frame->error))
 		return;
 	has = txn_memtable_version_Handle_named(head, &handle);
@@ -1911,16 +1936,16 @@ txn_memtable_version_removed_body(void *frame_)
 			if (!txn_memtable_version_removed_counted(frame, &page, word, host_delta_Word_load(&link) >>
 													  TXN_MEMTABLE_VERSION_OFFSET, bytes))
 				return;
-			for (size_t i = 0; i < frame->touched.len && !touched; i++)
-				touched = STD_VEC_AT(&frame->touched, uint64, i) == entry;
+			for (size_t i = first; i < frame->result_1->len && !touched; i++)
+				touched = STD_VEC_AT(frame->result_1, uint64, i) == entry;
 			if (!touched)
 			{
-				if (!std_vec_try_reserve(&frame->touched, 1, sizeof(uint64), _Alignof(uint64)))
+				if (!std_vec_try_reserve(frame->result_1, 1, sizeof(uint64), _Alignof(uint64)))
 				{
 					*frame->error = host_Error_out_of_memory();
 					return;
 				}
-				std_vec_push_Checked(&frame->touched, &entry, sizeof(uint64), _Alignof(uint64));
+				std_vec_push_Checked(frame->result_1, &entry, sizeof(uint64), _Alignof(uint64));
 			}
 		}
 		else
@@ -1932,21 +1957,8 @@ txn_memtable_version_removed_body(void *frame_)
 		has = txn_memtable_version_Handle_named(older, &handle);
 	}
 	*frame->result_0 = !kept;
-	*frame->result_1 = frame->touched;
 	*frame->result_2 = removed;
-	frame->touched_live = false;
 	frame->ok = true;
-}
-
-/* txn_memtable_version_removed_pad frees what removed holds live: the pages' list entries. */
-static void
-txn_memtable_version_removed_pad(void *frame_)
-{
-	txn_memtable_version_removed_frame_t *frame = frame_;
-
-	if (frame->touched_live)
-		std_vec_free_Checked(&frame->touched, sizeof(uint64), _Alignof(uint64));
-	frame->touched_live = false;
 }
 
 /*
@@ -1955,10 +1967,11 @@ txn_memtable_version_removed_pad(void *frame_)
  * the key's head moves to a removed newest version's older, or the newer
  * version's link takes the removed one's older, and each removed version's
  * page counts one live record less and its record's bytes dead. It marks
- * each handle it took out at its place in taken, appends to counted the
- * top-level xid of each it took out that its push counted, and answers
- * whether the chain is left empty, the list entries of the pages it took
- * versions from, and the bytes of the records it took out.
+ * each handle it took out at its place in taken, appends to counted, when
+ * given, the top-level xid of each it took out that its push counted, and to
+ * result_1, once each, the list entries of the pages it took versions from,
+ * into room its caller reserved (bugs row 484), and answers whether the chain
+ * is left empty and the bytes of the records it took out.
  */
 bool
 txn_memtable_version_removed(const TxnMemtableIndexKeyedOpen *open, const HostDeltaHold *hold,
@@ -1970,8 +1983,7 @@ txn_memtable_version_removed(const TxnMemtableIndexKeyedOpen *open, const HostDe
 		.handles_len = handles_len, .taken = taken, .taken_len = taken_len, .counted = counted,
 	.result_0 = result_0, .result_1 = result_1, .result_2 = result_2, .error = error};
 
-	std_landing(&frame, txn_memtable_version_removed_body, txn_memtable_version_removed_pad);
-	txn_memtable_version_removed_pad(&frame);
+	txn_memtable_version_removed_body(&frame);
 	return frame.ok;
 }
 
@@ -2203,6 +2215,9 @@ txn_memtable_version_OpRef_Debug_fmt(const void *value, StdFormatter *f)
 		case TXN_MEMTABLE_VERSION_OP_REF_LOCK_ROW:
 			return txn_memtable_version_variant_Debug_fmt(f, "LockRow", &self->u.lock_row.f0, host_Row_Debug_fmt,
 														  &self->u.lock_row.f1, txn_memtable_LockMode_Debug_fmt);
+		case TXN_MEMTABLE_VERSION_OP_REF_TAKE_OUT:
+			return txn_memtable_version_variant_Debug_fmt(f, "TakeOut", &self->u.take_out, host_Row_Debug_fmt, NULL,
+														  NULL);
 	}
 	pg_unreachable();
 }
@@ -2244,16 +2259,18 @@ typedef struct txn_memtable_version_tests_read_t
 static void
 txn_memtable_version_tests_opened(HostIoIo *io, uint64 keys, const uint8 *key, size_t key_len, HostDeltaHold *hold,
 								  HostSharedGuard *guard, TxnMemtableIndexNode *node, uint32 line)
+STD_ACQUIRE_SHARED(HOST_DELTA_HOLDING)
 {
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	bool		some = false;
 	HostError	error;
 
-	txn_memtable_version_tests_ok(host_delta_hold(io, hold, &error) &&
-								  host_delta_Hold_record(hold, &TXN_MEMTABLE_TESTING_KEYS_AGED_OPS, keys, &record,
+	if (!host_delta_hold(io, hold, &error))
+		STD_RESULT_EXPECT_FAILED(line, 0, TXN_MEMTABLE_VERSION_TESTS_UNWRAP, &error, host_Error_Debug_fmt);
+	txn_memtable_version_tests_ok(host_delta_Hold_record(hold, &TXN_MEMTABLE_TESTING_KEYS_AGED_OPS, keys, &record,
 														 &error) &&
-								  host_shared_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io),
-																 TXN_MEMTABLE_TESTING_KEYS_LOCK, guard, &error) &&
+								  host_delta_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io),
+																TXN_MEMTABLE_TESTING_KEYS_LOCK, guard, &error) &&
 								  txn_memtable_index_find(&TXN_MEMTABLE_TESTING_KEYS_KEYED_OPS, guard, hold, key,
 														  key_len, &some, node, &error), &error, line);
 	STD_ASSERT_MSG(line, 0, some, "no key");
@@ -2263,6 +2280,7 @@ txn_memtable_version_tests_opened(HostIoIo *io, uint64 keys, const uint8 *key, s
 static TxnMemtableVersionVersion
 txn_memtable_version_tests_newest(const HostSharedGuard *guard, const HostDeltaHold *hold, TxnMemtableIndexNode node,
 								  uint32 line)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableVersionChain chain;
 	TxnMemtableVersionVersion version;
@@ -2545,6 +2563,8 @@ txn_memtable_version_tests_same(const TxnMemtableVersionOpRef *read, const TxnMe
 		case TXN_MEMTABLE_OP_LOCK_ROW:
 			return read->tag == TXN_MEMTABLE_VERSION_OP_REF_LOCK_ROW &&
 				read->u.lock_row.f0.f0 == op->u.lock_row.f0.f0 && read->u.lock_row.f1 == op->u.lock_row.f1;
+		case TXN_MEMTABLE_OP_TAKE_OUT:
+			return read->tag == TXN_MEMTABLE_VERSION_OP_REF_TAKE_OUT && read->u.take_out.f0 == op->u.take_out.f0;
 		default:
 			return false;
 	}
@@ -2874,6 +2894,7 @@ test_txn_memtable_version_tests_a_version_on_a_fresh_page_is_named_by_its_index_
 /* txn_memtable_version_tests_hinted is the race test's seam: a reader's hint store landing inside updated's read-modify-write. */
 static void
 txn_memtable_version_tests_hinted(void *captures)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_version_Version_set_hint(captures, TXN_MEMTABLE_VERSION_HINT_COMMITTED);
 }

@@ -44,6 +44,9 @@ static const CportTest CPORT_TESTS[] = {
 	{"tests::a_saved_base_reads_back_with_its_chunks_and_a_storage_taken_out_is_gone", test_repo_tests_a_saved_base_reads_back_with_its_chunks_and_a_storage_taken_out_is_gone},
 	{"tests::a_saves_fold_point_is_the_highest_written_and_its_redo_point_the_last_checkpoints", test_repo_tests_a_saves_fold_point_is_the_highest_written_and_its_redo_point_the_last_checkpoints},
 	{"tests::a_saves_pairs_fold_into_the_identity_tree", test_repo_tests_a_saves_pairs_fold_into_the_identity_tree},
+	{"tests::a_damaged_manifests_refusal_names_its_offset", test_repo_tests_a_damaged_manifests_refusal_names_its_offset},
+	{"tests::a_manifest_of_another_magic_names_its_file_at_offset_0",
+	test_repo_tests_a_manifest_of_another_magic_names_its_file_at_offset_0},
 };
 
 PG_FUNCTION_INFO_V1(doltgres_cport_test_repo);

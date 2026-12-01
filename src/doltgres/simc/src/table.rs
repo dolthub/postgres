@@ -1253,6 +1253,8 @@ mod unported {
         _: ffi::HostLsn,
         _: u32,
         _: bool,
+        _: ffi::HostLsn,
+        _: u32,
         _: *mut bool,
         _: *mut ffi::HostForkRecord,
         _: *mut ffi::HostError,
@@ -1338,6 +1340,20 @@ mod unported {
 
     /// fail_checkpoints does nothing, leaving the error to its caller, as the C port's test host does.
     pub(super) unsafe extern "C" fn fail_checkpoints(_: *mut c_void, _: *const ffi::HostError) {}
+
+    /// critical_begin begins nothing, the simulation having no critical section, and answers no heap settings, as
+    /// the C port's test host does.
+    pub(super) unsafe extern "C" fn critical_begin(_: *mut c_void) -> u32 {
+        0
+    }
+
+    /// critical_end does nothing.
+    pub(super) unsafe extern "C" fn critical_end(_: *mut c_void, _: u32) {}
+
+    /// critical_failed panics, as the server stops when a critical stretch fails.
+    pub(super) unsafe extern "C" fn critical_failed(_: *mut c_void, _: *const ffi::HostError) {
+        entered!(panic!("a critical stretch of the fork ended before its work was done"))
+    }
 
     /// xid_status is `Host::xid_status`.
     pub(super) unsafe extern "C" fn xid_status(
@@ -2360,6 +2376,22 @@ mod unported {
         })
     }
 
+    /// state_wait is the simulation's wait for a round of folds for a make whose pool has nothing to free while a dirty
+    /// state holds versions a fold would apply: the simulation has no fold launcher to ask, so it waits for none and answers false (bugs row 582).
+    pub(super) unsafe extern "C" fn state_wait(
+        _: *mut c_void,
+        _: *const ffi::HostMayRaise,
+        result: *mut bool,
+        _: *mut ffi::HostError,
+    ) -> bool {
+        entered!({
+            // SAFETY: the C door's contract, a place for the answer. Tested by test/t/106_cport_simc.pl:
+            // simc::tests::a_linked_delta_page_opens_reads_appends_seals_and_retires_as_the_simulations_host.
+            unsafe { *result = false };
+            true
+        })
+    }
+
     /// delta_packing is the simulation's packing of the delta's blocks, which moves nothing: the simulation's delta,
     /// host's Rust directory, has no packing (bugs row 143).
     pub(super) unsafe extern "C" fn delta_packing(
@@ -2614,6 +2646,9 @@ pub(crate) static HOST_OPS: ffi::HostHostOps = ffi::HostHostOps {
     load_pauses: Some(unported::load_pauses),
     resume_checkpoints: Some(unported::resume_checkpoints),
     fail_checkpoints: Some(unported::fail_checkpoints),
+    critical_begin: Some(unported::critical_begin),
+    critical_end: Some(unported::critical_end),
+    critical_failed: Some(unported::critical_failed),
     xid_status: Some(unported::xid_status),
     xid_in_progress: Some(unported::xid_in_progress),
     xids_answered: Some(unported::xids_answered),
@@ -2713,6 +2748,7 @@ pub(crate) static HOST_OPS: ffi::HostHostOps = ffi::HostHostOps {
     delta_budget: Some(unported::delta_budget),
     delta_seed: Some(unported::delta_seed),
     delta_wait: Some(unported::delta_wait),
+    state_wait: Some(unported::state_wait),
     backup_begin: Some(unported::backup_begin),
     backup_end: Some(unported::backup_end),
     backups_running: Some(write::backups_running),

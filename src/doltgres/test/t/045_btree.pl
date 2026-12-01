@@ -289,6 +289,9 @@ is( entries('same', q{UPDATE same SET n = n}, 'same_n'),
 	"a keyless table's update that keeps its row's values moves its copy's entry to the new tuple id"
 );
 
+# An aborted update leaves its new row's tuple id, which VACUUM gives back and
+# an insert takes again, writing its own entry; VACUUM's fold of the index has
+# moved the first insert's entry into the index's base.
 $node->safe_psql(
 	'postgres', q{
 	CREATE FUNCTION boom(i int) RETURNS int LANGUAGE sql IMMUTABLE AS $$SELECT CASE WHEN i = 13 THEN 1 / (i - 13) ELSE i END$$;
@@ -308,12 +311,15 @@ $node->psql(
 	SELECT doltgres_test_write('reused', true, 'INSERT INTO reused VALUES (2, ''b'', 2)');
 	COMMIT;
 }, on_error_stop => 0);
-is( entries('reused', undef, 'reused_name') . ' '
+is( entries('reused', undef, 'reused_name') . ' / '
+	  . $node->safe_psql('postgres',
+		q{SELECT doltgres_test_index_base('reused_name')})
+	  . ' '
 	  . $node->safe_psql(
 		'postgres',
 		q{SELECT doltgres_test_standing('reused', 'SELECT string_agg(ctid::text || '' '' || reused::text, '' '' ORDER BY ctid) FROM reused')}
 	  ),
-	"put\nput (0,1) (1,a,1) (0,2) (2,b,2)",
+	"put / - (0,1) (1,a,1) (0,2) (2,b,2)",
 	"an insert at the tuple id an aborted update's new row had, given out again, writes its entry"
 );
 
@@ -2392,32 +2398,47 @@ is( join(' | ', map { $node->safe_psql('postgres', "SELECT doltgres_test_index_e
 
 # A not-ready index (a CIC waiting for the table's writers before its build):
 # a DELETE and an UPDATE meanwhile leave it alone, as heap's do, and the
-# finished index holds exactly the live rows' entries and records.
+# finished index holds exactly the live rows. A snapshot older than the
+# writers, held across the build until the CIC waits for it, keeps their rows'
+# entries out of the index's base: they are late versions in its records, a
+# put for the inserted row and one for the updated row, and the deleted row
+# has none (Differences row 38).
 $node->safe_psql('postgres', q{
 	CREATE TABLE unready (id int PRIMARY KEY, v int);
 	INSERT INTO unready VALUES (1, 1), (2, 2), (3, 3);
 });
+my $unready_holder = $node->background_psql('postgres');
+$unready_holder->query_safe(
+	'BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1');
 my $unready_writer = $node->background_psql('postgres');
 $unready_writer->query_safe("BEGIN; INSERT INTO unready VALUES (4, 4)");
 my $unready_builder = $node->background_psql('postgres');
+my $unready_pid = $unready_builder->query_safe('SELECT pg_backend_pid()');
 $unready_builder->query_until(qr/started/, "\\echo started\nCREATE INDEX CONCURRENTLY unready_v ON unready (v);\n");
 $node->poll_query_until('postgres',
 	"SELECT count(*) = 1 FROM pg_index WHERE indexrelid::regclass::text = 'unready_v' AND NOT indisready");
 $node->safe_psql('postgres', "DELETE FROM unready WHERE id = 1; UPDATE unready SET v = 20 WHERE id = 2");
 $unready_writer->query_safe('COMMIT');
+$node->poll_query_until('postgres',
+	"SELECT EXISTS (SELECT FROM pg_index WHERE indexrelid::regclass::text = 'unready_v' AND indisready) AND EXISTS (SELECT FROM pg_stat_activity WHERE pid = $unready_pid AND wait_event = 'virtualxid')"
+);
+$unready_holder->query_safe('COMMIT');
 $unready_builder->query('SELECT 1');
-$_->quit for $unready_writer, $unready_builder;
+$_->quit for $unready_holder, $unready_writer, $unready_builder;
 is( $node->safe_psql('postgres', "SELECT doltgres_test_index_entries('unready_v')") . ' | '
 	  . $node->safe_psql('postgres',
 		"SET enable_seqscan = off; SELECT string_agg(id::text, ',' ORDER BY v) FROM unready WHERE v > 0"),
-	"none | 3,4,2",
-	"a DELETE and an UPDATE while a CIC's index isn't ready leave it alone, and the built index holds exactly the live rows");
+	"put\nput | 3,4,2",
+	"a DELETE and an UPDATE while a CIC's index isn't ready leave it alone, its build keeps the entries a held snapshot can't see as late versions, and the built index holds exactly the live rows"
+);
 
 # Every reader of an index's entries reads below its records: index scans both
 # ways over a comparator tree and a byte-ordered one, an index-only scan, a
-# bitmap scan, a unique check, and the planner's tuple count after VACUUM, the
-# entries built by CREATE INDEX over rows already there and then changed, as
-# heap's twin's.
+# bitmap scan, and a unique check, the entries built by CREATE INDEX over rows
+# already there and then changed, as heap's twin's; and the planner's tuple
+# count after VACUUM is each index's live rows, where heap's twin's counts the
+# tuples its VACUUM couldn't remove while a snapshot holds the horizon
+# (Differences row 57).
 my %readers;
 for my $am ('', 'USING doltgres_twin')
 {
@@ -2442,12 +2463,20 @@ for my $am ('', 'USING doltgres_twin')
 	$readers{$am} .= ' | ' . (($err =~ /(ERROR:[^\n]*)/)[0] // 'inserted');
 	$node->safe_psql('postgres',
 		join('', map { "SELECT doltgres_test_index_fold('${t}_$_'); " } 'c', 'n', 'u')) if $am eq '';
-	$node->safe_psql('postgres', "VACUUM $t");
-	$readers{$am} .= ' | ' . $node->safe_psql('postgres',
-		"SELECT string_agg(reltuples::text, ',' ORDER BY relname) FROM pg_class WHERE relname IN ('${t}_c', '${t}_n', '${t}_u')");
 }
-is($readers{''}, $readers{'USING doltgres_twin'} =~ s/twin_//gr,
-	"an index that keeps records reads, checks, and counts only its entries, built over existing rows and changed after, as heap's twin's");
+$node->safe_psql('postgres', 'VACUUM readers');
+is( $readers{''} . ' | '
+	  . $node->safe_psql(
+		'postgres',
+		"SELECT string_agg(reltuples::text, ',' ORDER BY relname) FROM pg_class WHERE relname IN ('readers_c', 'readers_n', 'readers_u')"
+	  ),
+	($readers{'USING doltgres_twin'} =~ s/twin_//gr) . ' | '
+	  . $node->safe_psql(
+		'postgres',
+		"SELECT count(*) || ',' || count(*) FILTER (WHERE n > 0) || ',' || count(*) FROM readers"
+	  ),
+	"an index that keeps records reads, checks, and counts only its entries, built over existing rows and changed after, as heap's twin's, and VACUUM counts its live rows"
+);
 
 # A crash replays an entry and its record together: an insert's pairs and a
 # delete's removal of one.
@@ -2662,6 +2691,43 @@ is( join(
 		} qw(refused_picky saved_name undone_name)),
 	'none none | none - | none -',
 	"a fold drops the aborted writers' entry versions and leaves the committed rows' entries");
+
+# VACUUM while a snapshot holds the horizon from before an insert and a
+# delete, with another insert and delete in flight: each index's reltuples is
+# its live entries, the committed ones its fold left in its delta included, a
+# partial index's only its matching rows, and a primary key's its table's
+# (bugs row 555).
+$node->safe_psql(
+	'postgres', q{
+	CREATE TABLE held_counts (id int PRIMARY KEY, n int);
+	INSERT INTO held_counts SELECT g, g FROM generate_series(1, 30) g;
+	CREATE INDEX held_counts_n ON held_counts (n);
+	CREATE INDEX held_counts_p ON held_counts (n) WHERE n % 2 = 0;
+});
+my $counts_holder = $node->background_psql('postgres');
+$counts_holder->query_safe('BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1');
+$node->safe_psql('postgres',
+	'INSERT INTO held_counts VALUES (31, 32), (33, 33), (35, 36); DELETE FROM held_counts WHERE id = 5'
+);
+my $counts_flight = $node->background_psql('postgres');
+$counts_flight->query_safe(
+	'BEGIN; INSERT INTO held_counts VALUES (40, 40); DELETE FROM held_counts WHERE id = 4'
+);
+$node->safe_psql('postgres', 'VACUUM held_counts');
+is( $node->safe_psql(
+		'postgres',
+		"SELECT string_agg(reltuples::text, ',' ORDER BY relname) FROM pg_class WHERE relname IN ('held_counts_n', 'held_counts_p', 'held_counts_pkey')"
+	),
+	$node->safe_psql(
+		'postgres',
+		"SELECT count(*) || ',' || count(*) FILTER (WHERE n % 2 = 0) || ',' || count(*) FROM held_counts"
+	),
+	"VACUUM under a held snapshot counts each index's live entries, a partial index's matching rows only"
+);
+$counts_flight->query_safe('ROLLBACK');
+$counts_flight->quit;
+$counts_holder->query_safe('COMMIT');
+$counts_holder->quit;
 $node->stop;
 
 done_testing();

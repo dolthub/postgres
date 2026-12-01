@@ -26,6 +26,7 @@
 #include "access/xact.h"
 #include "catalog/pg_class_d.h"
 #include "doltgres/access/slot.h"
+#include "doltgres/doltgres/copying.h"
 #include "doltgres/doltgres/entries.h"
 #include "doltgres/chunks/chunk.h"
 #include "doltgres/host/cache.h"
@@ -384,19 +385,20 @@ doltgres_entries_page(void)
 }
 
 /*
- * doltgres_entries_index_making returns what held takes for an index's
- * storage: the place of its state when the backend's top-level transaction
- * holds it, and otherwise a make with no key, its table's object id, and its
- * own, so its first base record names both, with no catalog read.
+ * doltgres_entries_index_found returns what held takes for an index's storage
+ * of a persistence, of its table's and its own object ids: the place of its
+ * state when the backend's top-level transaction holds it, and otherwise a
+ * make with no key and both ids, so its first base record names both, with
+ * no catalog read.
  */
 bool
-doltgres_entries_index_making(HostIoIo *io, const PgRel *index, TxnStateFound *result, PgPgError *error)
+doltgres_entries_index_found(HostIoIo *io, HostStorage storage, TxnStatePersistence persistence, uint32 table,
+							 uint32 index, TxnStateFound *result, PgPgError *error)
 {
-	HostStorage storage = doltgres_entries_storage(index);
 	TxnStateFind find;
 	HostError	failed;
 
-	if (!txn_state_holds(io, &storage, doltgres_entries_persistence(index), &find, &failed))
+	if (!txn_state_holds(io, &storage, persistence, &find, &failed))
 	{
 		*error = pghost_raised(&failed);
 		return false;
@@ -410,10 +412,18 @@ doltgres_entries_index_making(HostIoIo *io, const PgRel *index, TxnStateFound *r
 	result->tag = TXN_STATE_FOUND_MADE;
 	result->u.made.f0 = find.u.missing;
 	result->u.made.f1.key.tag = TXN_BASE_KEY_NONE;
-	result->u.made.f1.table = pg_calls_index_table(index);
+	result->u.made.f1.table = table;
 	result->u.made.f1.has_index = true;
-	result->u.made.f1.index = pg_calls_rel_id(index);
+	result->u.made.f1.index = index;
 	return true;
+}
+
+/* doltgres_entries_index_making returns what held takes for an index's storage, as index_found does for its relation. */
+bool
+doltgres_entries_index_making(HostIoIo *io, const PgRel *index, TxnStateFound *result, PgPgError *error)
+{
+	return doltgres_entries_index_found(io, doltgres_entries_storage(index), doltgres_entries_persistence(index),
+										pg_calls_index_table(index), pg_calls_rel_id(index), result, error);
 }
 
 /*
@@ -568,7 +578,7 @@ typedef struct doltgres_entries_folded_now_captures_t
 	const TreesKeyOrder *order;
 	bool		keyless;
 	bool		has_point;
-	HostLsn		point;
+	TxnFoldPoint point;
 	uint64		horizon;
 	StdVec	   *warned;
 	const TxnInsertPage *page;
@@ -584,7 +594,7 @@ doltgres_entries_folded_now_closure_0(void *captures, HostIoIo *io, const RepoRe
 	doltgres_entries_folded_now_captures_t *c = captures;
 	TxnFoldReform reform = {&DOLTGRES_REFORM_CATALOG_REFORM_OPS, c->reform};
 
-	return txn_fold_fold_now(io, repo, c->reading, held, c->order, c->keyless, c->has_point, c->point, c->horizon,
+	return txn_fold_fold_now(io, repo, c->reading, held, c->order, c->keyless, c->has_point, &c->point, c->horizon,
 							 c->warned, c->page, c->reform != NULL ? &reform : NULL, c->rolled_back, result, error);
 }
 
@@ -2023,7 +2033,7 @@ doltgres_entries_doltgres_shmem_request(const PgCaps *caps, void *arg, PgPgError
 	requested = shmem_request(raise, kinds.ptr, kinds.len, error);
 	std_vec_free_Checked(&kinds, sizeof(ShmemRecordsKind), _Alignof(ShmemRecordsKind));
 	return requested && shmem_cache_request(raise, &layout, error) && shmem_keys_request(raise, error) &&
-		shmem_collection_request(raise, error) &&
+		shmem_collection_request(raise, error) && doltgres_copying_request(raise, error) &&
 		shmem_delta_request(raise, (size_t) host_delta_page_directory_slots(bytes), (size_t) blocks,
 							(size_t) STD_MUL(u64, blocks, HOST_DELTA_PAGE_BLOCK, 107, 10), error);
 }
@@ -2042,6 +2052,8 @@ doltgres_entries_doltgres_shmem_init(const PgCaps *caps, void *arg, PgPgError *e
 		return false;
 	initialized = shmem_initialize(raise, kinds.ptr, kinds.len, error);
 	std_vec_free_Checked(&kinds, sizeof(ShmemRecordsKind), _Alignof(ShmemRecordsKind));
+	if (initialized)
+		doltgres_copying_initialize();
 	return initialized && shmem_cache_initialize(raise, &layout, error) && shmem_keys_initialize(raise, error) &&
 		shmem_collection_initialize(raise, error) &&
 		shmem_delta_initialize(raise, (size_t) host_delta_page_directory_slots(bytes),
@@ -2072,15 +2084,248 @@ doltgres_entries_raised(bool ok, HostError *failed, PgPgError *error)
 	return ok;
 }
 
+/* DoltgresEntriesAbortStep is one step of a transaction's or a subtransaction's abort. */
+typedef enum DoltgresEntriesAbortStep
+{
+	DOLTGRES_ENTRIES_ABORT_ENDED,
+	DOLTGRES_ENTRIES_ABORT_WRITTEN,
+	DOLTGRES_ENTRIES_ABORT_CREATION,
+	DOLTGRES_ENTRIES_ABORT_MOVE,
+	DOLTGRES_ENTRIES_ABORT_SETTLE,
+	DOLTGRES_ENTRIES_ABORT_SPECULATED,
+	DOLTGRES_ENTRIES_ABORT_LAYOUTS,
+	DOLTGRES_ENTRIES_ABORT_SUB_LAYOUTS,
+	DOLTGRES_ENTRIES_ABORT_SUB_SETTLE,
+	DOLTGRES_ENTRIES_ABORT_SUB_WRITTEN,
+} DoltgresEntriesAbortStep;
+
+/* DOLTGRES_ENTRIES_ABORT_CONTEXTS is each abort step's context in the WARNING its failure reports. */
+static const char *const DOLTGRES_ENTRIES_ABORT_CONTEXTS[] = {
+	[DOLTGRES_ENTRIES_ABORT_ENDED] = "marking the storages an aborted transaction wrote",
+	[DOLTGRES_ENTRIES_ABORT_WRITTEN] = "taking back an aborted transaction's versions",
+	[DOLTGRES_ENTRIES_ABORT_CREATION] = "settling the repository an aborted transaction created",
+	[DOLTGRES_ENTRIES_ABORT_MOVE] = "removing the copy an aborted transaction's move made",
+	[DOLTGRES_ENTRIES_ABORT_SETTLE] = "ending an aborted transaction's list of settled tables",
+	[DOLTGRES_ENTRIES_ABORT_SPECULATED] = "ending an aborted transaction's speculative insertions",
+	[DOLTGRES_ENTRIES_ABORT_LAYOUTS] = "ending an aborted transaction's table layouts",
+	[DOLTGRES_ENTRIES_ABORT_SUB_LAYOUTS] = "taking back an aborted subtransaction's table layouts",
+	[DOLTGRES_ENTRIES_ABORT_SUB_SETTLE] = "ending an aborted subtransaction's list of settled tables",
+	[DOLTGRES_ENTRIES_ABORT_SUB_WRITTEN] = "taking back an aborted subtransaction's versions",
+};
+
+/* DoltgresEntriesAborting is an abort step's state: the step, the backend's I/O, the subtransaction, and how it ended. */
+typedef struct DoltgresEntriesAborting
+{
+	DoltgresEntriesAbortStep step;
+	HostIoIo   *io;
+	uint32		sub;
+	bool		ok;
+	HostError	failed;
+} DoltgresEntriesAborting;
+
+/*
+ * doltgres_entries_transaction_end is the end of this process's top-level
+ * transaction's commit or abort record, which the registration inside its
+ * critical section stores, zero for none (bugs row 576).
+ */
+static uint64 doltgres_entries_transaction_end;
+
+/*
+ * doltgres_entries_marking is the states of the storages this process's
+ * top-level transaction wrote, a Vec<Record> gathered at its pre-commit, and
+ * doltgres_entries_marking_live whether it holds one (bugs row 576).
+ */
+static StdVec doltgres_entries_marking;
+static bool doltgres_entries_marking_live;
+
+/* doltgres_entries_marking_freed frees the gathered states, if any. */
+static void
+doltgres_entries_marking_freed(void)
+{
+	if (doltgres_entries_marking_live)
+		std_vec_free_Checked(&doltgres_entries_marking, sizeof(HostSharedRecord), _Alignof(HostSharedRecord));
+	doltgres_entries_marking_live = false;
+}
+
+/*
+ * doltgres_entries_marking_gathered gathers, at the pre-commit, where failing
+ * is allowed, the states of the storages the backend's top-level transaction
+ * wrote, which it holds until it ends, so the marks after its commit record
+ * only raise words (bugs row 576).
+ */
+static bool
+doltgres_entries_marking_gathered(HostIoIo *io, HostError *error)
+{
+	StdVec		storages;
+	bool		ok;
+
+	doltgres_entries_marking_freed();
+	if (!txn_written_storages(io, &storages, error))
+		return false;
+	ok = txn_state_held_records(io, &storages, &doltgres_entries_marking, error);
+	std_vec_free_Checked(&storages, sizeof(HostStorage), _Alignof(HostStorage));
+	if (!ok)
+	{
+		std_vec_free_Checked(&doltgres_entries_marking, sizeof(HostSharedRecord), _Alignof(HostSharedRecord));
+		return false;
+	}
+	doltgres_entries_marking_live = true;
+	return true;
+}
+
+/*
+ * doltgres_entries_committed_marked raises Ended, on each state the
+ * pre-commit gathered, to the end of the commit record, so the storages come
+ * due for a fold; after the commit record nothing may fail, and it only
+ * raises words and frees (bugs row 576).
+ */
+static void
+doltgres_entries_committed_marked(void)
+{
+	uint64		end = doltgres_entries_transaction_end;
+
+	doltgres_entries_transaction_end = 0;
+	if (doltgres_entries_marking_live && end != 0)
+		for (size_t k = 0; k < doltgres_entries_marking.len; k++)
+			txn_state_ended_at(STD_VEC_AT(&doltgres_entries_marking, HostSharedRecord, k), end);
+	doltgres_entries_marking_freed();
+}
+
+/*
+ * doltgres_entries_ended_marked raises Ended, on the state of each storage the
+ * backend's aborted top-level transaction wrote, to the end of its abort
+ * record, so the storages come due for a fold (bugs row 576); a failure is
+ * the abort step's WARNING.
+ */
+static bool
+doltgres_entries_ended_marked(HostIoIo *io, HostError *error)
+{
+	uint64		end = doltgres_entries_transaction_end;
+	StdVec		storages;
+	bool		ok;
+
+	doltgres_entries_transaction_end = 0;
+	doltgres_entries_marking_freed();
+	if (end == 0)
+		return true;
+	if (!txn_written_storages(io, &storages, error))
+		return false;
+	ok = txn_state_ended_marked(io, &storages, end, error);
+	std_vec_free_Checked(&storages, sizeof(HostStorage), _Alignof(HostStorage));
+	return ok;
+}
+
+/*
+ * doltgres_entries_prepared_marked marks the storages the backend's
+ * top-level transaction wrote ahead of its prepare, before its own spill
+ * empties the list, so they come due once a prepared transaction finishes
+ * after it (bugs row 576).
+ */
+static bool
+doltgres_entries_prepared_marked(HostIoIo *io, HostError *error)
+{
+	StdVec		storages;
+	bool		ok;
+
+	if (!txn_written_storages(io, &storages, error))
+		return false;
+	ok = txn_state_prepared_marked(io, &storages, error);
+	std_vec_free_Checked(&storages, sizeof(HostStorage), _Alignof(HostStorage));
+	return ok;
+}
+
+/*
+ * doltgres_entries_finishes is the record counting finished prepared
+ * transactions, which prepared_committing finds ahead of a finish's critical
+ * section for the registration inside it to count the finish (bugs row 576).
+ */
+static HostSharedRecord doltgres_entries_finishes;
+
+/* doltgres_entries_aborting_run runs an abort step, answering in its state whether it finished. */
+static void
+doltgres_entries_aborting_run(void *aborting_)
+{
+	DoltgresEntriesAborting *aborting = aborting_;
+	bool		settled;
+
+	switch (aborting->step)
+	{
+		case DOLTGRES_ENTRIES_ABORT_ENDED:
+			aborting->ok = doltgres_entries_ended_marked(aborting->io, &aborting->failed);
+			break;
+		case DOLTGRES_ENTRIES_ABORT_WRITTEN:
+			aborting->ok = txn_written_aborted(aborting->io, &aborting->failed);
+			break;
+		case DOLTGRES_ENTRIES_ABORT_CREATION:
+			aborting->ok = store_databases_creation_ended(aborting->io, false, &settled, &aborting->failed);
+			break;
+		case DOLTGRES_ENTRIES_ABORT_MOVE:
+			aborting->ok = store_databases_move_ended(aborting->io, false, &aborting->failed);
+			break;
+		case DOLTGRES_ENTRIES_ABORT_SETTLE:
+			doltgres_settle_ended(aborting->io, true);
+			break;
+		case DOLTGRES_ENTRIES_ABORT_SPECULATED:
+			doltgres_entries_speculated_clear(aborting->io);
+			break;
+		case DOLTGRES_ENTRIES_ABORT_LAYOUTS:
+			doltgres_layouts_ended(aborting->io);
+			break;
+		case DOLTGRES_ENTRIES_ABORT_SUB_LAYOUTS:
+			doltgres_layouts_sub_aborted(aborting->io, aborting->sub);
+			break;
+		case DOLTGRES_ENTRIES_ABORT_SUB_SETTLE:
+			doltgres_settle_sub_ended(aborting->io, aborting->sub, true);
+			break;
+		case DOLTGRES_ENTRIES_ABORT_SUB_WRITTEN:
+			aborting->ok = txn_written_sub_aborted(aborting->io, aborting->sub, &aborting->failed);
+			break;
+	}
+}
+
+/*
+ * doltgres_entries_aborted_steps runs an abort's steps in order, each
+ * failure, a failed allocation's included, reported at WARNING with the
+ * later steps still run, since Postgres has already recorded the abort and
+ * an error here would abort the transaction twice (bugs row 484); a panic, a
+ * broken invariant, goes on unwinding, and a WARNING that fails to report is
+ * the entry's error.
+ */
+static bool
+doltgres_entries_aborted_steps(const PgMayRaise *raise, HostIoIo *io, uint32 sub,
+							   const DoltgresEntriesAbortStep *steps, size_t steps_len, PgPgError *error)
+{
+	for (size_t s = 0; s < steps_len; s++)
+	{
+		DoltgresEntriesAborting aborting = {.step = steps[s], .io = io, .sub = sub, .ok = true};
+		StdCaught	caught;
+		PgPgError	raised;
+
+		if (!std_catch_unwind(doltgres_entries_aborting_run, &aborting, &caught))
+		{
+			if (caught.payload != STD_PAYLOAD_OUT_OF_MEMORY)
+				std_resume_unwind(caught.payload, caught.box);
+			std_Caught_drop(&caught);
+			aborting.ok = false;
+			aborting.failed = host_Error_out_of_memory();
+		}
+		if (aborting.ok)
+			continue;
+		raised = pghost_raised(&aborting.failed);
+		if (!pg_warn_error(raise, &raised, DOLTGRES_ENTRIES_ABORT_CONTEXTS[steps[s]], error))
+			return false;
+	}
+	return true;
+}
+
 /*
  * doltgres_entries_doltgres_subxact_ended is the fork's subtransaction
  * callback over its list of the keys its transaction wrote to: a
  * subtransaction's start marks where its keys begin, its commit leaves them
  * to its parent, and its abort, which Postgres records before it calls this,
  * takes back its identity and chunk versions and its children's by pruning
- * those keys since its mark. It marks and ends each subtransaction in the settle's list too. An
- * abort then settles the process's pending spill whose take-out of versions
- * from the memtable its error stopped, so the take-out ends there.
+ * those keys since its mark. It marks and ends each subtransaction in the settle's list too.
+ * An abort's steps report their failures at WARNING and raise nothing (bugs row 484).
  */
 bool
 doltgres_entries_doltgres_subxact_ended(const PgCaps *caps, int32 event, uint32 mySubid, uint32 parentSubid,
@@ -2099,9 +2344,10 @@ doltgres_entries_doltgres_subxact_ended(const PgCaps *caps, int32 event, uint32 
 	}
 	else if (event == SUBXACT_EVENT_ABORT_SUB)
 	{
-		doltgres_layouts_sub_aborted(&io, mySubid);
-		doltgres_settle_sub_ended(&io, mySubid, true);
-		ok = txn_written_sub_aborted(&io, mySubid, &failed) && txn_spill_take_settled(&io, &failed);
+		static const DoltgresEntriesAbortStep steps[] = {DOLTGRES_ENTRIES_ABORT_SUB_LAYOUTS,
+		DOLTGRES_ENTRIES_ABORT_SUB_SETTLE, DOLTGRES_ENTRIES_ABORT_SUB_WRITTEN};
+
+		return doltgres_entries_aborted_steps(pg_Caps_may_raise(caps), &io, mySubid, steps, lengthof(steps), error);
 	}
 	return doltgres_entries_raised(ok, &failed, error);
 }
@@ -2126,33 +2372,6 @@ doltgres_entries_doltgres_checkpoint(const PgCaps *caps, uint64 redo, PgPgError 
 								 store_databases_checkpointed(&io, &failed), &failed, error))
 		return false;
 	shmem_delta_ask_fold();
-	return true;
-}
-
-/*
- * doltgres_entries_doltgres_startup_open is the startup process's open of
- * every repository before the redo decision, in StartupXLOG, at the control
- * file's redo point and, at a start from a base backup's label, the label's
- * checkpoint, and its load of each repository's checkpoint runs into the
- * delta, and its settling of each copied repository's creation by its
- * transaction's outcome in the commit log, asking for folds of a committed
- * one's loaded runs (bugs row 404).
- */
-bool
-doltgres_entries_doltgres_startup_open(const PgCaps *caps, uint64 redo, uint64 label, PgPgError *error)
-{
-	HostIoIo	io = pghost_io(pg_Caps_may_raise(caps));
-	TxnInsertPage page = doltgres_entries_page();
-	HostError	failed;
-	bool		loaded;
-
-	if (!doltgres_entries_raised(store_open_startup_open(&io, redo, label, &failed) &&
-								 store_databases_moves_load(HOST_IO_IO_READ_DOORS(&io), &failed) &&
-								 txn_runs_loaded(&io, &page, &failed) &&
-								 store_databases_started(&io, &page, &loaded, &failed), &failed, error))
-		return false;
-	if (loaded)
-		shmem_delta_ask_fold();
 	return true;
 }
 
@@ -2226,6 +2445,18 @@ doltgres_entries_doltgres_db_file_conflict(const PgCatalogCaps *caps, uint32 dat
 
 	return doltgres_entries_raised(store_databases_conflicts(HOST_IO_IO_READ_DOORS(&io), database_id, result,
 															 &failed), &failed, error);
+}
+
+/*
+ * doltgres_entries_doltgres_db_copy_replaying ends the fold workers connected
+ * to a database whose directory a replayed file copy reads, and holds new
+ * ones off until replay passes the copy record's end, in dbase_redo before
+ * the copy (bugs row 573).
+ */
+bool
+doltgres_entries_doltgres_db_copy_replaying(const PgCaps *caps, uint32 database_id, uint64 end, PgPgError *error)
+{
+	return doltgres_copying_replaying(pg_Caps_may_raise(caps), database_id, end, error);
 }
 
 /*
@@ -2763,6 +2994,14 @@ doltgres_entries_fold_launch_body(void *frame_)
 		std_vec_free_Checked(&frame->running, DOLTGRES_ENTRIES_RUNNING);
 		frame->running = frame->still;
 		frame->still_live = false;
+		{
+			uint64		served = seen;
+
+			for (size_t i = 0; i < frame->running.len; i++)
+				served = Min(served, std_saturating_sub_u64(STD_VEC_AT(&frame->running, doltgres_TupleU32U64U64_t,
+																	   i).f2, 1));
+			shmem_delta_fold_served_set(served);
+		}
 		now = pg_calls_current_timestamp();
 		std_vec_retain_Checked(&frame->started, DOLTGRES_ENTRIES_STARTED, NULL, doltgres_entries_doltgres_fold_launch_closure_0,
 							   &now);
@@ -2862,7 +3101,9 @@ doltgres_entries_fold_launch_body(void *frame_)
  * database due on it has a worker started since it, so an ask none could
  * serve at once is served at a later check. It checks when a writer at the
  * delta's budget or the checkpointer sets its latch, and at least every
- * LAUNCHER_NAPTIME, until its SIGTERM.
+ * LAUNCHER_NAPTIME, until its SIGTERM. Each check first publishes the asks
+ * it has served whose workers all ended, which a make waiting on a pool full
+ * of dirty states reads (bugs row 582).
  */
 bool
 doltgres_entries_doltgres_fold_launch(const PgCatalogCaps *caps, PgDatum main_arg, PgPgError *error)
@@ -2920,6 +3161,26 @@ static const HostExitOps DOLTGRES_ENTRIES_UNCONNECTED_EXIT_OPS = {doltgres_entri
 /* DOLTGRES_ENTRIES_UNCONNECTED_TYPE_ID is Unconnected's TypeId, which at_exit lists it by. */
 static const StdTypeId DOLTGRES_ENTRIES_UNCONNECTED_TYPE_ID = {"doltgres::entries::Unconnected", 0, 1, NULL};
 
+/* doltgres_entries_Registered_Exit_run is a fold worker's exit work: its registration taken back (bugs row 573). */
+static bool
+doltgres_entries_Registered_Exit_run(HostIoIo *io, HostError *error)
+{
+	doltgres_copying_unregister();
+	return true;
+}
+
+/* DOLTGRES_ENTRIES_REGISTERED_EXIT_OPS is Registered's Exit table. */
+static const HostExitOps DOLTGRES_ENTRIES_REGISTERED_EXIT_OPS = {doltgres_entries_Registered_Exit_run};
+
+/* DOLTGRES_ENTRIES_REGISTERED_TYPE_ID is Registered's TypeId, which at_exit lists it by. */
+static const StdTypeId DOLTGRES_ENTRIES_REGISTERED_TYPE_ID = {"doltgres::entries::Registered", 0, 1, NULL};
+
+/*
+ * DOLTGRES_ENTRIES_COPY_NAP is a fold worker's sleep, in ms, while a replayed
+ * file copy reads its database (bugs row 573).
+ */
+#define DOLTGRES_ENTRIES_COPY_NAP 100
+
 /* doltgres_entries_fold_work_body folds the database's storages due, pass after pass, until a pass installs nothing. */
 static void
 doltgres_entries_fold_work_body(void *frame_)
@@ -2932,15 +3193,42 @@ doltgres_entries_fold_work_body(void *frame_)
 	bool		asked = word >> 32 != 0;
 	HostError	refused;
 
-	if (asked && !host_at_exit(&DOLTGRES_ENTRIES_UNCONNECTED_TYPE_ID, &DOLTGRES_ENTRIES_UNCONNECTED_EXIT_OPS, &refused))
+	if ((asked &&
+		 !host_at_exit(&DOLTGRES_ENTRIES_UNCONNECTED_TYPE_ID, &DOLTGRES_ENTRIES_UNCONNECTED_EXIT_OPS, &refused)) ||
+		!host_at_exit(&DOLTGRES_ENTRIES_REGISTERED_TYPE_ID, &DOLTGRES_ENTRIES_REGISTERED_EXIT_OPS, &refused))
 	{
 		*frame->error = pghost_raised(&refused);
 		return;
+	}
+	for (;;)
+	{
+		bool		registered;
+
+		if (!doltgres_copying_register(raise, database, &registered, frame->error))
+			return;
+		if (registered)
+			break;
+		if (!pg_calls_latch_sleep(raise, DOLTGRES_ENTRIES_COPY_NAP, frame->error))
+			return;
 	}
 	if (!pg_calls_injection_point(raise, "doltgres-fold-worker-connect", frame->error) ||
 		!pg_calls_worker_connect_database(raise, catalog, database, frame->error))
 		return;
 	doltgres_entries_fold_connected = true;
+	{
+		static const char panicked[] = "a fold worker panicked at its injection point";
+		HostIoIo	io = pghost_io(raise);
+		HostError	failed;
+		bool		panicking;
+
+		if (!host_injected(HOST_IO_IO_IO_DOORS(&io), "doltgres-fold-worker-panic", &panicking, &failed))
+		{
+			*frame->error = pghost_raised(&failed);
+			return;
+		}
+		if (panicking)
+			std_panic_nounwind(__FILE__, __LINE__, 1, panicked, sizeof(panicked) - 1);
+	}
 	for (;;)
 	{
 		HostIoIo	io = pghost_io(raise);
@@ -2982,7 +3270,9 @@ doltgres_entries_fold_work_body(void *frame_)
 
 /*
  * doltgres_entries_doltgres_fold_work is a fold worker: connected to the
- * database its argument names, it folds, largest first, each of the
+ * database its argument names, panicking without unwinding where a test
+ * attached doltgres-fold-worker-panic (bugs row 554), it folds, largest
+ * first, each of the
  * database's storages due a fold, every one holding a version when the
  * launcher started it on an ask, each in a transaction of its own as its
  * relation's owner with every setting at its built-in default, and ends
@@ -3000,14 +3290,16 @@ doltgres_entries_doltgres_fold_work(const PgCatalogCaps *caps, PgDatum main_arg,
 
 /*
  * doltgres_entries_doltgres_fold_relation folds a relation's storage now,
- * inside a fold worker's transaction as its owner, and answers whether it
- * installed a base; heap is the relation, or an index's table, whose horizon
- * bounds the fold. It first pauses at doltgres-fold-relation, with the
- * transaction's snapshot taken and the relation locked.
+ * inside a fold worker's or a VACUUM's transaction as its owner, and answers
+ * whether it installed a base; heap is the relation, or an index's table,
+ * whose horizon bounds the fold, and rolled_back reads rolled-back
+ * subtransactions' versions, as VACUUM's fold does. It first pauses at
+ * doltgres-fold-relation, with the transaction's snapshot taken and the
+ * relation locked.
  */
 bool
-doltgres_entries_doltgres_fold_relation(const PgCatalogCaps *caps, const PgRel *rel, const PgRel *heap, bool *result,
-										PgPgError *error)
+doltgres_entries_doltgres_fold_relation(const PgCatalogCaps *caps, const PgRel *rel, const PgRel *heap,
+										bool rolled_back, bool *result, PgPgError *error)
 {
 	HostIoIo	io = pghost_io(pg_CatalogCaps_may_raise(caps));
 	HostError	failed;
@@ -3017,7 +3309,7 @@ doltgres_entries_doltgres_fold_relation(const PgCatalogCaps *caps, const PgRel *
 		*error = pghost_raised(&failed);
 		return false;
 	}
-	return doltgres_entries_folded_now(caps, rel, heap, false, result, error);
+	return doltgres_entries_folded_now(caps, rel, heap, rolled_back, result, error);
 }
 
 /*
@@ -3177,10 +3469,10 @@ doltgres_entries_restartpoint_held_body(void *frame_)
 
 /*
  * doltgres_entries_doltgres_restartpoint_held says whether a restartpoint
- * whose redo point is the one given is held back, its redo point past the
- * record of a fold point a storage's slot holds unfolded or whose read past
- * it isn't done, so replay after a restart delivers every such record again,
- * in order. Once a hold has lasted longer than checkpoint_timeout, each
+ * whose redo point is the one given is held back, its redo point past where
+ * the read of the record of a fold point a storage's slot holds unfolded, or
+ * whose read past it isn't done, starts, so replay after a restart delivers
+ * every such record and its fold's statuses records again, in order. Once a hold has lasted longer than checkpoint_timeout, each
  * restartpoint it skips reports it at WARNING, naming the storage, why it is
  * unfolded, how long it has been held, and the WAL it keeps.
  */
@@ -3199,14 +3491,16 @@ doltgres_entries_doltgres_restartpoint_held(const PgCaps *caps, uint64 redo, boo
  * doltgres_entries_doltgres_commit_registered stores a commit's top-level
  * xid and the end of its commit record, the backend's last inserted, in this
  * process's own slot, inside RecordTransactionCommit's critical section, for
- * a transaction whose room this process took.
+ * a transaction whose room this process took, keeping the end for the
+ * transaction's end to mark its storages with (bugs row 576).
  */
 bool
 doltgres_entries_doltgres_commit_registered(const PgCleanup *caps, PgPgError *error)
 {
 	HostXid		top = {pg_calls_top_xid_if_any()};
 
-	txn_status_registered(&DOLTGRES_KINDS_COMMITS, top, pg_calls_last_record_end());
+	doltgres_entries_transaction_end = pg_calls_last_record_end();
+	txn_status_registered(&DOLTGRES_KINDS_COMMITS, top, doltgres_entries_transaction_end);
 	return true;
 }
 
@@ -3214,12 +3508,51 @@ doltgres_entries_doltgres_commit_registered(const PgCleanup *caps, PgPgError *er
  * doltgres_entries_doltgres_prepared_registered stores the commit of the
  * prepared transaction prepared_committing readied, with the end of its
  * commit record, in this process's own slot, inside
- * RecordTransactionCommitPrepared's critical section.
+ * RecordTransactionCommitPrepared's critical section, and counts the
+ * finish, after the record and with no way to fail (bugs row 576).
  */
 bool
 doltgres_entries_doltgres_prepared_registered(const PgCleanup *caps, PgPgError *error)
 {
 	txn_status_prepared_registered(&DOLTGRES_KINDS_COMMITS, pg_calls_last_record_end());
+	txn_state_finish_counted(doltgres_entries_finishes);
+	return true;
+}
+
+/*
+ * doltgres_entries_doltgres_abort_registered stores a top-level abort's xid
+ * and the end of its abort record, the backend's last inserted, in this
+ * process's own slot, inside RecordTransactionAbort's critical section, for
+ * a transaction whose room this process took, so that a free space map spill
+ * of it passes at that end on a primary and its standbys alike (bugs row
+ * 484), keeping the end for the abort's marks of its storages (bugs row
+ * 576); a subtransaction's abort stores nothing.
+ */
+bool
+doltgres_entries_doltgres_abort_registered(const PgCleanup *caps, bool subtransaction, PgPgError *error)
+{
+	HostXid		top = {pg_calls_top_xid_if_any()};
+
+	if (!subtransaction)
+	{
+		doltgres_entries_transaction_end = pg_calls_last_record_end();
+		txn_status_aborted_registered(&DOLTGRES_KINDS_COMMITS, top, doltgres_entries_transaction_end);
+	}
+	return true;
+}
+
+/*
+ * doltgres_entries_doltgres_prepared_aborted stores the abort of the
+ * prepared transaction prepared_committing readied, with the end of its
+ * abort record, in this process's own slot, inside
+ * RecordTransactionAbortPrepared's critical section (bugs row 484), and
+ * counts the finish (bugs row 576).
+ */
+bool
+doltgres_entries_doltgres_prepared_aborted(const PgCleanup *caps, PgPgError *error)
+{
+	txn_status_prepared_aborted(&DOLTGRES_KINDS_COMMITS, pg_calls_last_record_end());
+	txn_state_finish_counted(doltgres_entries_finishes);
 	return true;
 }
 
@@ -3250,6 +3583,49 @@ doltgres_entries_doltgres_redo_committed(const PgCaps *caps, uint32 xid, uint64 
 		return false;
 	if (loaded)
 		shmem_delta_ask_fold();
+	return true;
+}
+
+/*
+ * doltgres_entries_doltgres_clog_bound lowers the oldest xid the commit log
+ * keeps to the oldest xid the commit status table holds an entry of, which
+ * every unfolded version's top-level writer keeps, so no truncation passes a
+ * status an unfolded version names (H4; bugs row 104), in a primary's
+ * vac_truncate_clog.
+ */
+bool
+doltgres_entries_doltgres_clog_bound(const PgCaps *caps, uint32 xid, uint32 *result, PgPgError *error)
+{
+	HostIoIo	io = pghost_io(pg_Caps_may_raise(caps));
+	uint64		wide;
+	uint64		oldest;
+	bool		some;
+	HostError	failed;
+
+	if (!pg_calls_widened_xid(pg_Caps_may_raise(caps), xid, &wide, error) ||
+		!doltgres_entries_raised(txn_status_oldest(&io, &some, &oldest, &failed), &failed, error))
+		return false;
+	*result = some && oldest < wide ? (uint32) oldest : xid;
+	return true;
+}
+
+/*
+ * doltgres_entries_doltgres_clog_truncate lowers a standby's replayed
+ * truncation's oldest xid as clog_bound does, whose identity trees its own
+ * restartpoints save, and answers the page to truncate at: the record's own
+ * page when it kept its xid, else the lowered xid's, as clog.c's
+ * TransactionIdToPage computes it (H4; bugs row 104).
+ */
+bool
+doltgres_entries_doltgres_clog_truncate(const PgCaps *caps, uint32 *oldest, int64 pageno, int32 per_page,
+										int64 *result, PgPgError *error)
+{
+	uint32		bounded;
+
+	if (!doltgres_entries_doltgres_clog_bound(caps, *oldest, &bounded, error))
+		return false;
+	*result = bounded == *oldest ? pageno : (int64) bounded / per_page;
+	*oldest = bounded;
 	return true;
 }
 
@@ -3306,10 +3682,12 @@ doltgres_entries_redo_done_pad(void *frame_)
 }
 
 /*
- * doltgres_entries_redo_done_body takes out the built nodes, then gathers the
- * prepared transactions' xids, growing the buffer until they fit, and takes
- * out the chunks of every other running writer, and removes the copy of each
- * creation still kept, whose transaction never committed (bugs row 404).
+ * doltgres_entries_redo_done_body starts every storage's state dirty, since
+ * no replayed transaction's end marked it (bugs row 576), takes out the
+ * built nodes, then gathers the prepared transactions' xids, growing the
+ * buffer until they fit, and takes out the chunks of every other running
+ * writer, and removes the copy of each creation still kept, whose
+ * transaction never committed (bugs row 404).
  */
 static void
 doltgres_entries_redo_done_body(void *frame_)
@@ -3321,7 +3699,8 @@ doltgres_entries_redo_done_body(void *frame_)
 	static const uint8 zero = 0;
 
 	store_databases_moves_freed();
-	if (!doltgres_entries_raised(txn_memtable_branch_every_nodes_taken(&io,
+	if (!doltgres_entries_raised(txn_state_all_started_dirty(&io, &failed), &failed, frame->error) ||
+		!doltgres_entries_raised(txn_memtable_branch_every_nodes_taken(&io,
 																	   doltgres_entries_doltgres_redo_done_closure_0,
 																	   NULL, NULL, &failed), &failed, frame->error))
 		return;
@@ -3508,7 +3887,7 @@ doltgres_entries_redo_aborted_body(void *frame_)
 		if (!pg_calls_widened_xid(pg_Caps_may_raise(frame->caps), aborted, &xid.f0, frame->error))
 			return;
 		io = pghost_io(pg_Caps_may_raise(frame->caps));
-		if (!txn_spill_redo_aborted(&io, xid.f0, pg_calls_record_end(frame->record), &failed) ||
+		if (!txn_status_redo_aborted(&io, xid, pg_calls_record_end(frame->record), &failed) ||
 			!store_databases_redo_settled(&io, NULL, xid.f0, false, &loaded, &failed))
 		{
 			doltgres_entries_raised(false, &failed, frame->error);
@@ -3536,9 +3915,9 @@ doltgres_entries_redo_aborted_body(void *frame_)
  * deltas the built nodes of every storage a replayed abort drops, at the
  * start of xact_redo, before any branch's DropRelationFiles, so an aborted
  * rewrite's Chunk records leave nothing on a standby that never promotes; a
- * record of another kind drops none. It first marks the replayed aborted
- * transaction's free space map spills with the record's end, as its abort
- * marked them on its primary, and settles a creation recovery kept for its
+ * record of another kind drops none. It first stores the record's end as the
+ * replayed aborted transaction's outcome, as its abort registered it on its
+ * primary (bugs row 484), and settles a creation recovery kept for its
  * transaction's outcome, removing its copy (bugs row 404).
  */
 bool
@@ -3685,9 +4064,11 @@ doltgres_entries_doltgres_running_replayed(const PgCaps *caps, const PgWalRecord
 
 /*
  * doltgres_entries_doltgres_prepared_committing readies a prepared
- * transaction's commit registration in RecordTransactionCommitPrepared,
- * ahead of its critical section: this process's last pair moved, and the
- * transaction's entry pointed at it.
+ * transaction's commit registration in RecordTransactionCommitPrepared, or
+ * its abort's in RecordTransactionAbortPrepared (bugs row 484), ahead of its
+ * critical section: this process's last pair moved, the transaction's entry
+ * pointed at it, and the record counting finished prepared transactions
+ * found for the registration to count the finish (bugs row 576).
  */
 bool
 doltgres_entries_doltgres_prepared_committing(const PgCaps *caps, uint32 xid, PgPgError *error)
@@ -3700,7 +4081,8 @@ doltgres_entries_doltgres_prepared_committing(const PgCaps *caps, uint32 xid, Pg
 	if (!pg_calls_widened_xid(raise, xid, &wide.f0, error))
 		return false;
 	io = pghost_io(raise);
-	return doltgres_entries_raised(txn_status_prepared_committing(&io, wide, &failed), &failed, error);
+	return doltgres_entries_raised(txn_state_finishes_record(&doltgres_entries_finishes, &failed) &&
+								   txn_status_prepared_committing(&io, wide, &failed), &failed, error);
 }
 
 /*
@@ -4147,6 +4529,7 @@ typedef struct doltgres_entries_redo_repository_frame_t
 {
 	HostIoIo   *io;
 	uint32		database;
+	uint32		replaying;
 	StdArcInner **result;
 	PgPgError  *error;
 	bool		ok;
@@ -4186,12 +4569,31 @@ doltgres_entries_redo_repository_body(void *frame_)
 	doltgres_entries_redo_repository_found_t found = {frame->database};
 	const std_TupleU32U32_t *listed = NULL;
 	ChunksErrorError failed;
+	HostError	unmarked;
 	RepoRepo	repo;
+	bool		marked;
 
+	if (frame->replaying != 0 && frame->database != frame->replaying)
+	{
+		*frame->result = NULL;
+		frame->ok = true;
+		return;
+	}
 	doltgres_entries_redone_locked(frame->io, doltgres_entries_redo_repository_closure_0, &found);
 	if (found.repo != NULL)
 	{
 		*frame->result = found.repo;
+		frame->ok = true;
+		return;
+	}
+	if (!txn_state_marked(frame->io, frame->database, &marked, &unmarked))
+	{
+		*frame->error = pghost_raised(&unmarked);
+		return;
+	}
+	if (marked)
+	{
+		*frame->result = NULL;
 		frame->ok = true;
 		return;
 	}
@@ -4237,22 +4639,35 @@ doltgres_entries_redo_repository_body(void *frame_)
 }
 
 /*
+ * doltgres_entries_replay_touched is whether the start's replay of a
+ * database's records from its behind record redid one of them (bugs row 549).
+ */
+static bool doltgres_entries_replay_touched;
+
+/*
  * doltgres_entries_redo_repository returns the repository of a database a
  * record names, opened in the directory the repositories' list gives it at
  * the process's first record of that database and held after, and refuses a
  * database with no repository as data corruption, or gives none before
  * consistency, since a drop or move of the database the save already holds
- * removed it (bugs row 374). It clones the table's Arc, since the table and
- * the caller share the repository.
+ * removed it (bugs row 374). It gives none for a database this start's loader
+ * skipped, whose records the WAL its behind record holds replays at a later
+ * start, and in a start's replay of a database's records from its behind
+ * record, none for any other database, whose records the replay passes over
+ * (bugs row 549). It clones the table's Arc, since the table and the caller
+ * share the repository.
  */
 static bool
-doltgres_entries_redo_repository(HostIoIo *io, uint32 database, StdArcInner **result, PgPgError *error)
+doltgres_entries_redo_repository(HostIoIo *io, uint32 database, uint32 replaying, StdArcInner **result,
+								 PgPgError *error)
 {
-	doltgres_entries_redo_repository_frame_t frame = {.io = io, .database = database, .result = result,
-	.error = error};
+	doltgres_entries_redo_repository_frame_t frame = {.io = io, .database = database, .replaying = replaying,
+	.result = result, .error = error};
 
 	std_landing(&frame, doltgres_entries_redo_repository_body, doltgres_entries_redo_repository_pad);
 	doltgres_entries_redo_repository_pad(&frame);
+	if (frame.ok && replaying != 0 && *result != NULL)
+		doltgres_entries_replay_touched = true;
 	return frame.ok;
 }
 
@@ -4314,7 +4729,7 @@ doltgres_entries_startup_folds_body(void *frame_)
 		PgPgError	failed;
 		bool		folded;
 
-		if (!doltgres_entries_redo_repository(frame->io, due->storage.database, &frame->repo, &failed))
+		if (!doltgres_entries_redo_repository(frame->io, due->storage.database, 0, &frame->repo, &failed))
 		{
 			*frame->error = pghost_held(&failed);
 			return;
@@ -4378,6 +4793,7 @@ typedef struct doltgres_entries_replayed_frame_t
 {
 	const PgCaps *caps;
 	const HostStorage *storage;
+	uint32		replaying;
 	TxnStateMade *made;
 	const HostStorage *toast;
 	DoltgresEntriesRedo redo;
@@ -4428,7 +4844,8 @@ doltgres_entries_replayed_body(void *frame_)
 		(present && frame->toast != NULL &&
 		 !doltgres_entries_redo_present(raise, &frame->io, frame->toast, &present, frame->error)) ||
 		(present &&
-		 !doltgres_entries_redo_repository(&frame->io, frame->storage->database, &frame->repo, frame->error)))
+		 !doltgres_entries_redo_repository(&frame->io, frame->storage->database, frame->replaying, &frame->repo,
+										   frame->error)))
 		return;
 	if (!present || frame->repo == NULL)
 	{
@@ -4506,11 +4923,11 @@ doltgres_entries_storage_replayed(HostStorage *storage)
  * precedes a move of it, in place, since the redo reads the record's own.
  */
 static bool
-doltgres_entries_replayed(const PgCaps *caps, HostStorage *storage, TxnStateMade *made, HostStorage *toast,
-						  DoltgresEntriesRedo redo, void *captures, PgPgError *error)
+doltgres_entries_replayed(const PgCaps *caps, HostStorage *storage, uint32 replaying, TxnStateMade *made,
+						  HostStorage *toast, DoltgresEntriesRedo redo, void *captures, PgPgError *error)
 {
-	doltgres_entries_replayed_frame_t frame = {.caps = caps, .storage = storage, .made = made, .toast = toast,
-	.redo = redo, .captures = captures, .error = error};
+	doltgres_entries_replayed_frame_t frame = {.caps = caps, .storage = storage, .replaying = replaying, .made = made,
+	.toast = toast, .redo = redo, .captures = captures, .error = error};
 
 	doltgres_entries_storage_replayed(storage);
 	if (toast != NULL)
@@ -4662,7 +5079,7 @@ doltgres_entries_outcomes_read(doltgres_entries_outcome_frame_t *frame, doltgres
 
 		std_vec_with_capacity_Checked(&frame->read, cap, DOLTGRES_ENTRIES_OUTCOME);
 		frame->read_live = true;
-		if (!pg_calls_wal_outcomes(pghost_pg_raise(&raise), from, frame->point, frame->read.ptr,
+		if (!pg_calls_wal_outcomes(pghost_pg_raise(&raise), from, frame->point, 0, frame->read.ptr,
 								   cap * sizeof(doltgres_entries_Outcome_t), &count, &failed))
 		{
 			*frame->error = pghost_held(&failed);
@@ -4895,6 +5312,20 @@ doltgres_entries_doltgres_rmgr_redo_closure_10(void *captures, HostIoIo *io, Tre
 	return txn_vacuum_redo_freed(io, store, held, toast, c->record, &c->page, c->end, past ? &c->run : NULL, error);
 }
 
+/* doltgres_entries_doltgres_rmgr_redo_closure_13 is a truncation's redo, left out past a base the record ends at or before. */
+static bool
+doltgres_entries_doltgres_rmgr_redo_closure_13(void *captures, HostIoIo *io, TreesStoreNodeStore store,
+											   const HostSharedHeld *held, const HostSharedHeld *toast,
+											   HostError *error)
+{
+	doltgres_entries_redone_t *c = captures;
+	bool		past;
+
+	if (!doltgres_entries_based(io, held, NULL, c, &past, error))
+		return false;
+	return past || txn_vacuum_redo_truncated(io, store, held, c->record, &c->page, c->end, error);
+}
+
 /* doltgres_entries_doltgres_rmgr_redo_closure_11 is a carried map's redo: its spaced value ids replayed. */
 static bool
 doltgres_entries_doltgres_rmgr_redo_closure_11(void *captures, HostIoIo *io, TreesStoreNodeStore store,
@@ -4918,6 +5349,25 @@ doltgres_entries_doltgres_rmgr_redo_closure_12(void *captures, HostIoIo *io, Tre
 }
 
 /*
+ * doltgres_entries_Redone is the record a redo replays: its kind's value, its
+ * info, its body, its start and end, and its transaction, and in a start's
+ * replay of a database's records from its behind record, the timeline it
+ * reads on and the database it replays, both 0 in Postgres' redo.
+ */
+typedef struct doltgres_entries_Redone
+{
+	uint8		kind;
+	uint8		info;
+	const uint8 *body;
+	size_t		body_len;
+	uint64		start;
+	uint64		end;
+	uint32		xid;
+	uint32		timeline;
+	uint32		database;
+} doltgres_entries_Redone;
+
+/*
  * doltgres_entries_doltgres_rmgr_redo_frame_t is rmgr_redo's state across its
  * pad: the record decoded, each while live, a row change's out-of-line
  * values, and a base's fold's repository, reader, and state, or a chunk's
@@ -4926,9 +5376,11 @@ doltgres_entries_doltgres_rmgr_redo_closure_12(void *captures, HostIoIo *io, Tre
 typedef struct doltgres_entries_doltgres_rmgr_redo_frame_t
 {
 	const PgCaps *caps;
-	const PgWalRecord *record;
+	doltgres_entries_Redone redone;
 	PgPgError  *error;
 	bool		ok;
+	/* dropped is whether a replay redid its database's drop, which ends it. */
+	bool		dropped;
 	HostIoIo	io;
 	TxnRecordCompletion completion;
 	bool		completion_live;
@@ -5024,14 +5476,14 @@ doltgres_entries_row_changed(doltgres_entries_doltgres_rmgr_redo_frame_t *frame,
 		TxnStateMade made = {.key = {.tag = TXN_BASE_KEY_NONE}, .table = frame->change.table, .has_index = true,
 		.index = frame->change.index};
 
-		c.end = pg_calls_record_end(frame->record);
-		return doltgres_entries_replayed(frame->caps, &frame->change.storage, &made, NULL,
+		c.end = frame->redone.end;
+		return doltgres_entries_replayed(frame->caps, &frame->change.storage, frame->redone.database, &made, NULL,
 										 doltgres_entries_doltgres_rmgr_redo_closure_2, &c, frame->error);
 	}
 	if (!txn_record_RowChange_put(&frame->change, &put))
 	{
-		c.end = pg_calls_record_end(frame->record);
-		return doltgres_entries_replayed(frame->caps, &frame->change.storage, NULL, NULL,
+		c.end = frame->redone.end;
+		return doltgres_entries_replayed(frame->caps, &frame->change.storage, frame->redone.database, NULL, NULL,
 										 doltgres_entries_doltgres_rmgr_redo_closure_3, &c, frame->error);
 	}
 	toast.tablespace = frame->change.toast.tablespace;
@@ -5047,9 +5499,9 @@ doltgres_entries_row_changed(doltgres_entries_doltgres_rmgr_redo_frame_t *frame,
 
 		std_vec_push_Checked(&frame->entries, &entry, sizeof(TxnValuesEntry), _Alignof(TxnValuesEntry));
 	}
-	c.end = pg_calls_record_end(frame->record);
+	c.end = frame->redone.end;
 	c.entries = &frame->entries;
-	return doltgres_entries_replayed(frame->caps, &frame->change.storage, NULL,
+	return doltgres_entries_replayed(frame->caps, &frame->change.storage, frame->redone.database, NULL,
 									 frame->change.has_toast ? &toast : NULL,
 									 doltgres_entries_doltgres_rmgr_redo_closure_6, &c, frame->error);
 }
@@ -5083,14 +5535,15 @@ doltgres_entries_base_advanced(doltgres_entries_doltgres_rmgr_redo_frame_t *fram
 	frame->advanced_live = true;
 	doltgres_entries_storage_replayed(&advanced->storage);
 	frame->io = pghost_io(raise);
-	start = pg_calls_record_start(frame->record);
-	end = pg_calls_record_end(frame->record);
+	start = frame->redone.start;
+	end = frame->redone.end;
 	if (!txn_fold_statuses_replayed(&frame->io, advanced, start, end, &from, &frame->decided, &failed))
 		return doltgres_entries_redo_raised(frame, &failed);
 	frame->decided_live = true;
 	if (!doltgres_entries_redo_present(raise, &frame->io, &advanced->storage, &present, frame->error) ||
 		(present &&
-		 !doltgres_entries_redo_repository(&frame->io, advanced->storage.database, &frame->repo, frame->error)))
+		 !doltgres_entries_redo_repository(&frame->io, advanced->storage.database, frame->redone.database,
+										   &frame->repo, frame->error)))
 		return false;
 	if (!present || frame->repo == NULL)
 		return true;
@@ -5133,11 +5586,12 @@ doltgres_entries_base_advanced(doltgres_entries_doltgres_rmgr_redo_frame_t *fram
 
 /* doltgres_entries_redo_own returns the own number of a database's repository, held only for the call, when it has one. */
 static bool
-doltgres_entries_redo_own(HostIoIo *io, uint32 database, bool *found, uint32 *result, PgPgError *error)
+doltgres_entries_redo_own(HostIoIo *io, uint32 database, uint32 replaying, bool *found, uint32 *result,
+						  PgPgError *error)
 {
 	StdArcInner *repo;
 
-	if (!doltgres_entries_redo_repository(io, database, &repo, error))
+	if (!doltgres_entries_redo_repository(io, database, replaying, &repo, error))
 		return false;
 	*found = repo != NULL;
 	if (*found)
@@ -5166,8 +5620,8 @@ doltgres_entries_row_change_redone(doltgres_entries_doltgres_rmgr_redo_frame_t *
 			return doltgres_entries_redo_raised(frame, &failed);
 		frame->completion_live = true;
 		c.record = &frame->completion;
-		c.end = pg_calls_record_end(frame->record);
-		return doltgres_entries_replayed(frame->caps, &frame->completion.storage, NULL, NULL,
+		c.end = frame->redone.end;
+		return doltgres_entries_replayed(frame->caps, &frame->completion.storage, frame->redone.database, NULL, NULL,
 										 doltgres_entries_doltgres_rmgr_redo_closure_0, &c, frame->error);
 	}
 	if (!txn_record_Spent_is(body, body_len, &is, &failed))
@@ -5177,8 +5631,8 @@ doltgres_entries_row_change_redone(doltgres_entries_doltgres_rmgr_redo_frame_t *
 	if (!txn_record_Spent_decode(body, body_len, &spent, &failed))
 		return doltgres_entries_redo_raised(frame, &failed);
 	c.record = &spent;
-	c.end = pg_calls_record_end(frame->record);
-	return doltgres_entries_replayed(frame->caps, &spent.storage, NULL, NULL,
+	c.end = frame->redone.end;
+	return doltgres_entries_replayed(frame->caps, &spent.storage, frame->redone.database, NULL, NULL,
 									 doltgres_entries_doltgres_rmgr_redo_closure_1, &c, frame->error);
 }
 
@@ -5206,7 +5660,7 @@ doltgres_entries_chunk_redone(doltgres_entries_doltgres_rmgr_redo_frame_t *frame
 		frame->chunk.node.tablespace = node.tablespace;
 	}
 	frame->io = pghost_io(pg_Caps_may_raise(frame->caps));
-	if (!doltgres_entries_redo_own(&frame->io, frame->chunk.repository, &found, &own, frame->error))
+	if (!doltgres_entries_redo_own(&frame->io, frame->chunk.repository, frame->redone.database, &found, &own, frame->error))
 		return false;
 	if (!found)
 		return true;
@@ -5214,7 +5668,7 @@ doltgres_entries_chunk_redone(doltgres_entries_doltgres_rmgr_redo_frame_t *frame
 		return doltgres_entries_redo_raised(frame, &failed);
 	frame->held_live = true;
 	frame->chunk_live = false;
-	if (!txn_blobs_redo(&frame->io, &frame->held, frame->chunk, pg_calls_record_end(frame->record), &failed))
+	if (!txn_blobs_redo(&frame->io, &frame->held, frame->chunk, frame->redone.end, &failed))
 		return doltgres_entries_redo_raised(frame, &failed);
 	return true;
 }
@@ -5236,12 +5690,12 @@ doltgres_entries_database_change_redone(doltgres_entries_doltgres_rmgr_redo_fram
 		return doltgres_entries_redo_raised(frame, &failed);
 	frame->database_change_live = true;
 	frame->io = pghost_io(pg_Caps_may_raise(frame->caps));
-	if (!doltgres_entries_redo_own(&frame->io, frame->database_change.repository, &found, &own, frame->error))
+	if (!doltgres_entries_redo_own(&frame->io, frame->database_change.repository, frame->redone.database, &found, &own, frame->error))
 		return false;
 	if (!found)
 		return true;
 	frame->database_change_live = false;
-	if (!txn_identity_redo(&frame->io, &frame->database_change, own, pg_calls_record_end(frame->record), &failed))
+	if (!txn_identity_redo(&frame->io, &frame->database_change, own, frame->redone.end, &failed))
 		return doltgres_entries_redo_raised(frame, &failed);
 	return true;
 }
@@ -5263,9 +5717,9 @@ doltgres_entries_tids_freed_redone(doltgres_entries_doltgres_rmgr_redo_frame_t *
 		!pg_calls_resolve_conflict(pg_Caps_may_raise(frame->caps), frame->freed.horizon, s->tablespace, s->database,
 								   s->relation, frame->error))
 		return false;
-	c.end = pg_calls_record_end(frame->record);
+	c.end = frame->redone.end;
 	c.record = &frame->freed;
-	return doltgres_entries_replayed(frame->caps, &frame->freed.storage, NULL,
+	return doltgres_entries_replayed(frame->caps, &frame->freed.storage, frame->redone.database, NULL,
 									 frame->freed.has_values ? &frame->freed.values.f0 : NULL,
 									 doltgres_entries_doltgres_rmgr_redo_closure_10, &c, frame->error);
 }
@@ -5293,7 +5747,7 @@ doltgres_entries_moved_redone(doltgres_entries_doltgres_rmgr_redo_frame_t *frame
 	frame->io = pghost_io(pg_Caps_may_raise(frame->caps));
 	doltgres_entries_redone_released(&frame->io);
 	return doltgres_entries_raised(store_databases_redo_moved(&frame->io, body, body_len,
-															  pg_calls_record_end(frame->record), &failed),
+															  frame->redone.end, &failed),
 								   &failed, frame->error);
 }
 
@@ -5304,13 +5758,36 @@ doltgres_entries_created_redone(doltgres_entries_doltgres_rmgr_redo_frame_t *fra
 	HostXid		xid;
 	HostError	failed;
 
-	if (!pg_calls_widened_xid(pg_Caps_may_raise(frame->caps), pg_calls_record_xid(frame->record), &xid.f0,
+	if (!pg_calls_widened_xid(pg_Caps_may_raise(frame->caps), frame->redone.xid, &xid.f0,
 							  frame->error))
 		return false;
 	frame->io = pghost_io(pg_Caps_may_raise(frame->caps));
 	return doltgres_entries_raised(store_databases_redo_created(&frame->io, body, body_len, xid.f0,
-																pg_calls_record_end(frame->record), &failed),
+																frame->redone.end, &failed),
 								   &failed, frame->error);
+}
+
+/*
+ * doltgres_entries_named_replayed answers whether the redo redoes a drop's or
+ * a move's record: always in Postgres' redo, and in a start's replay only of
+ * the database it replays, whose own drop and move it redoes as Postgres'
+ * redo would (bugs row 549).
+ */
+static bool
+doltgres_entries_named_replayed(doltgres_entries_doltgres_rmgr_redo_frame_t *frame, const uint8 *body,
+								size_t body_len, bool moved, bool *result)
+{
+	uint32		database;
+	HostError	failed;
+
+	*result = true;
+	if (frame->redone.database == 0)
+		return true;
+	if (!store_databases_named(body, body_len, moved, &database, &failed))
+		return doltgres_entries_redo_raised(frame, &failed);
+	*result = database == frame->redone.database;
+	doltgres_entries_replay_touched = doltgres_entries_replay_touched || *result;
+	return true;
 }
 
 /* doltgres_entries_doltgres_rmgr_redo_body replays the record through the redo of the crate that owns its kind. */
@@ -5318,7 +5795,7 @@ static void
 doltgres_entries_doltgres_rmgr_redo_body(void *frame_)
 {
 	doltgres_entries_doltgres_rmgr_redo_frame_t *frame = frame_;
-	doltgres_entries_redone_t c = {.page = doltgres_entries_page(), .end = pg_calls_record_end(frame->record)};
+	doltgres_entries_redone_t c = {.page = doltgres_entries_page(), .end = frame->redone.end};
 	uint8		info;
 	size_t		body_len;
 	const uint8 *body;
@@ -5326,11 +5803,14 @@ doltgres_entries_doltgres_rmgr_redo_body(void *frame_)
 	HostError	failed;
 	TxnRecordStorageEmptied emptied;
 	TxnRecordPageLeft left;
+	TxnRecordTidsTruncated truncated;
+	bool		is;
 
 	pghost_delta_recovery_fold(doltgres_entries_startup_folds);
-	info = pg_calls_record_info(frame->record);
-	body = pg_calls_record_data(frame->record, &body_len);
-	if (!host_WalKind_of(pg_calls_record_kind(frame->record), &kind))
+	info = frame->redone.info;
+	body = frame->redone.body;
+	body_len = frame->redone.body_len;
+	if (!host_WalKind_of(frame->redone.kind, &kind))
 	{
 		pg_calls_unknown_kind(info);
 		frame->ok = true;
@@ -5359,7 +5839,7 @@ doltgres_entries_doltgres_rmgr_redo_body(void *frame_)
 				doltgres_entries_redo_raised(frame, &failed);
 				return;
 			}
-			frame->ok = doltgres_entries_replayed(frame->caps, &emptied.storage, NULL, NULL,
+			frame->ok = doltgres_entries_replayed(frame->caps, &emptied.storage, frame->redone.database, NULL, NULL,
 												  doltgres_entries_doltgres_rmgr_redo_closure_7, &c, frame->error);
 			return;
 		case HOST_WAL_KIND_CHUNK:
@@ -5375,7 +5855,7 @@ doltgres_entries_doltgres_rmgr_redo_body(void *frame_)
 				return;
 			}
 			c.record = &left;
-			frame->ok = doltgres_entries_replayed(frame->caps, &left.storage, NULL, NULL,
+			frame->ok = doltgres_entries_replayed(frame->caps, &left.storage, frame->redone.database, NULL, NULL,
 												  doltgres_entries_doltgres_rmgr_redo_closure_8, &c, frame->error);
 			return;
 		case HOST_WAL_KIND_TIDS_FREED:
@@ -5390,8 +5870,18 @@ doltgres_entries_doltgres_rmgr_redo_body(void *frame_)
 			frame->carried_live = true;
 			c.page.most = pg_calls_max_heap_tuples_per_page();
 			c.record = &frame->carried;
-			frame->ok = doltgres_entries_replayed(frame->caps, &frame->carried.storage, NULL, NULL,
+			frame->ok = doltgres_entries_replayed(frame->caps, &frame->carried.storage, frame->redone.database, NULL, NULL,
 												  doltgres_entries_doltgres_rmgr_redo_closure_11, &c, frame->error);
+			return;
+		case HOST_WAL_KIND_TIDS_TRUNCATED:
+			if (!txn_record_TidsTruncated_decode(body, body_len, &truncated, &failed))
+			{
+				doltgres_entries_redo_raised(frame, &failed);
+				return;
+			}
+			c.record = &truncated;
+			frame->ok = doltgres_entries_replayed(frame->caps, &truncated.storage, frame->redone.database, NULL, NULL,
+												  doltgres_entries_doltgres_rmgr_redo_closure_13, &c, frame->error);
 			return;
 		case HOST_WAL_KIND_FOLD_STATUSES:
 			if (!txn_record_FoldStatuses_decode(body, body_len, &frame->statuses, &failed))
@@ -5400,7 +5890,8 @@ doltgres_entries_doltgres_rmgr_redo_body(void *frame_)
 				return;
 			}
 			frame->statuses_live = true;
-			txn_fold_statuses_redone(&frame->statuses, pg_calls_record_start(frame->record));
+			if (frame->redone.database == 0 || frame->statuses.storage.database == frame->redone.database)
+				txn_fold_statuses_redone(&frame->statuses, frame->redone.start);
 			frame->ok = true;
 			return;
 		case HOST_WAL_KIND_CARRY_UNLISTED:
@@ -5411,21 +5902,28 @@ doltgres_entries_doltgres_rmgr_redo_body(void *frame_)
 			}
 			frame->unlisted_live = true;
 			c.record = &frame->unlisted;
-			frame->ok = doltgres_entries_replayed(frame->caps, &frame->unlisted.storage, NULL, NULL,
+			frame->ok = doltgres_entries_replayed(frame->caps, &frame->unlisted.storage, frame->redone.database, NULL, NULL,
 												  doltgres_entries_doltgres_rmgr_redo_closure_12, &c, frame->error);
 			return;
 		case HOST_WAL_KIND_REPOSITORY_CREATED:
-			frame->ok = doltgres_entries_created_redone(frame, body, body_len);
+			frame->ok = frame->redone.database != 0 || doltgres_entries_created_redone(frame, body, body_len);
 			return;
 		case HOST_WAL_KIND_REPOSITORY_DROPPED:
-			frame->ok = doltgres_entries_store_redone(frame, store_databases_redo_dropped, true, body, body_len);
+			if (!doltgres_entries_named_replayed(frame, body, body_len, false, &is))
+				return;
+			frame->dropped = is && frame->redone.database != 0;
+			frame->ok = !is ||
+				doltgres_entries_store_redone(frame, store_databases_redo_dropped, true, body, body_len);
 			return;
 		case HOST_WAL_KIND_REPOSITORY_MOVED:
-			frame->ok = doltgres_entries_moved_redone(frame, body, body_len);
+			if (!doltgres_entries_named_replayed(frame, body, body_len, true, &is))
+				return;
+			frame->ok = !is || doltgres_entries_moved_redone(frame, body, body_len);
 			return;
 #ifdef USE_INJECTION_POINTS
 		case HOST_WAL_KIND_TEST:
-			frame->ok = doltgres_entries_testing_redo_test(frame->caps, body, body_len, frame->error);
+			frame->ok = frame->redone.database != 0 ||
+				doltgres_entries_testing_redo_test(frame->caps, body, body_len, frame->error);
 			return;
 #endif
 	}
@@ -5437,16 +5935,196 @@ doltgres_entries_doltgres_rmgr_redo_body(void *frame_)
  * doltgres_entries_doltgres_rmgr_redo replays one of the fork's WAL records
  * through the redo of the crate that owns its kind, in the startup process;
  * a kind no crate owns stops recovery, as Postgres' own resource managers
- * do.
+ * do. It and a start's replay of a database's records from its behind record
+ * share the dispatch, doltgres_entries_doltgres_rmgr_redo_body.
  */
 bool
 doltgres_entries_doltgres_rmgr_redo(const PgCaps *caps, const PgWalRecord *record, PgPgError *error)
 {
-	doltgres_entries_doltgres_rmgr_redo_frame_t frame = {.caps = caps, .record = record, .error = error};
+	doltgres_entries_doltgres_rmgr_redo_frame_t frame = {.caps = caps, .error = error};
 
+	frame.redone.kind = pg_calls_record_kind(record);
+	frame.redone.info = pg_calls_record_info(record);
+	frame.redone.body = pg_calls_record_data(record, &frame.redone.body_len);
+	frame.redone.start = pg_calls_record_start(record);
+	frame.redone.end = pg_calls_record_end(record);
+	frame.redone.xid = pg_calls_record_xid(record);
 	std_landing(&frame, doltgres_entries_doltgres_rmgr_redo_body, doltgres_entries_doltgres_rmgr_redo_pad);
 	doltgres_entries_doltgres_rmgr_redo_pad(&frame);
 	return frame.ok;
+}
+
+/*
+ * doltgres_entries_kept_outcomes stores, after a start's replay of a
+ * database's records, the outcome of each transaction whose commit or abort
+ * record starts between two positions on a timeline, as the redo of those
+ * records does, for each transaction the replay gave room (bugs row 549).
+ */
+static bool
+doltgres_entries_kept_outcomes(const PgCaps *caps, HostIoIo *io, HostLsn from, HostLsn to, uint32 timeline,
+							   PgPgError *error)
+{
+	const PgMayRaise *raise = pg_Caps_may_raise(caps);
+	StdVec		read;
+	size_t		cap = 64;
+	size_t		count;
+	bool		ok = true;
+
+	for (;;)
+	{
+		std_vec_with_capacity_Checked(&read, cap, DOLTGRES_ENTRIES_OUTCOME);
+		if (!pg_calls_wal_outcomes(raise, from, to, timeline, read.ptr, cap * sizeof(doltgres_entries_Outcome_t),
+								   &count, error))
+		{
+			std_vec_free_Checked(&read, DOLTGRES_ENTRIES_OUTCOME);
+			return false;
+		}
+		if (count <= cap)
+			break;
+		std_vec_free_Checked(&read, DOLTGRES_ENTRIES_OUTCOME);
+		cap = count;
+	}
+	for (size_t i = 0; ok && i < count; i++)
+	{
+		const doltgres_entries_Outcome_t *outcome = (const doltgres_entries_Outcome_t *) read.ptr + i;
+		uint64		ended = outcome->end & ~DOLTGRES_ENTRIES_ABORTED;
+		HostXid		wide;
+		HostError	failed;
+
+		ok = pg_calls_widened_xid(raise, (uint32) outcome->xid, &wide.f0, error) &&
+			doltgres_entries_raised((outcome->end & DOLTGRES_ENTRIES_ABORTED) != 0 ?
+									txn_status_redo_aborted(io, wide, ended, &failed) :
+									txn_status_redo_committed(io, wide, ended, &failed), &failed, error);
+	}
+	std_vec_free_Checked(&read, DOLTGRES_ENTRIES_OUTCOME);
+	return ok;
+}
+
+/*
+ * doltgres_entries_kept_replayed replays a database's fork records from its
+ * behind record's position to the start's redo point through the redo's
+ * dispatch, doltgres_entries_doltgres_rmgr_redo_body, before Postgres' redo,
+ * passing over every other database's (bugs row 549): it reads them one at a
+ * time from the kept WAL, each one's start bounding the fold's own reads of
+ * the WAL as replay's position does, and ends after the database's drop, then
+ * stores the outcomes the range's transaction records hold, and answers
+ * whether it read the range whole. A read of the WAL that fails
+ * frees what the replay made and marks the database, as a corrupt repository
+ * is at a start, its record kept for the next start. It records nothing
+ * durable that names its progress (the delta is in memory, manifests are
+ * written only by checkpoints, and a replayed fold's packs stay unlisted
+ * until a manifest names them), so a crash during it leaves the files as they
+ * were, and the next start replays the same range again.
+ */
+static bool
+doltgres_entries_kept_replayed(const PgCaps *caps, HostIoIo *io, uint32 database, HostLsn from, HostLsn to,
+							   bool *result, PgPgError *error)
+{
+	uint32		timeline;
+	HostLsn		upto;
+	HostLsn		at = from;
+	bool		ok = true;
+
+	*result = false;
+	store_kept_bound(io, to, &timeline, &upto);
+	for (;;)
+	{
+		doltgres_entries_doltgres_rmgr_redo_frame_t frame = {.caps = caps, .error = error};
+		HostForkRecord record;
+		HostError	failed;
+		bool		has;
+
+		if (!host_next_fork_record(HOST_IO_IO_IO_DOORS(io), at, PG_UINT32_MAX, false, upto, timeline, &has, &record,
+								   &failed))
+		{
+			char		context[96];
+			HostError	marking;
+
+			snprintf(context, sizeof(context), "database %u: the WAL its behind record holds isn't replayed",
+					 database);
+			if (!host_warn(HOST_IO_IO_IO_DOORS(io), &failed, context, &marking) ||
+				!txn_runs_dropped(io, database, &marking) || !txn_state_skipped(io, database, &marking))
+			{
+				*error = pghost_raised(&marking);
+				ok = false;
+			}
+			break;
+		}
+		if (!has)
+		{
+			*result = true;
+			break;
+		}
+		frame.redone.kind = record.f0;
+		frame.redone.body = record.f2.ptr;
+		frame.redone.body_len = record.f2.len;
+		frame.redone.start = record.f3;
+		frame.redone.end = record.f1;
+		frame.redone.timeline = timeline;
+		frame.redone.database = database;
+		txn_fold_replaying(record.f3, timeline);
+		std_landing(&frame, doltgres_entries_doltgres_rmgr_redo_body, doltgres_entries_doltgres_rmgr_redo_pad);
+		doltgres_entries_doltgres_rmgr_redo_pad(&frame);
+		at = record.f1;
+		std_vec_free_Checked(&record.f2, 1, 1);
+		if (!frame.ok)
+		{
+			ok = false;
+			break;
+		}
+		if (frame.dropped)
+		{
+			*result = true;
+			break;
+		}
+	}
+	txn_fold_replaying(0, 0);
+	return ok && (!*result || doltgres_entries_kept_outcomes(caps, io, from, to, timeline, error));
+}
+
+/*
+ * doltgres_entries_doltgres_startup_open is the startup process's open of
+ * every repository before the redo decision, in StartupXLOG, at the control
+ * file's redo point and, at a start from a base backup's label, the label's
+ * checkpoint, and its load of each repository's checkpoint runs into the
+ * delta, its pass over the behind records, its replay of each loaded
+ * database's records from its behind record's position, removing the record
+ * when the replay read none of the database's (bugs row 549), and its
+ * settling of each copied repository's creation by its transaction's outcome
+ * in the commit log, asking for folds of a committed one's loaded runs (bugs
+ * row 404).
+ */
+bool
+doltgres_entries_doltgres_startup_open(const PgCaps *caps, uint64 redo, uint64 label, PgPgError *error)
+{
+	HostIoIo	io = pghost_io(pg_Caps_may_raise(caps));
+	TxnInsertPage page = doltgres_entries_page();
+	HostError	failed;
+	StdVec		replays;
+	bool		loaded;
+	bool		ok;
+
+	std_vec_new(&replays, sizeof(std_TupleU32U64_t), _Alignof(std_TupleU32U64_t));
+	ok = doltgres_entries_raised(store_open_startup_open(&io, redo, label, &failed) &&
+								 store_databases_moves_load(HOST_IO_IO_READ_DOORS(&io), &failed) &&
+								 txn_runs_loaded(&io, &page, &failed) &&
+								 store_behind_started(&io, redo, &replays, &failed), &failed, error);
+	for (size_t k = 0; ok && k < replays.len; k++)
+	{
+		const std_TupleU32U64_t *database = &STD_VEC_AT(&replays, std_TupleU32U64_t, k);
+		bool		whole;
+
+		doltgres_entries_replay_touched = false;
+		ok = doltgres_entries_kept_replayed(caps, &io, database->f0, database->f1, redo, &whole, error) &&
+			(!whole || doltgres_entries_replay_touched ||
+			 doltgres_entries_raised(store_behind_replayed(&io, database->f0, &failed), &failed, error));
+	}
+	std_vec_free_Checked(&replays, sizeof(std_TupleU32U64_t), _Alignof(std_TupleU32U64_t));
+	if (!ok || !doltgres_entries_raised(store_databases_started(&io, &page, &loaded, &failed), &failed, error))
+		return false;
+	if (loaded)
+		shmem_delta_ask_fold();
+	return true;
 }
 
 /*
@@ -5697,6 +6375,29 @@ doltgres_entries_rmgr_desc_left(doltgres_entries_doltgres_rmgr_desc_frame_t *fra
 	return true;
 }
 
+/* doltgres_entries_rmgr_desc_truncated describes a VACUUM truncation: its storage and the blocks it keeps (bugs row 590). */
+static bool
+doltgres_entries_rmgr_desc_truncated(doltgres_entries_doltgres_rmgr_desc_frame_t *frame, const uint8 *body,
+									 size_t body_len, HostError *failed)
+{
+	StdFmtPiece pieces[] = {STD_FMT_LIT("rel "), STD_FMT_ARG(0), STD_FMT_LIT("/"), STD_FMT_ARG(1), STD_FMT_LIT("/"),
+	STD_FMT_ARG(2), STD_FMT_LIT("; to blocks "), STD_FMT_ARG(3)};
+	TxnRecordTidsTruncated truncated;
+	uint64		blocks;
+
+	if (!txn_record_TidsTruncated_decode(body, body_len, &truncated, failed))
+		return false;
+	blocks = truncated.to >> 16;
+	{
+		StdFmtArg	args[] = {{&truncated.storage.tablespace, std_u32_Display_fmt},
+		{&truncated.storage.database, std_u32_Display_fmt}, {&truncated.storage.relation, std_u32_Display_fmt},
+		{&blocks, std_u64_Display_fmt}};
+
+		doltgres_entries_described(frame, pieces, lengthof(pieces), args);
+	}
+	return true;
+}
+
 /* doltgres_entries_rmgr_desc_freed describes freed tids: the storage, the horizon, the freed and dead tids, and any cleared block. */
 static bool
 doltgres_entries_rmgr_desc_freed(doltgres_entries_doltgres_rmgr_desc_frame_t *frame, const uint8 *body,
@@ -5781,7 +6482,7 @@ doltgres_entries_rmgr_desc_unlisted(doltgres_entries_doltgres_rmgr_desc_frame_t 
 	return true;
 }
 
-/* doltgres_entries_rmgr_desc_statuses describes a fold's statuses: the storage, the fold point, the record's index, and how many aborted and killed writers it names. */
+/* doltgres_entries_rmgr_desc_statuses describes a fold's statuses: the storage, the fold point, the record's index, and how many aborted and killed writers and pruners it names. */
 static bool
 doltgres_entries_rmgr_desc_statuses(doltgres_entries_doltgres_rmgr_desc_frame_t *frame, const uint8 *body,
 									size_t body_len, HostError *failed)
@@ -5789,7 +6490,7 @@ doltgres_entries_rmgr_desc_statuses(doltgres_entries_doltgres_rmgr_desc_frame_t 
 	StdFmtPiece pieces[] = {STD_FMT_LIT("rel "), STD_FMT_ARG(0), STD_FMT_LIT("/"), STD_FMT_ARG(1), STD_FMT_LIT("/"),
 		STD_FMT_ARG(2), STD_FMT_LIT("; folded at "), STD_FMT_ARG(3), STD_FMT_LIT("/"), STD_FMT_ARG(4),
 		STD_FMT_LIT("; record "), STD_FMT_ARG(5), STD_FMT_LIT("; "), STD_FMT_ARG(6), STD_FMT_LIT(" aborted; "),
-	STD_FMT_ARG(7), STD_FMT_LIT(" killed")};
+	STD_FMT_ARG(7), STD_FMT_LIT(" killed; "), STD_FMT_ARG(8), STD_FMT_LIT(" pruned")};
 	const TxnRecordFoldStatuses *statuses = &frame->statuses;
 	uint64		high;
 	uint64		low;
@@ -5803,7 +6504,8 @@ doltgres_entries_rmgr_desc_statuses(doltgres_entries_doltgres_rmgr_desc_frame_t 
 		StdFmtArg	args[] = {{&statuses->storage.tablespace, std_u32_Display_fmt},
 		{&statuses->storage.database, std_u32_Display_fmt}, {&statuses->storage.relation, std_u32_Display_fmt},
 		{&high, std_u64_UpperHex_fmt}, {&low, std_u64_UpperHex_fmt}, {&statuses->index, std_u64_Display_fmt},
-		{&statuses->aborted.len, std_usize_Display_fmt}, {&statuses->killed.len, std_usize_Display_fmt}};
+		{&statuses->aborted.len, std_usize_Display_fmt}, {&statuses->killed.len, std_usize_Display_fmt},
+		{&statuses->pruned.len, std_usize_Display_fmt}};
 
 		doltgres_entries_described(frame, pieces, lengthof(pieces), args);
 	}
@@ -5860,6 +6562,9 @@ doltgres_entries_doltgres_rmgr_desc_body(void *frame_)
 				break;
 			case HOST_WAL_KIND_FOLD_STATUSES:
 				ok = doltgres_entries_rmgr_desc_statuses(frame, body, body_len, &failed);
+				break;
+			case HOST_WAL_KIND_TIDS_TRUNCATED:
+				ok = doltgres_entries_rmgr_desc_truncated(frame, body, body_len, &failed);
 				break;
 			case HOST_WAL_KIND_REPOSITORY_CREATED:
 				ok = store_databases_describe_created(body, body_len, &frame->text, &failed);
@@ -6413,9 +7118,8 @@ doltgres_entries_committing(const PgCatalogCaps *caps, PgPgError *error)
  * for folds of its loaded runs (bugs row 404).
  * Each end
  * clears the moves of the totals. It ends the settle's list at a commit, a
- * prepare, or an abort (the rewrite text's section 6). An abort first
- * settles the process's pending spill whose take-out of versions from the
- * memtable its error stopped, so the take-out ends there.
+ * prepare, or an abort (the rewrite text's section 6). An abort's steps
+ * report their failures at WARNING and raise nothing (bugs row 484).
  */
 bool
 doltgres_entries_doltgres_xact_ended(const PgCatalogCaps *caps, int32 event, void *arg, PgPgError *error)
@@ -6436,6 +7140,8 @@ doltgres_entries_doltgres_xact_ended(const PgCatalogCaps *caps, int32 event, voi
 		{
 			bool		relieved;
 
+			if (!doltgres_entries_prepared_marked(&io, &failed))
+				return doltgres_entries_raised(false, &failed, error);
 			do
 			{
 				if (!txn_spill_relieved_own(&io, &relieved, &failed))
@@ -6445,29 +7151,34 @@ doltgres_entries_doltgres_xact_ended(const PgCatalogCaps *caps, int32 event, voi
 			return doltgres_entries_raised(txn_state_held_totals_unknown(&io, &failed), &failed, error);
 		}
 		if (event == XACT_EVENT_PRE_COMMIT)
-			return doltgres_entries_committing(caps, error);
+			return doltgres_entries_raised(doltgres_entries_marking_gathered(&io, &failed), &failed, error) &&
+				doltgres_entries_committing(caps, error);
 	}
 	else if (end)
 	{
-		if (!doltgres_index_ended(&io, &failed) || !txn_state_ended(&io, &failed) ||
-			!txn_written_ended(&io, &failed) || !store_databases_creation_ended(&io, true, &settled, &failed))
+		if (event == XACT_EVENT_COMMIT)
+			doltgres_entries_committed_marked();
+		if (!doltgres_index_ended(&io, &failed) ||
+			!txn_state_ended(&io, &failed) ||
+			!txn_written_ended(&io, &failed) || !store_databases_creation_ended(&io, true, &settled, &failed) ||
+			!store_databases_move_ended(&io, true, &failed))
 			return doltgres_entries_raised(false, &failed, error);
 		if (settled)
 			shmem_delta_ask_fold();
 		doltgres_settle_ended(&io, false);
-	}
-	else if (abort)
-	{
-		if (!txn_spill_take_settled(&io, &failed) || !txn_written_aborted(&io, pg_calls_last_record_end(), &failed) ||
-			!store_databases_creation_ended(&io, false, &settled, &failed))
-			return doltgres_entries_raised(false, &failed, error);
-		doltgres_settle_ended(&io, true);
-	}
-	if (end || abort)
-	{
 		doltgres_entries_speculated_clear(&io);
 		doltgres_layouts_ended(&io);
 		txn_state_committing_cleared();
+	}
+	else if (abort)
+	{
+		static const DoltgresEntriesAbortStep steps[] = {DOLTGRES_ENTRIES_ABORT_ENDED, DOLTGRES_ENTRIES_ABORT_WRITTEN,
+			DOLTGRES_ENTRIES_ABORT_CREATION, DOLTGRES_ENTRIES_ABORT_MOVE, DOLTGRES_ENTRIES_ABORT_SETTLE,
+			DOLTGRES_ENTRIES_ABORT_SPECULATED,
+		DOLTGRES_ENTRIES_ABORT_LAYOUTS};
+
+		txn_state_committing_cleared();
+		return doltgres_entries_aborted_steps(pg_CatalogCaps_may_raise(caps), &io, 0, steps, lengthof(steps), error);
 	}
 	return true;
 }
@@ -7007,7 +7718,6 @@ static void
 doltgres_entries_given_body(void *frame_)
 {
 	static const char undirected[] = "a scan was asked to read with no direction";
-	static const char backward[] = "a parallel scan was asked to read backward";
 	doltgres_entries_given_frame_t *frame = frame_;
 	const PgMayRaise *raise = pg_CatalogCaps_may_raise(frame->caps);
 	const PgCatalog *catalog = pg_CatalogCaps_catalog(frame->caps);
@@ -7015,8 +7725,6 @@ doltgres_entries_given_body(void *frame_)
 	DoltgresScanDirection way;
 	HostOwnedHandle owned;
 	HostError	failed;
-	bool		parallel;
-	bool		unchecked;
 
 	if (frame->direction == ForwardScanDirection)
 		way = DOLTGRES_SCAN_DIRECTION_FORWARD;
@@ -7039,38 +7747,30 @@ doltgres_entries_given_body(void *frame_)
 		return;
 	}
 	frame->reading_live = true;
-	if (!doltgres_scan_is_parallel(&frame->io, owned, &parallel, &failed))
-	{
-		*frame->error = pghost_raised(&failed);
-		return;
-	}
-	if (parallel && way == DOLTGRES_SCAN_DIRECTION_BACKWARD)
-	{
-		doltgres_entries_given_failed(frame, backward, sizeof(backward) - 1);
-		return;
-	}
-	if (!doltgres_scan_unchecked(&frame->io, owned, &unchecked, &failed))
-	{
-		*frame->error = pghost_raised(&failed);
-		return;
-	}
-	if (unchecked && !doltgres_layouts_reading(frame->caps, &frame->io, owned, pg_calls_scan_relation(frame->scan),
-											   frame->slot, frame->error))
-		return;
 	for (;;)
 	{
-		bool		has;
+		DoltgresScanRead read;
 		bool		matched;
 
 		if (!doltgres_entries_serial(frame->caps, &frame->io, repo, &frame->reading, frame->scan, way,
-									 frame->reading_kind, parallel, &has, &frame->row, frame->error))
+									 frame->reading_kind, true, &read, &frame->row, frame->error))
 			return;
-		if (!has)
+		if (read == DOLTGRES_SCAN_READ_UNCHECKED)
+		{
+			if (!doltgres_scan_checked(&frame->io, owned, &failed))
+			{
+				*frame->error = pghost_raised(&failed);
+				return;
+			}
+			if (!doltgres_layouts_reading(frame->caps, &frame->io, owned, pg_calls_scan_relation(frame->scan),
+										  frame->slot, frame->error))
+				return;
+			continue;
+		}
+		if (read == DOLTGRES_SCAN_READ_UNIT)
 		{
 			bool		next;
 
-			if (!parallel)
-				break;
 			if (!doltgres_entries_next_unit(raise, &frame->io, frame->scan, owned, frame->reading_kind, &next,
 											frame->error))
 				return;
@@ -7078,6 +7778,8 @@ doltgres_entries_given_body(void *frame_)
 				continue;
 			break;
 		}
+		if (read == DOLTGRES_SCAN_READ_END)
+			break;
 		frame->row_live = true;
 		if (!doltgres_entries_stored(raise, frame->slot, pg_calls_scan_relation(frame->scan), &frame->row,
 									 frame->error) ||
@@ -7228,10 +7930,13 @@ doltgres_entries_scanning_opened(doltgres_entries_scanning_frame_t *frame)
 static bool
 doltgres_entries_scanning_range(doltgres_entries_scanning_frame_t *frame, bool *has)
 {
+	DoltgresScanRead read;
+
 	if (!doltgres_entries_serial(frame->caps, &frame->io, std_arc_Deref_deref(frame->repo, _Alignof(RepoRepo)),
 								 &frame->reading, frame->scan, DOLTGRES_SCAN_DIRECTION_FORWARD,
-								 DOLTGRES_ENTRIES_READING_RANGE, false, has, &frame->row, frame->error))
+								 DOLTGRES_ENTRIES_READING_RANGE, false, &read, &frame->row, frame->error))
 		return false;
+	*has = read == DOLTGRES_SCAN_READ_ROW;
 	frame->row_live = *has;
 	return true;
 }
@@ -7910,7 +8615,8 @@ doltgres_entries_doltgres_tuple_fetch_row_version(const PgCatalogCaps *caps, con
 /*
  * doltgres_entries_serial_captures_t is serial's lent call's captures: the
  * serializable read's check, its conflicts, the snapshot, the reader, the
- * scan's handle and direction, and which rows it reads.
+ * scan's handle and direction, which rows it reads, whether it checks the
+ * slot's layout, and what the read answered.
  */
 typedef struct doltgres_entries_serial_captures_t
 {
@@ -7922,7 +8628,8 @@ typedef struct doltgres_entries_serial_captures_t
 	HostOwnedHandle owned;
 	DoltgresScanDirection way;
 	DoltgresEntriesReading reading_kind;
-	bool		parallel;
+	bool		checking;
+	DoltgresScanRead answered;
 } doltgres_entries_serial_captures_t;
 
 /* doltgres_entries_serial_closure_0 is serial's lent call: the scan's next row under the held state. */
@@ -7941,21 +8648,24 @@ doltgres_entries_serial_closure_0(void *captures, HostIoIo *io, const RepoRepo *
 	{
 		TreesStoreReader store = repo_Repo_reader(repo, HOST_CACHE_PLACEMENT_SERVER, c->reading);
 
-		return doltgres_scan_next_in_range(io, TREES_STORE_READER_NODE_STORE(&store), &under, c->owned, c->way, some,
-										   result, error);
+		if (!doltgres_scan_slot_in_range(io, TREES_STORE_READER_NODE_STORE(&store), &under, c->owned, c->way,
+										 c->checking, &c->answered, result, error))
+			return false;
 	}
-	if (c->parallel)
+	else if (!doltgres_scan_slot(io, &stores, &under, c->owned, c->way, c->checking, &c->answered, result, error))
+		return false;
+	if (c->answered == DOLTGRES_SCAN_READ_PARALLEL)
 	{
 		DoltgresScanStep step;
 
 		if (!doltgres_scan_next_parallel(io, &stores, &under, c->owned, &step, error))
 			return false;
-		*some = step.tag == DOLTGRES_SCAN_STEP_ROW;
-		if (*some)
+		c->answered = step.tag == DOLTGRES_SCAN_STEP_ROW ? DOLTGRES_SCAN_READ_ROW : DOLTGRES_SCAN_READ_UNIT;
+		if (c->answered == DOLTGRES_SCAN_READ_ROW)
 			*result = step.row;
-		return true;
 	}
-	return doltgres_scan_next(io, &stores, &under, c->owned, c->way, some, result, error);
+	*some = c->answered == DOLTGRES_SCAN_READ_ROW;
+	return true;
 }
 
 /*
@@ -7974,8 +8684,9 @@ typedef struct doltgres_entries_serial_frame_t
 	const PgScan *scan;
 	DoltgresScanDirection way;
 	DoltgresEntriesReading reading_kind;
-	bool		parallel;
-	bool	   *has_result;
+	bool		checking;
+	bool		has;
+	DoltgresScanRead *read;
 	DoltgresScanRow *result;
 	PgPgError  *error;
 	bool		ok;
@@ -8003,7 +8714,7 @@ doltgres_entries_serial_body(void *frame_)
 	const PgRel *relation = pg_calls_scan_relation(frame->scan);
 	const PgSnapshot *snapshot = pg_calls_scan_snapshot(frame->scan);
 	doltgres_entries_serial_captures_t captures = {.owned = doltgres_entries_handle(frame->scan), .way = frame->way,
-	.reading_kind = frame->reading_kind, .parallel = frame->parallel, .reading = frame->reading};
+	.reading_kind = frame->reading_kind, .checking = frame->checking, .reading = frame->reading};
 	HostSnapshot read;
 	TxnStateFound found;
 	HostError	failed;
@@ -8027,34 +8738,37 @@ doltgres_entries_serial_body(void *frame_)
 	if (!doltgres_entries_making(frame->caps, frame->io, relation, &found, frame->error))
 		return;
 	if (!txn_state_held_OptionRow(frame->io, frame->repo, frame->reading, found, doltgres_entries_serial_closure_0,
-								  &captures, NULL, frame->has_result, frame->result, &failed))
+								  &captures, NULL, &frame->has, frame->result, &failed))
 	{
 		*frame->error = pghost_raised(&failed);
 		return;
 	}
-	frame->row_live = *frame->has_result;
+	*frame->read = captures.answered;
+	frame->row_live = frame->has;
 	frame->conflicts_live = false;
 	if (!doltgres_entries_conflicts_out(raise, relation, snapshot, &frame->conflicts, frame->error))
 		return;
-	doltgres_entries_found_running(snapshot, &read, *frame->has_result ? frame->result : NULL);
+	doltgres_entries_found_running(snapshot, &read, frame->has ? frame->result : NULL);
 	frame->row_live = false;
 	frame->ok = true;
 }
 
 /*
- * doltgres_entries_serial reads a serial scan's next row in a direction, or
- * its tid range's, under the scan's snapshot, with its storage's state,
- * which the backend's top-level transaction holds, as found_running leaves
- * it.
+ * doltgres_entries_serial reads a scan's next row in a direction, or its tid
+ * range's, under the scan's snapshot, with its storage's state, which the
+ * backend's top-level transaction holds, as found_running leaves it, and
+ * answers what the read gave: a row, the end, a parallel scan's need of its
+ * next unit, or, when it checks the slot's layout, a scan still to check
+ * (doltgres_scan_slot).
  */
 bool
 doltgres_entries_serial(const PgCatalogCaps *caps, HostIoIo *io, const RepoRepo *repo,
 						const HostSharedReader *reading, const PgScan *scan, DoltgresScanDirection way,
-						DoltgresEntriesReading reading_kind, bool parallel, bool *has_result, DoltgresScanRow *result,
-						PgPgError *error)
+						DoltgresEntriesReading reading_kind, bool checking, DoltgresScanRead *read,
+						DoltgresScanRow *result, PgPgError *error)
 {
 	doltgres_entries_serial_frame_t frame = {.caps = caps, .io = io, .repo = repo, .reading = reading, .scan = scan,
-		.way = way, .reading_kind = reading_kind, .parallel = parallel, .has_result = has_result, .result = result,
+		.way = way, .reading_kind = reading_kind, .checking = checking, .read = read, .result = result,
 	.error = error};
 
 	std_landing(&frame, doltgres_entries_serial_body, doltgres_entries_serial_pad);

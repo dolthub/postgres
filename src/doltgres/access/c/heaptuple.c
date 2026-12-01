@@ -684,7 +684,7 @@ access_heaptuple_RowLayout_transform_to_body(void *frame_)
 
 		count = std_Enumerate_count_step(count);
 		alike = field->source.tag == ACCESS_TRANSFORM_SOURCE_OLD && field->source.u.old == k &&
-			field->typlen == old->len && field->storage == access_heaptuple_Storage_byte(old->storage);
+			field->typlen == old->len;
 	}
 	*frame->has_result = !alike;
 	if (!alike)
@@ -701,7 +701,11 @@ access_heaptuple_RowLayout_transform_to_body(void *frame_)
  * this layout become rows of a later layout of the same table: each of the
  * later layout's fields from this layout's field at its attribute number,
  * or the stored bytes missing gives for its position; none when both
- * layouts store rows alike.
+ * layouts store rows alike. Unlike Doltgrust's RowLayout::transform_to, it
+ * never counts a column's storage as a difference, as Postgres' ALTER TABLE
+ * SET STORAGE changes only later writes: a row's decode reads its values'
+ * headers and places from its bytes, and only a write's placing reads
+ * storage (bugs row 591).
  */
 bool
 access_heaptuple_RowLayout_transform_to(const AccessHeaptupleRowLayout *self, const AccessHeaptupleRowLayout *later,

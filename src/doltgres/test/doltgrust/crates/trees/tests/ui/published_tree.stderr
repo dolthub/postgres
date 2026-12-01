@@ -1,0 +1,5 @@
+error[E0599]: no method named `tree` found for reference `&Published` in the current scope
+  --> tests/ui/published_tree.rs:19:15
+   |
+19 |     published.tree()
+   |               ^^^^ method not found in `&Published`

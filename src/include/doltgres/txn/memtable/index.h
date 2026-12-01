@@ -150,68 +150,89 @@ typedef struct TxnMemtableIndexCopied
 	uint64		page;
 } TxnMemtableIndexCopied;
 
-extern bool txn_memtable_index_closed(const TxnMemtableIndexClosesOps *closes, const HostSharedGuard *guard);
+extern bool txn_memtable_index_closed(const TxnMemtableIndexClosesOps *closes, const HostSharedGuard *guard)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_index_keyed_open(const TxnMemtableIndexKeyedOps *keyed, HostSharedGuard *guard,
-										  TxnMemtableIndexKeyedOpen *result);
+										  TxnMemtableIndexKeyedOpen *result)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_index_open(const TxnMemtableIndexClosesOps *closes, HostSharedGuard *guard,
-									TxnMemtableIndexOpen *result);
-extern void txn_memtable_index_Open_close(TxnMemtableIndexOpen self);
+									TxnMemtableIndexOpen *result)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
+extern void txn_memtable_index_Open_close(TxnMemtableIndexOpen self)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern uint64 txn_memtable_index_Node_page(TxnMemtableIndexNode self);
 extern HostDeltaPageSize txn_memtable_index_least(const uint8 *key, size_t key_len);
 extern uint64 txn_memtable_index_height(const uint8 seed[32], const uint8 *key, size_t key_len);
 extern bool txn_memtable_index_first(const TxnMemtableIndexKeyedOps *keyed, const HostSharedGuard *guard,
-									 TxnMemtableIndexNode *result);
+									 TxnMemtableIndexNode *result)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_index_moved(const TxnMemtableIndexKeyedOpen *kopen,
 									 const HostDeltaHold *hold, uint64 entry,
-									 HostDeltaOwned *copy, StdVec *result, HostError *error);
+									 HostDeltaOwned *copy, StdVec *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_index_key(const TxnMemtableIndexKeyedOps *keyed, const HostSharedGuard *guard,
 								   const HostDeltaHold *hold, TxnMemtableIndexNode node, HostDeltaLent *result,
-								   HostError *error);
+								   HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_index_unlink(const TxnMemtableIndexKeyedOpen *kopen,
 									  const HostDeltaHold *hold,
-									  TxnMemtableIndexNode node, HostError *error);
+									  TxnMemtableIndexNode node, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_index_begin(const TxnMemtableIndexKeyedOps *keyed, const HostDeltaMade *made,
 									 HostDeltaOwned *page, uint64 index, const uint8 *key, size_t key_len,
 									 HostError *error);
-extern bool txn_memtable_index_begun(HostDeltaPageRef page, HostDeltaLent *result, HostError *error);
+extern bool txn_memtable_index_begun(HostDeltaPageRef page, HostDeltaLent *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern void txn_memtable_index_Copied_drop(TxnMemtableIndexCopied *self);
 extern bool txn_memtable_index_copied(const TxnMemtableIndexKeyedOps *keyed, const HostSharedGuard *guard,
-									  const HostDeltaHold *hold, StdVec *result, HostError *error);
+									  const HostDeltaHold *hold, StdVec *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern std_TupleU64U64_t txn_memtable_index_need(uint64 key, uint64 height);
 extern bool txn_memtable_index_built(const TxnMemtableIndexKeyedOps *keyed, const HostDeltaMade *made,
 									 HostDeltaOwned *pages, size_t pages_len, const size_t *plan, size_t plan_len,
 									 uint64 base, const TxnMemtableIndexCopied *nodes, size_t nodes_len,
-									 HostError *error);
+									 HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_index_next(const TxnMemtableIndexKeyedOps *keyed, const HostSharedGuard *guard,
 									const HostDeltaHold *hold, TxnMemtableIndexNode node, bool *some,
-									TxnMemtableIndexNode *result, HostError *error);
+									TxnMemtableIndexNode *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_index_seek(const TxnMemtableIndexKeyedOps *keyed, const HostSharedGuard *guard,
 									const HostDeltaHold *hold, const uint8 *key, size_t key_len, bool *some,
-									TxnMemtableIndexNode *result, HostError *error);
+									TxnMemtableIndexNode *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_index_find(const TxnMemtableIndexKeyedOps *keyed, const HostSharedGuard *guard,
 									const HostDeltaHold *hold, const uint8 *key, size_t key_len, bool *some,
-									TxnMemtableIndexNode *result, HostError *error);
+									TxnMemtableIndexNode *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_index_before(const TxnMemtableIndexKeyedOps *keyed, const HostSharedGuard *guard,
 									  const HostDeltaHold *hold, const uint8 *key, size_t key_len, bool *some,
-									  TxnMemtableIndexNode *result, HostError *error);
+									  TxnMemtableIndexNode *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_index_last(const TxnMemtableIndexKeyedOps *keyed, const HostSharedGuard *guard,
 									const HostDeltaHold *hold, bool *some, TxnMemtableIndexNode *result,
-									HostError *error);
+									HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_index_head(const TxnMemtableIndexKeyedOps *keyed, const HostSharedGuard *guard,
 									const HostDeltaHold *hold, TxnMemtableIndexNode node,
-									uint64 *result, HostError *error);
+									uint64 *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_index_set_head(const TxnMemtableIndexKeyedOpen *open, const HostDeltaHold *hold,
-										TxnMemtableIndexNode node, uint64 head, HostError *error);
+										TxnMemtableIndexNode node, uint64 head, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_index_lookup(const TxnMemtableIndexKeyedOpen *kopen,
 									  const HostDeltaHold *hold, const uint8 *key, size_t key_len,
-									  TxnMemtableIndexFound *result, HostError *error);
+									  TxnMemtableIndexFound *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern uint64 txn_memtable_index_New_words(const TxnMemtableIndexNew *self);
 extern bool txn_memtable_index_New_store(const TxnMemtableIndexNew *self, struct TxnMemtablePagesRoom *room, uint64 at,
 										 uint32 offset, const uint8 *key, size_t key_len, uint64 head,
-										 TxnMemtableIndexNode *result, HostError *error);
+										 TxnMemtableIndexNode *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_index_New_publish(TxnMemtableIndexNew self, const TxnMemtableIndexKeyedOpen *kopen,
 										   const HostDeltaHold *hold,
-										   TxnMemtableIndexNode node, HostError *error);
+										   TxnMemtableIndexNode node, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 
 #ifdef DOLTGRES_TEST_TXN
 extern void test_txn_memtable_index_tests_heights_follow_the_seed_and_reads_dont(void);

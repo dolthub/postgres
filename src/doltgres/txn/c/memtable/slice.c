@@ -213,6 +213,7 @@ txn_memtable_slice_Version_drop(void *version)
 /* txn_memtable_slice_touch returns what a version changes. */
 static TxnMemtableSliceTouch
 txn_memtable_slice_touch(TxnMemtableVersionVersion *version)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableSliceTouch touch = {0};
 	TxnVisibleRowVersion row;
@@ -251,6 +252,10 @@ txn_memtable_slice_touch(TxnMemtableVersionVersion *version)
 			touch.has_names = true;
 			touch.names = op.u.lock_row.f0.f0;
 			touch.lock = true;
+			break;
+		case TXN_MEMTABLE_VERSION_OP_REF_TAKE_OUT:
+			touch.has_names = true;
+			touch.names = op.u.take_out.f0;
 			break;
 		case TXN_MEMTABLE_VERSION_OP_REF_ADD:
 		case TXN_MEMTABLE_VERSION_OP_REF_ADD_ROW:
@@ -305,6 +310,7 @@ txn_memtable_slice_ends_at(const TxnMemtableVersionOpRef *op, HostRow tid, uint6
 static bool
 txn_memtable_slice_replaced_of(TxnMemtableVersionVersion *row, TxnMemtableVersionVersion *under, HostRow tid,
 							   uint64 *result)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableVersionRecord record = txn_memtable_version_Version_record(row);
 	TxnMemtableVersionOpRef op = txn_memtable_version_Record_op(&record);
@@ -563,6 +569,7 @@ txn_memtable_slice_row_versions_pad_0(void *frame_)
 static bool
 txn_memtable_slice_version(txn_memtable_slice_row_versions_frame_0_t *frame, const HostSharedGuard *guard,
 						   TxnMemtableVersionHandle handle, StdVec *into, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	if (!txn_memtable_version_version(&TXN_MEMTABLE_RANGE_RANGE_KEYED_OPS, guard, frame->hold, handle,
 									  &frame->version, error))
@@ -586,9 +593,10 @@ static bool
 txn_memtable_slice_marked(txn_memtable_slice_row_versions_frame_0_t *frame, TxnMemtableTableAt at,
 						  const HostSharedGuard *guard, TxnMemtableIndexNode node, TxnMemtableSliceMark *result,
 						  HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableVersionHandle handle;
-	HostSharedRecord range;
+	HostDeltaRecord range;
 	HostSharedOp load = {.tag = HOST_SHARED_OP_LOAD};
 
 	if (!txn_memtable_index_head(&TXN_MEMTABLE_RANGE_RANGE_KEYED_OPS, guard, frame->hold, node, &result->head, error))
@@ -614,7 +622,7 @@ txn_memtable_slice_marked(txn_memtable_slice_row_versions_frame_0_t *frame, TxnM
 	if (!host_delta_Hold_record(frame->hold, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS, at.range, &range, error))
 		return false;
 	result->range = at.range;
-	result->moved = host_shared_Record_atomic(range, TXN_MEMTABLE_RANGE_RANGE_MOVED, load);
+	result->moved = host_delta_Record_atomic(range, TXN_MEMTABLE_RANGE_RANGE_MOVED, load);
 	return true;
 }
 
@@ -626,6 +634,7 @@ txn_memtable_slice_marked(txn_memtable_slice_row_versions_frame_0_t *frame, TxnM
 static bool
 txn_memtable_slice_walked(txn_memtable_slice_row_versions_frame_0_t *frame, const HostSharedGuard *guard,
 						  TxnMemtableIndexNode node, bool stop, bool *reached, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableSliceMemo *memo = &frame->memo;
 	TxnMemtableVersionChain chain;
@@ -687,6 +696,7 @@ static bool
 txn_memtable_slice_refreshed(txn_memtable_slice_row_versions_frame_0_t *frame, TxnMemtableTableAt at,
 							 const HostSharedGuard *guard, TxnMemtableIndexNode node, TxnMemtableSliceMark mark,
 							 HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableSliceMemo *memo = &frame->memo;
 	bool		same = memo->has_at && memo->at.memtable == at.memtable && memo->at.range == at.range &&
@@ -816,6 +826,7 @@ txn_memtable_slice_places(const TxnMemtableSliceMemo *memo, HostRow tid, bool ha
 static bool
 txn_memtable_slice_read_row(void *captures, const HostDeltaHold *hold, TxnMemtableTableAt at,
 							const HostSharedGuard *guard, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_slice_row_versions_frame_0_t *frame = captures;
 	TxnMemtableSliceMemo *memo = &frame->memo;
@@ -940,6 +951,7 @@ txn_memtable_slice_read_row(void *captures, const HostDeltaHold *hold, TxnMemtab
 static bool
 txn_memtable_slice_read_more(void *captures, const HostDeltaHold *hold, TxnMemtableTableAt at,
 							 const HostSharedGuard *guard, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_slice_row_versions_frame_0_t *frame = captures;
 	TxnMemtableIndexNode node;
@@ -1012,6 +1024,7 @@ txn_memtable_slice_empty(txn_memtable_slice_row_versions_frame_0_t *frame)
 static bool
 txn_memtable_slice_in_base(txn_memtable_slice_row_versions_frame_0_t *frame, TxnMemtableVersionVersion *version,
 						   bool *result)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	return txn_visible_in_base(frame->io, version, (HostLsn) frame->folded, result, frame->error);
 }
@@ -1023,6 +1036,7 @@ txn_memtable_slice_in_base(txn_memtable_slice_row_versions_frame_0_t *frame, Txn
  */
 static bool
 txn_memtable_slice_chunk(txn_memtable_slice_row_versions_frame_0_t *frame, size_t from, size_t to)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	bool		some;
 
@@ -1065,6 +1079,7 @@ txn_memtable_slice_chunk(txn_memtable_slice_row_versions_frame_0_t *frame, size_
  */
 static bool
 txn_memtable_slice_kept(txn_memtable_slice_row_versions_frame_0_t *frame, size_t from, size_t to, bool *settled)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	*settled = false;
 	std_range_check(from, to, frame->candidates.len, RUST_FILE, 184, 59);
@@ -1127,6 +1142,7 @@ txn_memtable_slice_kept(txn_memtable_slice_row_versions_frame_0_t *frame, size_t
  */
 static bool
 txn_memtable_slice_sliced(txn_memtable_slice_row_versions_frame_0_t *frame)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	for (;;)
 	{
@@ -1214,6 +1230,7 @@ txn_memtable_slice_sliced(txn_memtable_slice_row_versions_frame_0_t *frame)
  */
 static bool
 txn_memtable_slice_whole(txn_memtable_slice_row_versions_frame_0_t *frame)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableSliceSlice *slice = &frame->slice;
 	StdVec		versions;
@@ -1265,6 +1282,7 @@ txn_memtable_slice_memo_lock(txn_memtable_slice_row_versions_frame_0_t *frame, S
 /* txn_memtable_slice_row_versions_body_0 is row_versions' body. */
 static void
 txn_memtable_slice_row_versions_body_0(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_slice_row_versions_frame_0_t *frame = frame_;
 	StdRwLockWriteGuard guard;

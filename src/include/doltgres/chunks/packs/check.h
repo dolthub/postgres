@@ -68,6 +68,7 @@ extern void test_chunks_packs_check_tests_the_files_a_crash_leaves_are_settled_o
 extern void test_chunks_packs_check_tests_a_pack_in_no_run_is_settled(void);
 extern void test_chunks_packs_check_tests_chunks_no_run_names_are_found_and_stale_entries_noted(void);
 extern void test_chunks_packs_check_tests_a_tablespace_whose_directory_is_missing_is_noted(void);
+extern void test_chunks_packs_check_tests_a_damaged_pack_tables_finding_shows_its_path_with_slashes(void);
 #endif
 
 #endif							/* DOLTGRES_CHUNKS_PACKS_CHECK_H */

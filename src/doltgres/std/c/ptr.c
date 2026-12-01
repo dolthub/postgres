@@ -397,7 +397,7 @@ std_slice_from_raw_parts_check(const void *data, size_t len, size_t size, size_t
 
 /* std_slice_from_raw_parts_mut_check is slice::from_raw_parts_mut's check, as from_raw_parts'. */
 void
-std_slice_from_raw_parts_mut_check(const void *data, size_t len, size_t size, size_t align, const char *file,
+std_slice_from_raw_parts_mut_check(void *data, size_t len, size_t size, size_t align, const char *file,
 								   uint32 line, uint32 col)
 {
 #ifdef USE_ASSERT_CHECKING

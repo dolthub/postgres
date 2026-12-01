@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! The fork's replacement, without the assertions of Doltgrust's own plans, which Postgres' EXPLAIN doesn't show,
+//! for Doltgrust's crates/tests/tests/scripts/index.rs at 1cc06b328cd9.
+
 use harness::oid::*;
 use harness::pgx::Time;
 use harness::plan::PlanFact;
@@ -43,11 +46,6 @@ fn test_basic_indexing() {
                     ..A
                 },
                 ScriptTestAssertion {
-                    query: "explain SELECT * FROM test WHERE v1 = 2 ORDER BY pk;",
-                    expected: Expected::Plan(&[PlanFact::NoSort, PlanFact::IndexScan { table: "test", columns: &["v1"], ranges: "[{[2, 2]}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
                     query: "SELECT * FROM test WHERE v1 > 2 ORDER BY pk;",
                     expected: Expected::Rows {
                         columns: &[Column("pk", INT8), Column("v1", INT8)],
@@ -58,11 +56,6 @@ fn test_basic_indexing() {
                         ],
                         tag: "SELECT 3",
                     },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "explain SELECT * FROM test WHERE v1 > 2 ORDER BY pk;",
-                    expected: Expected::Plan(&[PlanFact::NoSort, PlanFact::FullScan { table: "test" }]),
                     ..A
                 },
                 ScriptTestAssertion {
@@ -78,11 +71,6 @@ fn test_basic_indexing() {
                     ..A
                 },
                 ScriptTestAssertion {
-                    query: "explain SELECT * FROM test WHERE (v1 > 3 OR v1 < 2) AND v1 <> 5 ORDER BY pk;",
-                    expected: Expected::Plan(&[PlanFact::NoSort, PlanFact::FullScan { table: "test" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
                     query: "SELECT * FROM test WHERE v1 = 2 OR v1 = 4 ORDER BY pk;",
                     expected: Expected::Rows {
                         columns: &[Column("pk", INT8), Column("v1", INT8)],
@@ -95,11 +83,6 @@ fn test_basic_indexing() {
                     ..A
                 },
                 ScriptTestAssertion {
-                    query: "explain SELECT * FROM test WHERE v1 = 2 OR v1 = 4 ORDER BY pk;",
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::IndexScan { table: "test", columns: &["v1"], ranges: "[{[2, 2]}, {[4, 4]}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
                     query: "SELECT * FROM test WHERE v1 IN (2, 4) ORDER BY pk;",
                     expected: Expected::Rows {
                         columns: &[Column("pk", INT8), Column("v1", INT8)],
@@ -109,11 +92,6 @@ fn test_basic_indexing() {
                         ],
                         tag: "SELECT 2",
                     },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "explain SELECT * FROM test WHERE v1 IN (2, 4) ORDER BY pk;",
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::IndexScan { table: "test", columns: &["v1"], ranges: "[{[2, 2]}, {[4, 4]}]" }]),
                     ..A
                 },
                 ScriptTestAssertion {
@@ -130,11 +108,6 @@ fn test_basic_indexing() {
                     ..A
                 },
                 ScriptTestAssertion {
-                    query: "explain SELECT * FROM test WHERE v1 NOT IN (2, 4) ORDER BY pk;",
-                    expected: Expected::Plan(&[PlanFact::NoSort, PlanFact::FullScan { table: "test" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
                     query: "SELECT * FROM test WHERE v1 >= 4 ORDER BY pk;",
                     expected: Expected::Rows {
                         columns: &[Column("pk", INT8), Column("v1", INT8)],
@@ -144,11 +117,6 @@ fn test_basic_indexing() {
                         ],
                         tag: "SELECT 2",
                     },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "explain SELECT * FROM test WHERE v1 >= 4 ORDER BY pk;",
-                    expected: Expected::Plan(&[PlanFact::NoSort, PlanFact::FullScan { table: "test" }]),
                     ..A
                 },
                 ScriptTestAssertion {
@@ -212,11 +180,6 @@ fn test_basic_indexing() {
                         ],
                         tag: "SELECT 3",
                     },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "explain SELECT * FROM test WHERE v1 > 't' OR v1 < 'f' ORDER BY pk;",
-                    expected: Expected::Plan(&[PlanFact::NoSort, PlanFact::FullScan { table: "test" }]),
                     ..A
                 },
                 ScriptTestAssertion {
@@ -313,11 +276,6 @@ fn test_basic_indexing() {
                     },
                     ..A
                 },
-                ScriptTestAssertion {
-                    query: "explain SELECT * FROM test WHERE v1 = 2 AND v2 = 22 ORDER BY pk;",
-                    expected: Expected::Plan(&[PlanFact::NoSort, PlanFact::IndexScan { table: "test", columns: &["v1", "v2"], ranges: "[{[2, 2], [22, 22]}]" }]),
-                    ..A
-                },
                 // Doltgrust-specific: Postgres cannot run this, so the Go server's output is expected.
                 ScriptTestAssertion {
                     query: "select /*+ lookup_join(jointable, test) */ HINT * from test join jointable on test.v1 = jointable.v3 and test.v2 = 22 order by 1",
@@ -331,11 +289,6 @@ fn test_basic_indexing() {
                     ..A
                 },
                 ScriptTestAssertion {
-                    query: "explain select * from test join jointable on test.v1 = jointable.v3 and test.v2 = 22 order by 1",
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::Join { kind: "HashJoin", left: "jointable", right: "test" }, PlanFact::IndexScan { table: "test", columns: &["v1", "v2"], ranges: "[{[NULL, ∞), [22, 22]}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
                     query: "select * from test join jointable on test.v1 = jointable.v3 and test.v2 = jointable.v4 order by 1",
                     expected: Expected::Rows {
                         columns: &[Column("pk", INT8), Column("v1", INT8), Column("v2", INT8), Column("v3", INT8), Column("v4", INT8)],
@@ -344,11 +297,6 @@ fn test_basic_indexing() {
                         ],
                         tag: "SELECT 1",
                     },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "explain select * from test join jointable on test.v1 = jointable.v3 and test.v2 = jointable.v4 order by 1",
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::Join { kind: "HashJoin", left: "jointable", right: "test" }, PlanFact::FullScan { table: "test" }]),
                     ..A
                 },
                 ScriptTestAssertion {
@@ -503,11 +451,6 @@ fn test_basic_indexing() {
                     },
                     ..A
                 },
-                ScriptTestAssertion {
-                    query: "explain select /*+ lookup_join(jointable, test) */ HINT * from test join jointable on test.v1 = jointable.v3 and test.v2 = jointable.v4 order by 1",
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::Join { kind: "LookupJoin", left: "jointable", right: "test" }, PlanFact::FullScan { table: "jointable" }, PlanFact::IndexScan { table: "test", columns: &["v1", "v2"], ranges: "" }]),
-                    ..A
-                },
             ],
             ..S
         },
@@ -544,11 +487,6 @@ fn test_basic_indexing() {
                     },
                     ..A
                 },
-                ScriptTestAssertion {
-                    query: "explain select * from test join jointable on test.v1 = jointable.v3 and test.v2 = 22 order by 1",
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::Join { kind: "HashJoin", left: "jointable", right: "test" }, PlanFact::IndexScan { table: "test", columns: &["v1", "v2"], ranges: "[{[NULL, ∞), [22, 22]}]" }]),
-                    ..A
-                },
             ],
             ..S
         },
@@ -573,16 +511,6 @@ fn test_basic_indexing() {
                         ],
                         tag: "SELECT 1",
                     },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "explain select * from test join (select * from jointable) sq on test.v1 = sq.v3 and test.v2 = sq.v4 order by 1",
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::Join { kind: "HashJoin", left: "jointable", right: "test" }, PlanFact::FullScan { table: "test" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "explain select /*+ lookup_join(sq, test) */ HINT * from test join (select * from jointable) sq on test.v1 = sq.v3 and test.v2 = sq.v4 order by 1",
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::Join { kind: "LookupJoin", left: "jointable", right: "test" }, PlanFact::FullScan { table: "jointable" }, PlanFact::IndexScan { table: "test", columns: &["v1", "v2"], ranges: "" }]),
                     ..A
                 },
             ],
@@ -820,12 +748,6 @@ fn test_basic_indexing() {
                         ],
                         tag: "SELECT 3",
                     },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "explain SELECT * FROM test WHERE v1 IN (2, '3', 4) ORDER BY v1;",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "test", columns: &["v1"], ranges: "[{[2, 2]}, {[3, 3]}, {[4, 4]}]" }, PlanFact::NoSort]),
-                    skip: Some("IN lists bind as OR conditions rather than Postgres' = ANY arrays, so an ordered index scan does not answer them"),
                     ..A
                 },
                 ScriptTestAssertion {
@@ -1816,11 +1738,6 @@ fn test_basic_indexing() {
                     },
                     ..A
                 },
-                ScriptTestAssertion {
-                    query: "explain SELECT * FROM test WHERE v1 BETWEEN 3 AND 5 OR v1 BETWEEN 7 AND 9 order by 1;",
-                    expected: Expected::Plan(&[PlanFact::NoSort, PlanFact::FullScan { table: "test" }]),
-                    ..A
-                },
             ],
             ..S
         },
@@ -2006,33 +1923,6 @@ fn test_basic_indexing() {
             ..S
         },
         ScriptTest {
-            name: "DROP INDEX removes index from query plan",
-            set_up_script: &[
-                "SET enable_seqscan = off;",
-                "CREATE TABLE t (pk int PRIMARY KEY, v1 int);",
-                "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);",
-                "CREATE INDEX v1_idx ON t (v1);",
-            ],
-            assertions: &[
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT * FROM t WHERE v1 = 20;",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "t", columns: &["v1"], ranges: "[{[20, 20]}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "DROP INDEX v1_idx;",
-                    expected: Expected::Tag("DROP INDEX"),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT * FROM t WHERE v1 = 20;",
-                    expected: Expected::Plan(&[PlanFact::FullScan { table: "t" }]),
-                    ..A
-                },
-            ],
-            ..S
-        },
-        ScriptTest {
             name: "DROP INDEX is case-insensitive on index name",
             set_up_script: &[
                 "CREATE TABLE t (pk int PRIMARY KEY, v1 int);",
@@ -2071,11 +1961,6 @@ fn test_basic_indexing() {
                         ],
                         tag: "SELECT 1",
                     },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT * FROM t WHERE v1 = 20;",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "t", columns: &["v1"], ranges: "[{[20, 20]}]" }]),
                     ..A
                 },
                 ScriptTestAssertion {
@@ -2356,16 +2241,6 @@ fn test_basic_indexing() {
                         ],
                         tag: "SELECT 1",
                     },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT * FROM t WHERE a > 1;",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "t", columns: &["a", "a > 1"], ranges: "[{[NULL, ∞)}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT * FROM t WHERE a > 0;",
-                    expected: Expected::Plan(&[PlanFact::FullScan { table: "t" }]),
                     ..A
                 },
                 ScriptTestAssertion {
@@ -3013,11 +2888,6 @@ fn test_index_column_options() {
                     ..A
                 },
                 ScriptTestAssertion {
-                    query: "EXPLAIN SELECT pk FROM dt ORDER BY i2 DESC;",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "dt", columns: &["i2 DESC"], ranges: "[{[NULL, ∞)}]" }, PlanFact::NoSort]),
-                    ..A
-                },
-                ScriptTestAssertion {
                     query: "SELECT pk FROM dt ORDER BY i2 DESC;",
                     expected: Expected::Rows {
                         columns: &[Column("pk", INT4)],
@@ -3029,11 +2899,6 @@ fn test_index_column_options() {
                         ],
                         tag: "SELECT 4",
                     },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT pk FROM dt ORDER BY i2;",
-                    expected: Expected::Plan(&[PlanFact::ReverseScan { table: "dt" }, PlanFact::IndexScan { table: "dt", columns: &["i2 DESC"], ranges: "[{[NULL, ∞)}]" }, PlanFact::NoSort]),
                     ..A
                 },
                 ScriptTestAssertion {
@@ -3153,11 +3018,6 @@ fn test_index_column_options() {
                     ..A
                 },
                 ScriptTestAssertion {
-                    query: "EXPLAIN SELECT pk FROM dt WHERE t >= 'b' ORDER BY t DESC;",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "dt", columns: &["t DESC"], ranges: "[{[b, ∞)}]" }, PlanFact::NoSort]),
-                    ..A
-                },
-                ScriptTestAssertion {
                     query: "SELECT pk FROM dt ORDER BY t DESC;",
                     expected: Expected::Rows {
                         columns: &[Column("pk", INT4)],
@@ -3273,11 +3133,6 @@ fn test_index_column_options() {
                     ..A
                 },
                 ScriptTestAssertion {
-                    query: "EXPLAIN SELECT pk FROM dt WHERE ts < '2024-01-03' ORDER BY ts DESC;",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "dt", columns: &["ts DESC"], ranges: "[{(NULL, 2024-01-03 00:00:00 +0000 UTC)}]" }, PlanFact::NoSort]),
-                    ..A
-                },
-                ScriptTestAssertion {
                     query: "SELECT pk FROM dt ORDER BY ts DESC;",
                     expected: Expected::Rows {
                         columns: &[Column("pk", INT4)],
@@ -3352,11 +3207,6 @@ fn test_index_column_options() {
                     ..A
                 },
                 ScriptTestAssertion {
-                    query: "EXPLAIN SELECT pk FROM dt WHERE u > '00000000-0000-0000-0000-000000000001' ORDER BY u DESC;",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "dt", columns: &["u DESC"], ranges: "[{(00000000-0000-0000-0000-000000000001, ∞)}]" }, PlanFact::NoSort]),
-                    ..A
-                },
-                ScriptTestAssertion {
                     query: "SELECT pk FROM dt ORDER BY u DESC;",
                     expected: Expected::Rows {
                         columns: &[Column("pk", INT4)],
@@ -3380,11 +3230,6 @@ fn test_index_column_options() {
                         ],
                         tag: "SELECT 2",
                     },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT pk FROM dt ORDER BY t DESC NULLS LAST;",
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::IndexScan { table: "dt", columns: &["t DESC"], ranges: "[{[NULL, ∞)}]" }]),
                     ..A
                 },
                 ScriptTestAssertion {
@@ -3461,11 +3306,6 @@ fn test_index_column_options() {
                     ..A
                 },
                 ScriptTestAssertion {
-                    query: "EXPLAIN SELECT pk FROM mo ORDER BY a DESC, b;",
-                    expected: Expected::Plan(&[PlanFact::ReverseScan { table: "mo" }, PlanFact::IndexScan { table: "mo", columns: &["a", "b DESC"], ranges: "[{[NULL, ∞), [NULL, ∞)}]" }, PlanFact::NoSort]),
-                    ..A
-                },
-                ScriptTestAssertion {
                     query: "SELECT pk FROM mo ORDER BY a DESC, b;",
                     expected: Expected::Rows {
                         columns: &[Column("pk", INT4)],
@@ -3480,11 +3320,6 @@ fn test_index_column_options() {
                         ],
                         tag: "SELECT 7",
                     },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT pk FROM mo ORDER BY a, b DESC;",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "mo", columns: &["a", "b DESC"], ranges: "[{[NULL, ∞), [NULL, ∞)}]" }, PlanFact::NoSort]),
                     ..A
                 },
                 ScriptTestAssertion {
@@ -3505,11 +3340,6 @@ fn test_index_column_options() {
                     ..A
                 },
                 ScriptTestAssertion {
-                    query: "EXPLAIN SELECT pk FROM mo ORDER BY a DESC, b DESC;",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "mo", columns: &["a DESC", "b DESC"], ranges: "[{[NULL, ∞), [NULL, ∞)}]" }, PlanFact::NoSort]),
-                    ..A
-                },
-                ScriptTestAssertion {
                     query: "SELECT pk FROM mo ORDER BY a DESC, b DESC;",
                     expected: Expected::Rows {
                         columns: &[Column("pk", INT4)],
@@ -3524,11 +3354,6 @@ fn test_index_column_options() {
                         ],
                         tag: "SELECT 7",
                     },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT pk FROM mo ORDER BY a, b;",
-                    expected: Expected::Plan(&[PlanFact::ReverseScan { table: "mo" }, PlanFact::IndexScan { table: "mo", columns: &["a DESC", "b DESC"], ranges: "[{[NULL, ∞), [NULL, ∞)}]" }, PlanFact::NoSort]),
                     ..A
                 },
                 ScriptTestAssertion {
@@ -3549,11 +3374,6 @@ fn test_index_column_options() {
                     ..A
                 },
                 ScriptTestAssertion {
-                    query: "EXPLAIN SELECT pk FROM mo ORDER BY a DESC NULLS LAST, c NULLS FIRST;",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "mo", columns: &["a DESC", "c"], ranges: "[{[NULL, ∞), [NULL, ∞)}]" }, PlanFact::NoSort]),
-                    ..A
-                },
-                ScriptTestAssertion {
                     query: "SELECT pk FROM mo ORDER BY a DESC NULLS LAST, c NULLS FIRST;",
                     expected: Expected::Rows {
                         columns: &[Column("pk", INT4)],
@@ -3568,11 +3388,6 @@ fn test_index_column_options() {
                         ],
                         tag: "SELECT 7",
                     },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT pk FROM mo ORDER BY a NULLS FIRST, c DESC NULLS LAST;",
-                    expected: Expected::Plan(&[PlanFact::ReverseScan { table: "mo" }, PlanFact::IndexScan { table: "mo", columns: &["a DESC", "c"], ranges: "[{[NULL, ∞), [NULL, ∞)}]" }, PlanFact::NoSort]),
                     ..A
                 },
                 ScriptTestAssertion {
@@ -3617,11 +3432,6 @@ fn test_index_column_options() {
                     ..A
                 },
                 ScriptTestAssertion {
-                    query: "EXPLAIN SELECT pk FROM mo WHERE a = 1 AND b > 1;",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "mo", columns: &["a", "b DESC"], ranges: "[{[1, 1], (1, ∞)}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
                     query: "SELECT pk FROM mo WHERE a = 1 AND b > 1;",
                     expected: Expected::Rows {
                         columns: &[Column("pk", INT4)],
@@ -3642,11 +3452,6 @@ fn test_index_column_options() {
                         ],
                         tag: "SELECT 2",
                     },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT pk FROM mo WHERE a < 3 ORDER BY a DESC, b;",
-                    expected: Expected::Plan(&[PlanFact::ReverseScan { table: "mo" }, PlanFact::IndexScan { table: "mo", columns: &["a", "b DESC"], ranges: "[{(NULL, 3), [NULL, ∞)}]" }, PlanFact::NoSort]),
                     ..A
                 },
                 ScriptTestAssertion {
@@ -3713,11 +3518,6 @@ fn test_index_column_options() {
                         ],
                         tag: "SELECT 3",
                     },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT pk FROM mo WHERE a = 1 AND b IS NULL;",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "mo", columns: &["a", "b DESC"], ranges: "[{[1, 1], [NULL, NULL]}]" }]),
                     ..A
                 },
                 ScriptTestAssertion {
@@ -3844,11 +3644,6 @@ fn test_index_column_options() {
             ],
             assertions: &[
                 ScriptTestAssertion {
-                    query: "EXPLAIN SELECT pk FROM fl WHERE f4 = 'NaN';",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "fl", columns: &["f4"], ranges: "[{[NaN, NaN]}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
                     query: "SELECT pk FROM fl WHERE f4 = 'NaN';",
                     expected: Expected::Rows {
                         columns: &[Column("pk", INT4)],
@@ -3857,11 +3652,6 @@ fn test_index_column_options() {
                         ],
                         tag: "SELECT 1",
                     },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT pk FROM fl WHERE f8 = 'NaN';",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "fl", columns: &["f8 DESC"], ranges: "[{[NaN, NaN]}]" }]),
                     ..A
                 },
                 ScriptTestAssertion {
@@ -3950,11 +3740,6 @@ fn test_index_column_options() {
                         ],
                         tag: "SELECT 7",
                     },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT pk FROM fl ORDER BY f8;",
-                    expected: Expected::Plan(&[PlanFact::ReverseScan { table: "fl" }, PlanFact::IndexScan { table: "fl", columns: &["f8 DESC"], ranges: "[{[NULL, ∞)}]" }, PlanFact::NoSort]),
                     ..A
                 },
                 ScriptTestAssertion {
@@ -4081,11 +3866,6 @@ fn test_index_column_options() {
                 ScriptTestAssertion {
                     query: "UPDATE ud SET a = 9 WHERE pk = 1;",
                     expected: Expected::Tag("UPDATE 1"),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT pk FROM ud WHERE a IS NOT NULL ORDER BY a DESC;",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "ud", columns: &["a DESC"], ranges: "[{(NULL, ∞)}]" }, PlanFact::NoSort]),
                     ..A
                 },
                 ScriptTestAssertion {
@@ -4218,11 +3998,6 @@ fn test_index_column_options() {
             ],
             assertions: &[
                 ScriptTestAssertion {
-                    query: "EXPLAIN SELECT a, b FROM kl ORDER BY a DESC, b DESC;",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "kl", columns: &["a DESC", "b DESC"], ranges: "[{[NULL, ∞), [NULL, ∞)}]" }, PlanFact::NoSort]),
-                    ..A
-                },
-                ScriptTestAssertion {
                     query: "SELECT a, b FROM kl ORDER BY a DESC, b DESC;",
                     expected: Expected::Rows {
                         columns: &[Column("a", INT4), Column("b", INT4)],
@@ -4236,11 +4011,6 @@ fn test_index_column_options() {
                         ],
                         tag: "SELECT 6",
                     },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT a, b FROM kl ORDER BY a, b;",
-                    expected: Expected::Plan(&[PlanFact::ReverseScan { table: "kl" }, PlanFact::IndexScan { table: "kl", columns: &["a DESC", "b DESC"], ranges: "[{[NULL, ∞), [NULL, ∞)}]" }, PlanFact::NoSort]),
                     ..A
                 },
                 ScriptTestAssertion {
@@ -4420,11 +4190,6 @@ fn test_index_column_options() {
                     ..A
                 },
                 ScriptTestAssertion {
-                    query: "EXPLAIN SELECT id FROM ex WHERE name LIKE 'C%';",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "ex", columns: &["name DESC"], ranges: "[{[C, D)}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
                     query: "SELECT id FROM ex WHERE name LIKE 'C%';",
                     expected: Expected::Rows {
                         columns: &[Column("id", INT8)],
@@ -4459,31 +4224,6 @@ fn test_index_column_options() {
                 r#"INSERT INTO like_idx VALUES (1, 'abc', 'abc'), (2, 'abd', 'abd'), (3, 'ab', 'ab'), (4, 'b', 'b'), (5, 'a_c', 'a_c'), (6, NULL, NULL), (7, 'ABC', 'ABC'), (8, 'ac', 'ac'), (9, 'a%c', 'a%c'), (10, 'a\c', 'a\c');"#,
             ],
             assertions: &[
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT pk FROM like_idx WHERE t LIKE 'ab%';",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "like_idx", columns: &["t"], ranges: "[{[ab, ac)}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT pk FROM like_idx WHERE v LIKE 'ab%';",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "like_idx", columns: &["v"], ranges: "[{[ab, ac)}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT pk FROM like_idx WHERE t LIKE 'ab%' OR t LIKE 'b%';",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "like_idx", columns: &["t"], ranges: "[{[ab, ac)}]" }, PlanFact::IndexScan { table: "like_idx", columns: &["t"], ranges: "[{[b, c)}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT pk FROM like_idx WHERE t LIKE '%bc';",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "like_idx", columns: &["t"], ranges: "[{[NULL, ∞)}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT pk FROM like_idx WHERE t NOT LIKE 'ab%';",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "like_idx", columns: &["t"], ranges: "[{[NULL, ∞)}]" }]),
-                    ..A
-                },
                 ScriptTestAssertion {
                     query: "SELECT pk FROM like_idx WHERE t LIKE 'ab%' ORDER BY pk;",
                     expected: Expected::Rows {

@@ -351,6 +351,7 @@ txn_blobs_kept_pad_0(void *frame_)
 	}
 	if (frame->hold_live)
 	{
+		host_delta_Hold_held(&frame->hold);
 		frame->hold_live = false;
 		host_delta_Hold_drop(&frame->hold);
 	}
@@ -367,6 +368,8 @@ txn_blobs_kept_body_0(void *frame_)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	if (!txn_memtable_table_chain(&TXN_MEMTABLE_BRANCH_CHUNKS_TREE_OPS, frame->io, &frame->hold, frame->deltas,
 								  frame->key, frame->key_len, &frame->versions, frame->error))
 	{
@@ -458,6 +461,7 @@ txn_blobs_written_closure_pad_0(void *frame_)
 /* txn_blobs_written_closure_body_0 pushes the chunk's version in a checkpoint window, after its record when logged. */
 static void
 txn_blobs_written_closure_body_0(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_blobs_written_closure_frame_0_t *frame = frame_;
 	txn_blobs_written_closure_captures_t *c = frame->captures;
@@ -487,6 +491,7 @@ txn_blobs_written_closure_body_0(void *frame_)
 static bool
 txn_blobs_written_closure_1(void *captures, HostIoIo *io, TxnMemtableTablePreparedBranchDeltas *prepared,
 							HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_blobs_written_closure_frame_0_t frame = {.captures = captures, .io = io, .prepared = prepared,
 	.error = error};
@@ -1243,6 +1248,7 @@ typedef struct txn_blobs_redo_closure_captures_t
 static bool
 txn_blobs_redo_closure_0(void *captures, HostIoIo *io, TxnMemtableTablePreparedBranchDeltas *prepared,
 						 HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_blobs_redo_closure_captures_t *c = captures;
 	TxnMemtableVersionHandle handle;
@@ -1315,6 +1321,7 @@ txn_blobs_spilled_pad_0(void *frame_)
 	}
 	if (frame->hold_live)
 	{
+		host_delta_Hold_held(&frame->hold);
 		frame->hold_live = false;
 		host_delta_Hold_drop(&frame->hold);
 	}
@@ -1330,6 +1337,8 @@ txn_blobs_spilled_body_0(void *frame_)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	if (!txn_spill_chunk_versions(frame->io, &frame->hold, frame->deltas, frame->key->ptr, frame->key->len,
 								  &frame->versions, frame->error))
 	{
@@ -1661,7 +1670,7 @@ txn_blobs_tests_ended(HostIoIo *io, bool committed, uint32 line, uint32 col)
 	HostError	error;
 
 	simc_end(committed);
-	txn_blobs_tests_ok(committed ? txn_written_ended(io, &error) : txn_written_aborted(io, 0, &error), &error, line, col);
+	txn_blobs_tests_ok(committed ? txn_written_ended(io, &error) : txn_written_aborted(io, &error), &error, line, col);
 }
 
 /*
@@ -1797,7 +1806,8 @@ test_txn_blobs_tests_a_blob_in_the_delta_reads_back_through_blobs(void)
  * test_txn_blobs_tests_a_transactions_chunks_spill_read_back_and_leave_at_its_abort:
  * PLAN's chunk spill row, a transaction's chunks spill out of the working
  * state's delta into its chunk spill, where spill::chunk reads them back, and
- * its abort takes the spill out of the manifest, so none reads back after.
+ * after its abort the chunks' end takes the spill out of the manifest, the
+ * abort writing no file (bugs row 484), so none reads back after.
  */
 void
 test_txn_blobs_tests_a_transactions_chunks_spill_read_back_and_leave_at_its_abort(void)
@@ -1836,6 +1846,12 @@ test_txn_blobs_tests_a_transactions_chunks_spill_read_back_and_leave_at_its_abor
 		std_vec_free_Checked(&bytes, 1, 1);
 	}
 	txn_blobs_tests_ended(io, false, 316, 37);
+	{
+		bool		took;
+
+		txn_blobs_tests_ok(txn_spill_chunks_ended(io, host_shared_Held_record(&deltas), &took, &error), &error,
+						   __LINE__, 9);
+	}
 	for (size_t k = 0; k < chunks.len; k++)
 		STD_ASSERT_MSG(318, 13, !txn_blobs_tests_spilled(io, &deltas, &STD_VEC_AT(&chunks, txn_TupleAddressVecU8_t,
 																				  k).f0, NULL, 318, 70),

@@ -16,8 +16,8 @@
 
 /*
  * VACUUM's and a prune's frees of a storage's tuple ids (txn's vacuum.rs):
- * the tuple ids no version holds, their frees and their redo, and a
- * take-time prune of a block.
+ * the tuple ids no version holds, their frees and their redo, a take-time
+ * prune of a block, and VACUUM's cut of an empty tail and its redo.
  */
 #ifndef DOLTGRES_TXN_VACUUM_H
 #define DOLTGRES_TXN_VACUUM_H
@@ -64,7 +64,7 @@ struct TxnVacuumPrune
 
 extern bool txn_vacuum_never_held(HostIoIo *io, TreesStoreNodeStore store, const HostSharedHeld *held,
 								  const TxnInsertPage *page, const HostSnapshot *horizon, StdVec *result,
-								  bool *left_aborted, HostError *error);
+								  HostError *error);
 
 /*
  * TxnVacuumLeaving is a take a fold's drop takes out of the delta, as
@@ -83,7 +83,8 @@ typedef struct TxnVacuumLeaving
 
 extern bool txn_vacuum_leaving(HostIoIo *io, TreesStoreNodeStore store, const TxnBaseBase *base,
 							   const TxnInsertPage *page, TxnMemtableVersionVersion *run, size_t run_len,
-							   StdVec *result, HostError *error);
+							   StdVec *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern void txn_vacuum_leaving_drop(StdVec *leaving);
 extern bool txn_vacuum_frees(HostIoIo *io, TreesStoreNodeStore store, const HostSharedHeld *held,
 							 const TxnBaseBase *base, uint64 tid, uint64 point, bool *result, HostError *error);
@@ -92,14 +93,23 @@ extern bool txn_vacuum_spent(HostIoIo *io, TreesStoreNodeStore store, const Host
 extern bool txn_vacuum_freed(HostIoIo *io, TreesStoreNodeStore store, const HostSharedHeld *held,
 							 const HostSharedHeld *toast, HostStorage toast_storage, HostStorage storage, bool logged,
 							 const TxnInsertPage *page, const TxnVacuumFreed *tids, size_t tids_len, bool dead,
-							 StdVec *result, HostError *error);
+							 uint64 pruner, StdVec *result, HostError *error);
 extern bool txn_vacuum_pruned(HostIoIo *io, TreesStoreNodeStore store, const HostSharedHeld *held,
 							  HostStorage storage, bool logged, const TxnInsertPage *page, uint32 block,
-							  uint64 reserve, const TxnVacuumPrune *prune, HostError *error);
+							  uint64 reserve, uint64 pruner, const TxnVacuumPrune *prune, HostError *error);
 extern bool txn_vacuum_held(HostIoIo *io, HostSharedRecord record, uint64 tid, bool *result, HostError *error);
 extern bool txn_vacuum_redo_freed(HostIoIo *io, TreesStoreNodeStore store, const HostSharedHeld *held,
 								  const HostSharedHeld *toast, const TxnRecordTidsFreed *freed,
 								  const TxnInsertPage *page, uint64 lsn, const TxnInsertRun *run, HostError *error);
+extern uint64 txn_vacuum_counted(uint64 counter);
+extern bool txn_vacuum_kept(HostIoIo *io, TreesStoreNodeStore store, const HostSharedHeld *held,
+							const TxnInsertPage *page, uint64 *counted, uint64 *result, HostError *error);
+extern bool txn_vacuum_cut(HostIoIo *io, TreesStoreNodeStore store, const HostSharedHeld *held,
+						   const HostStorage *storage, bool logged, const TxnInsertPage *page, uint32 block,
+						   HostError *error);
+extern bool txn_vacuum_redo_truncated(HostIoIo *io, TreesStoreNodeStore store, const HostSharedHeld *held,
+									  const TxnRecordTidsTruncated *truncated, const TxnInsertPage *page,
+									  HostLsn end, HostError *error);
 extern bool txn_vacuum_taken_out(HostIoIo *io, const HostSharedHeld *held, const TxnRecordTidsFreed *freed,
 								 uint64 lsn, HostError *error);
 

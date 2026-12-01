@@ -63,11 +63,15 @@ typedef struct HostSharedShapeOps
 struct HostIoIo;
 struct HostError;
 
-/* HostSharedPoolOps is the Pool trait: a shape, its records' name, its count, and its reclaim. */
+/*
+ * HostSharedPoolOps is the Pool trait: a shape, the hint of the error of a
+ * pool with every record in use, naming the setting its count derives
+ * from, its count, and its reclaim.
+ */
 typedef struct HostSharedPoolOps
 {
 	HostSharedShapeOps shape;
-	StdStr		name;
+	StdStr		hint;
 	size_t		(*count) (const HostSharedLimits *limits);
 	bool		(*reclaim) (struct HostIoIo *io, bool *result, struct HostError *error);
 

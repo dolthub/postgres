@@ -158,13 +158,14 @@ typedef uint64 HostLsn;
 
 /*
  * HostForkRecord is one of the fork's WAL records as a read of the WAL finds
- * it: its kind, its end, and its data.
+ * it: its kind, its end, its data, and its start.
  */
 typedef struct HostForkRecord
 {
 	uint8		f0;
 	HostLsn		f1;
 	StdVec		f2;
+	HostLsn		f3;
 } HostForkRecord;
 
 /*
@@ -301,6 +302,7 @@ typedef enum HostWalKind
 	HOST_WAL_KIND_DATABASE_CHANGE,
 	HOST_WAL_KIND_CARRY_UNLISTED,
 	HOST_WAL_KIND_FOLD_STATUSES,
+	HOST_WAL_KIND_TIDS_TRUNCATED,
 } HostWalKind;
 
 /*
@@ -323,6 +325,25 @@ typedef struct HostDelayCheckpoint
 	/* finished is whether the window's change is visible. */
 	bool		finished;
 } HostDelayCheckpoint;
+
+/*
+ * HostCritical is a critical stretch: work that mustn't stop part way, in a
+ * critical section in which the fork's heaps take no allocation, whose
+ * failure stops the server, as an error inside Postgres' own critical
+ * sections does, so that the crash's recovery is its outcome (bugs row 484).
+ * It ends through end; stretches nest, each giving back what it found.
+ */
+typedef struct HostCritical
+{
+	/* host is the host whose critical section the stretch holds. */
+	HostHost	host;
+
+	/*
+	 * previous is the heaps' settings the stretch found, which its end puts
+	 * back.
+	 */
+	uint32		previous;
+} HostCritical;
 
 /* HostCompressDictionary is a zstd dictionary a host prepared for compressing, in the host's own form. */
 typedef struct HostCompressDictionary
@@ -600,7 +621,8 @@ typedef struct HostHostOps
 	bool		(*warn_kept_wal) (void *self, const HostMayRaise *raise, HostLsn from, HostLsn to,
 								  uint32 timeline, HostLsn upto, HostError *error);
 	bool		(*next_fork_record) (void *self, const HostMayRaise *raise, HostLsn from, uint32 kinds,
-									 bool received, bool *has_result, HostForkRecord *result, HostError *error);
+									 bool received, HostLsn upto, uint32 timeline, bool *has_result,
+									 HostForkRecord *result, HostError *error);
 	bool		(*warn) (void *self, const HostMayRaise *raise, HostError *error_,
 						 const char *context, HostError *error);
 	bool		(*log) (void *self, const HostMayRaise *raise, const char *message,
@@ -613,6 +635,9 @@ typedef struct HostHostOps
 								size_t pauses_len, HostError *error);
 	void		(*resume_checkpoints) (void *self, bool finished);
 	void		(*fail_checkpoints) (void *self, const HostError *error);
+	uint32		(*critical_begin) (void *self);
+	void		(*critical_end) (void *self, uint32 previous);
+	void		(*critical_failed) (void *self, const HostError *error);
 	bool		(*xid_status) (void *self, const HostMayRaise *raise, HostXid xid,
 							   HostStatus *result, HostError *error);
 	bool		(*xid_in_progress) (void *self, const HostMayRaise *raise, HostXid xid,
@@ -790,6 +815,7 @@ typedef struct HostHostOps
 	void		(*delta_seed) (void *self, uint8 *result);
 	bool		(*delta_wait) (void *self, const HostMayRaise *raise, uint64 frees,
 							   HostError *error);
+	bool		(*state_wait) (void *self, const HostMayRaise *raise, bool *result, HostError *error);
 	bool		(*backup_begin) (void *self, const HostMayRaise *raise, HostError *error);
 	void		(*backup_end) (void *self);
 	bool		(*backups_running) (void *self);
@@ -894,6 +920,9 @@ extern const char *host_WalKind_name(HostWalKind self);
 extern void host_DelayCheckpoint_finish(HostDelayCheckpoint *self);
 extern void host_DelayCheckpoint_drop(HostDelayCheckpoint *self);
 extern void host_DelayCheckpoint_failed(HostDelayCheckpoint *self, const HostError *error);
+extern HostCritical host_critical(void);
+extern void host_Critical_end(HostCritical *self);
+extern pg_noreturn void host_Critical_failed(HostCritical *self, const HostError *error);
 extern HostCompressDictionary host_CompressDictionary_new(StdAny *prepared);
 extern StdAny host_CompressDictionary_prepared(const HostCompressDictionary *self);
 extern void host_CompressDictionary_drop(HostCompressDictionary *self);
@@ -1026,8 +1055,8 @@ extern void host_TupleGuard_drop(HostTupleGuard *self);
 extern HostWalStand host_wal_stand(HostIoIoDoors io);
 extern bool host_warn_kept_wal(HostIoIoDoors io, HostLsn from, HostLsn to, uint32 timeline,
 							   HostLsn upto, HostError *error);
-extern bool host_next_fork_record(HostIoIoDoors io, HostLsn from, uint32 kinds, bool received, bool *has_result,
-								  HostForkRecord *result, HostError *error);
+extern bool host_next_fork_record(HostIoIoDoors io, HostLsn from, uint32 kinds, bool received, HostLsn upto,
+								  uint32 timeline, bool *has_result, HostForkRecord *result, HostError *error);
 extern bool host_warn(HostIoIoDoors io, HostError *error_, const char *context,
 					  HostError *error);
 extern bool host_log(HostIoIoDoors io, const char *message, HostError *error);

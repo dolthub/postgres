@@ -332,6 +332,7 @@ txn_fold_applied_by(HostIoIo *io, TxnMemtableVersionWriter writer, bool has_lsn,
 static bool
 txn_fold_top_stays(HostIoIo *io, const TxnMemtableVersionVersion *version, HostLsn point, bool *result,
 				   HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableVersionRecord record = txn_memtable_version_Version_record(version);
 	TxnMemtableVersionWriter writer = txn_memtable_version_Record_writer(&record);
@@ -355,16 +356,27 @@ txn_fold_top_stays(HostIoIo *io, const TxnMemtableVersionVersion *version, HostL
  * a subtransaction's version stays while its top-level transaction is
  * undecided at the point wherever it lives, so a memtable version and its
  * spilled twin on a standby decide alike and an older spilled version never
- * outlives a newer one the fold took out (bugs row 432).
+ * outlives a newer one the fold took out (bugs row 432); and a prune's marker,
+ * a put carrying its pruner's xid, stays until the fold's scope answers the
+ * pruner ended, so VACUUM's find still meets it (bugs row 545).
  */
 bool
 txn_fold_map_applied(HostIoIo *io, TxnMemtableVersionVersion *version, HostLsn point, TxnFoldApplied *result,
 					 HostError *error)
 {
+	TxnMemtableVersionRecord record = txn_memtable_version_Version_record(version);
+	TxnMemtableVersionOpRef op = txn_memtable_version_Record_op(&record);
 	bool		stays;
+	bool		ended;
 
 	if (!txn_fold_top_stays(io, version, point, &stays, error))
 		return false;
+	if (!stays && op.tag == TXN_MEMTABLE_VERSION_OP_REF_PUT && op.u.put.has_carried)
+	{
+		if (!txn_outcome_pruned(io, op.u.put.carried, &ended, error))
+			return false;
+		stays = !ended;
+	}
 	if (stays)
 	{
 		result->tag = TXN_FOLD_APPLIED_STAYS;
@@ -413,6 +425,7 @@ txn_fold_Applied_Debug_fmt(const void *value, StdFormatter *f)
 static bool
 txn_fold_applied_yes(HostIoIo *io, TxnMemtableVersionVersion *version, HostLsn point, bool *result,
 					 HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnFoldApplied applied;
 
@@ -426,6 +439,7 @@ txn_fold_applied_yes(HostIoIo *io, TxnMemtableVersionVersion *version, HostLsn p
 static bool
 txn_fold_Folding_Rule_begun(const void *self, HostIoIo *io, const TxnVisibleRowVersion *row, TxnVisibleDirty *dirty,
 							bool *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	const TxnFoldFolding *folding = self;
 
@@ -436,6 +450,7 @@ txn_fold_Folding_Rule_begun(const void *self, HostIoIo *io, const TxnVisibleRowV
 static bool
 txn_fold_Folding_Rule_ended(const void *self, HostIoIo *io, TxnMemtableVersionVersion *ender,
 							TxnVisibleDirty *dirty, bool *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	const TxnFoldFolding *folding = self;
 
@@ -455,6 +470,7 @@ const TxnVisibleRuleOps TXN_FOLD_FOLDING_RULE_OPS = {
 static bool
 txn_fold_Committing_applies(const TxnFoldCommitting *self, HostIoIo *io, TxnMemtableVersionVersion *version,
 							bool *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableVersionRecord record = txn_memtable_version_Version_record(version);
 	TxnMemtableVersionWriter writer = txn_memtable_version_Record_writer(&record);
@@ -474,6 +490,7 @@ txn_fold_Committing_applies(const TxnFoldCommitting *self, HostIoIo *io, TxnMemt
 static bool
 txn_fold_Committing_Rule_begun(const void *self, HostIoIo *io, const TxnVisibleRowVersion *row,
 							   TxnVisibleDirty *dirty, bool *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	return txn_fold_Committing_applies(self, io, row->version, result, error);
 }
@@ -482,6 +499,7 @@ txn_fold_Committing_Rule_begun(const void *self, HostIoIo *io, const TxnVisibleR
 static bool
 txn_fold_Committing_Rule_ended(const void *self, HostIoIo *io, TxnMemtableVersionVersion *ender,
 							   TxnVisibleDirty *dirty, bool *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	return txn_fold_Committing_applies(self, io, ender, result, error);
 }
@@ -939,6 +957,7 @@ txn_fold_folded_key_closure_0(void *captures, HostIoIo *io, TreesPinPin *pin, bo
 /* txn_fold_writer_xid returns the own xid of a version's writer. */
 static uint64
 txn_fold_writer_xid(TxnMemtableVersionVersion *version)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableVersionRecord record = txn_memtable_version_Version_record(version);
 
@@ -953,6 +972,7 @@ txn_fold_writer_xid(TxnMemtableVersionVersion *version)
 static bool
 txn_fold_ending(HostIoIo *io, TxnVisibleRule rule, TxnMemtableVersionVersion *changer, uint64 writer,
 				uint64 *max_ended, uint64 *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableVersionRecord record;
 	TxnMemtableVersionOpRef op;
@@ -1104,6 +1124,7 @@ txn_fold_stamp_tuple_order(const void *a, const void *b)
  */
 static bool
 txn_fold_folded_key_ended(txn_fold_folded_key_frame_t *frame)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	uint64		ender;
 
@@ -1218,6 +1239,7 @@ txn_fold_folded_key_kept(txn_fold_folded_key_frame_t *frame, bool *ended)
  */
 static void
 txn_fold_folded_key_written(txn_fold_folded_key_frame_t *frame)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	std_vec_new(&frame->written, TXN_FOLD_WRITTEN);
 	frame->written_live = true;
@@ -1309,6 +1331,7 @@ txn_fold_folded_key_formed(txn_fold_folded_key_frame_t *frame)
  */
 static void
 txn_fold_folded_key_body(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_fold_folded_key_frame_t *frame = frame_;
 	txn_fold_folded_key_closure_0_captures_t captures = {.root = &frame->base, .key = frame->key,
@@ -1472,6 +1495,34 @@ txn_fold_folded_key_pad(void *frame_)
 	frame->addresses_live = frame->value_live = frame->ctids_live = frame->written_live = false;
 	frame->formed_ids_live = frame->formed_addresses_live = frame->pending_live = frame->stamps_live = false;
 	frame->enders_live = frame->based_live = frame->every_live = frame->seen_live = false;
+}
+
+/*
+ * txn_fold_untaken moves to the end of a key's versions, newest first, each
+ * row version a take-out at or before a point names, keeping both parts'
+ * order, and returns how many stay in front: what a fold at the point reads,
+ * the versions its primary's prune had taken out before such a fold (PLAN's
+ * take-out versions, bugs row 557).
+ */
+static size_t
+txn_fold_untaken(TxnMemtableVersionVersion *versions, size_t len, HostLsn point)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
+{
+	size_t		kept = 0;
+
+	for (size_t i = 0; i < len; i++)
+	{
+		TxnVisibleRowVersion row;
+		TxnMemtableVersionVersion moved;
+
+		if (txn_visible_RowVersion_of(&versions[i], &row) &&
+			txn_memtable_table_taken_out(versions, i, row.put.tuple, true, point))
+			continue;
+		moved = versions[i];
+		memmove(&versions[kept + 1], &versions[kept], (i - kept) * sizeof(TxnMemtableVersionVersion));
+		versions[kept++] = moved;
+	}
+	return kept;
 }
 
 /*
@@ -1818,6 +1869,8 @@ txn_fold_folded_rows_body(void *frame_)
 		if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 			return;
 		frame->hold_live = true;
+		host_delta_Hold_keep(&frame->hold);
+		host_delta_Hold_held(&frame->hold);
 		if (!txn_visible_next(frame->io, &frame->hold, record, frame->has_after, frame->after.ptr, frame->after.len,
 							  TXN_MEMTABLE_TABLE_DIRECTION_FORWARD, frame->folded, &has_next, &frame->next,
 							  frame->error))
@@ -1847,7 +1900,8 @@ txn_fold_folded_rows_body(void *frame_)
 		}
 		if (!txn_fold_folded_key(frame->io, frame->store, frame->has_base, frame->base, frame->order, frame->keyless,
 								 frame->index, rule, frame->next.f0.ptr, frame->next.f0.len, frame->next.f1.ptr,
-								 frame->next.f1.len, &has_fold, &frame->fold, &ended, &gone, frame->error))
+								 txn_fold_untaken(frame->next.f1.ptr, frame->next.f1.len, frame->point), &has_fold,
+								 &frame->fold, &ended, &gone, frame->error))
 			return;
 		rows->max_ended = Max(rows->max_ended, ended);
 		for (size_t i = 0; i < gone.len; i++)
@@ -1880,7 +1934,10 @@ txn_fold_folded_rows_pad(void *frame_)
 	txn_fold_folded_rows_fold_drop(frame);
 	txn_fold_folded_rows_next_drop(frame);
 	if (frame->hold_live)
+	{
+		host_delta_Hold_held(&frame->hold);
 		host_delta_Hold_drop(&frame->hold);
+	}
 	if (frame->has_after)
 		std_vec_free_Checked(&frame->after, TXN_FOLD_BYTES);
 	if (frame->rows_live)
@@ -1949,6 +2006,7 @@ typedef struct txn_fold_committed_moves_frame_t
 static bool
 txn_fold_committed_moves_closure_0(txn_fold_committed_moves_frame_t *frame, uint64 own, TxnBaseSizes *added,
 								   TxnBaseSizes *removed)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnFoldCommitting committing = {own};
 	TxnVisibleRule rule = {&TXN_FOLD_COMMITTING_RULE_OPS, &committing};
@@ -1960,7 +2018,8 @@ txn_fold_committed_moves_closure_0(txn_fold_committed_moves_frame_t *frame, uint
 	memset(removed, 0, sizeof(*removed));
 	if (!txn_fold_folded_key(frame->io, frame->store, frame->has_base, frame->base, frame->order, frame->keyless,
 							 frame->index, rule, frame->key, frame->key_len, frame->versions.ptr,
-							 frame->versions.len, &has_fold, &frame->fold, &ended, &gone, frame->error))
+							 txn_fold_untaken(frame->versions.ptr, frame->versions.len, PG_UINT64_MAX), &has_fold,
+							 &frame->fold, &ended, &gone, frame->error))
 		return false;
 	std_vec_drop_Checked(&gone, TXN_FOLD_PENDING_ROW, txn_fold_PendingRow_drop);
 	if (!has_fold)
@@ -2004,6 +2063,8 @@ txn_fold_committed_moves_body(void *frame_)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	if (!txn_visible_versions(frame->io, &frame->hold, host_shared_Held_record(frame->held), frame->key,
 							  frame->key_len, frame->folded, &frame->versions, frame->error))
 		return;
@@ -2027,7 +2088,10 @@ txn_fold_committed_moves_pad(void *frame_)
 	if (frame->versions_live)
 		txn_memtable_version_versions_drop(&frame->versions, 0);
 	if (frame->hold_live)
+	{
+		host_delta_Hold_held(&frame->hold);
 		host_delta_Hold_drop(&frame->hold);
+	}
 	frame->fold_live = frame->versions_live = frame->hold_live = false;
 }
 
@@ -2091,6 +2155,7 @@ typedef struct txn_fold_committed_value_moves_frame_t
 static bool
 txn_fold_committed_value_moves_closure_2(txn_fold_committed_value_moves_frame_t *frame, uint64 own,
 										 TxnBaseSizes *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnFoldCommitting committing = {own};
 
@@ -2135,6 +2200,8 @@ txn_fold_committed_value_moves_body(void *frame_)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	if (!txn_memtable_map_versions(&TXN_MEMTABLE_MAP_VALUES_TREE_OPS, frame->io, &frame->hold,
 								   host_shared_Held_record(frame->held), std_u32_from_be_bytes(frame->key),
 								   &frame->versions, frame->error))
@@ -2165,7 +2232,10 @@ txn_fold_committed_value_moves_pad(void *frame_)
 	if (frame->versions_live)
 		txn_memtable_version_versions_drop(&frame->versions, 0);
 	if (frame->hold_live)
+	{
+		host_delta_Hold_held(&frame->hold);
 		host_delta_Hold_drop(&frame->hold);
+	}
 	frame->based_live = frame->versions_live = frame->hold_live = false;
 }
 
@@ -2318,6 +2388,7 @@ typedef struct txn_fold_ran_key_frame_t
 /* txn_fold_ran_key_named reports whether a version names a values mark, which changes no entry. */
 static bool
 txn_fold_ran_key_named(TxnMemtableVersionVersion *version)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableVersionRecord record = txn_memtable_version_Version_record(version);
 
@@ -2332,6 +2403,7 @@ txn_fold_ran_key_named(TxnMemtableVersionVersion *version)
  */
 static void
 txn_fold_ran_key_body(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_fold_ran_key_frame_t *frame = frame_;
 	TxnFoldSpaced *spaced = frame->spaced;
@@ -2462,6 +2534,7 @@ static bool
 txn_fold_ran_key(HostIoIo *io, TxnFoldSpaced *spaced, const uint8 *key, size_t key_len, uint32 id,
 				 TxnMemtableVersionVersion *versions, size_t versions_len, size_t own, HostLsn point, bool committed,
 				 TxnRunsKind spilled, TxnFoldEach each, void *each_captures, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_fold_ran_key_frame_t frame = {.io = io, .spaced = spaced, .key = key, .key_len = key_len, .id = id,
 		.versions = versions, .versions_len = versions_len, .own = own, .point = point, .committed = committed,
@@ -2537,6 +2610,7 @@ txn_fold_ran_closure_1_dropped(void *captures)
 /* txn_fold_ran_closure_1_read reads the key's memtable versions, then its spills' below them. */
 static bool
 txn_fold_ran_closure_1_read(void *captures, uint64 *listed, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_fold_ran_closure_1_frame_t *frame = captures;
 	txn_fold_ran_frame_t *ran = frame->ran;
@@ -2577,6 +2651,8 @@ txn_fold_ran_closure_1_body(void *frame_)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	if (!txn_spill_taken(&TXN_SPILL_STATE_HOME_OPS, frame->io, host_shared_Held_record(ran->held),
 						 txn_fold_ran_closure_1_read, txn_fold_ran_closure_1_dropped, frame, frame->error))
 		return;
@@ -2605,7 +2681,10 @@ txn_fold_ran_closure_1_pad(void *frame_)
 	if (frame->versions_live)
 		txn_memtable_version_versions_drop(&frame->versions, 0);
 	if (frame->hold_live)
+	{
+		host_delta_Hold_held(&frame->hold);
 		host_delta_Hold_drop(&frame->hold);
+	}
 	frame->spills_live = frame->versions_live = frame->hold_live = false;
 }
 
@@ -2661,6 +2740,8 @@ txn_fold_ran_body(void *frame_)
 		if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 			return;
 		frame->hold_live = true;
+		host_delta_Hold_keep(&frame->hold);
+		host_delta_Hold_held(&frame->hold);
 		if (!txn_spill_next(&TXN_SPILL_STATE_HOME_OPS, frame->io, &frame->hold, record, frame->spilled,
 							frame->has_after, frame->after.ptr, frame->after.len,
 							TXN_MEMTABLE_TABLE_DIRECTION_FORWARD, NULL, &some, &frame->next, frame->error))
@@ -2707,7 +2788,10 @@ txn_fold_ran_pad(void *frame_)
 		std_vec_free_Checked(&frame->next.f0, TXN_FOLD_BYTES);
 	}
 	if (frame->hold_live)
+	{
+		host_delta_Hold_held(&frame->hold);
 		host_delta_Hold_drop(&frame->hold);
+	}
 	if (frame->has_after)
 		std_vec_free_Checked(&frame->after, TXN_FOLD_BYTES);
 	if (frame->walked_live)
@@ -2767,10 +2851,12 @@ typedef struct TxnFoldTakenOut
  * ids (bugs row 228's (E)). Each goes with its stored ender, marked
  * TXN_BASE_OWN when it is its take's writer's, the bytes its take lowered, 0
  * for a dead one, and its row's value ids when the writer whose commit
- * decides them committed.
+ * decides them committed, and whether no transaction wrote it, which only a
+ * dead free's marker is (bugs row 564).
  */
 static bool
 txn_fold_taken_out(void *captures, HostIoIo *io, TxnMemtableVersionVersion *run, size_t run_len, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnFoldTakenOut *c = captures;
 	StdVec		leaving;
@@ -2781,6 +2867,7 @@ txn_fold_taken_out(void *captures, HostIoIo *io, TxnMemtableVersionVersion *run,
 	for (size_t k = 0; k < leaving.len && ok; k++)
 	{
 		TxnVacuumLeaving *take = &STD_VEC_AT(&leaving, TxnVacuumLeaving, k);
+		TxnMemtableVersionWriter none = TXN_MEMTABLE_VERSION_NO_TRANSACTION;
 		TxnFoldPendingRow row;
 		bool		pairs;
 
@@ -2804,7 +2891,7 @@ txn_fold_taken_out(void *captures, HostIoIo *io, TxnMemtableVersionVersion *run,
 		row = (TxnFoldPendingRow)
 		{
 			.tuple = take->tid, .ender = txn_fold_owned(take->ender, take->writer.xid), .bytes = (uint32) take->bytes,
-				.ids = take->ids
+				.ids = take->ids, .given = txn_memtable_version_Writer_PartialEq_eq(&take->writer, &none)
 		};
 		std_vec_new(&take->ids, TXN_FOLD_U32);
 		std_vec_push_Checked(c->unfreed, &row, TXN_FOLD_PENDING_ROW);
@@ -3267,6 +3354,8 @@ txn_fold_dropped_closure_0_body(void *frame_)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	if (!txn_memtable_table_versions(frame->io, &frame->hold, walk->record, frame->key, frame->key_len,
 									 &frame->versions, frame->error))
 		return;
@@ -3294,7 +3383,8 @@ txn_fold_dropped_closure_0_body(void *frame_)
 			}
 			std_vec_push_Checked(&frame->done, &version, TXN_FOLD_POINTER);
 		}
-		if (!txn_visible_RowVersion_of(version, &row) || applied.tag != TXN_FOLD_APPLIED_YES)
+		if (!txn_visible_RowVersion_of(version, &row) || applied.tag != TXN_FOLD_APPLIED_YES ||
+			txn_memtable_table_taken_out(frame->versions.ptr, i, row.put.tuple, true, walk->point))
 			continue;
 		if (!walk->paired(walk->paired_captures, frame->io, row.put.tuple.f0, &paired, frame->error))
 			return;
@@ -3364,7 +3454,10 @@ txn_fold_dropped_closure_0_pad(void *frame_)
 	if (frame->versions_live)
 		txn_memtable_version_versions_drop(&frame->versions, 0);
 	if (frame->hold_live)
+	{
+		host_delta_Hold_held(&frame->hold);
 		host_delta_Hold_drop(&frame->hold);
+	}
 	frame->taken_live = frame->handles_live = frame->every_live = frame->unpaired_live = false;
 	frame->done_live = frame->versions_live = frame->hold_live = false;
 }
@@ -3502,6 +3595,47 @@ typedef struct txn_fold_pended_frame_t
 } txn_fold_pended_frame_t;
 
 /*
+ * txn_fold_pended_given puts again, with no heap bytes, a tuple id the
+ * pending tree holds with its bytes when a dead free's marker took it, as a
+ * prune gives a dead version's bytes back at its marker: a fold inside the
+ * prune's window pended it with its take's bytes before the marker applied,
+ * and VACUUM's free would give them back a second time (bugs row 564). Its
+ * ender and value ids stay for that free.
+ */
+static bool
+txn_fold_pended_given(txn_fold_pended_frame_t *frame, uint64 tid)
+{
+	TreesStoreTree tree = frame->base->pending;
+	uint8		key[6];
+	bool		some;
+	StdVec		value;
+	TxnFoldPendingRow row = {.tuple = tid};
+	ChunksErrorError failed;
+
+	txn_base_tuple_id_key(tid, key);
+	if (!trees_get(frame->io, frame->store, TREES_STORE_TREE_NAMED(&tree), key, sizeof(key), &some, &value, &failed))
+	{
+		*frame->error = txn_base_storage(&failed);
+		return false;
+	}
+	Assert(some);
+	if (!txn_base_pending_read(value.ptr, value.len, &row.ender, &row.bytes, &row.ids, frame->error))
+	{
+		std_vec_free_Checked(&value, TXN_FOLD_BYTES);
+		return false;
+	}
+	std_vec_free_Checked(&value, TXN_FOLD_BYTES);
+	if (row.bytes == 0)
+		txn_fold_PendingRow_drop(&row);
+	else
+	{
+		row.bytes = 0;
+		txn_fold_PendingRows_absent(frame->pending, &row);
+	}
+	return true;
+}
+
+/*
  * txn_fold_pended_body removes each tuple id the tree holds that the fold
  * doesn't make pending and that a row took again or VACUUM freed, counts
  * those it keeps, then puts each tuple id the fold makes pending, and sorts
@@ -3530,10 +3664,12 @@ txn_fold_pended_body(void *frame_)
 	{
 		TxnFoldPendingRow *row = &STD_VEC_AT(frame->unfreed, TxnFoldPendingRow, i);
 
-		if (bsearch(&row->tuple, frame->tids.ptr, frame->tids.len, sizeof(uint64), txn_fold_tuple_order) != NULL)
-			txn_fold_PendingRow_drop(row);
-		else
+		if (bsearch(&row->tuple, frame->tids.ptr, frame->tids.len, sizeof(uint64), txn_fold_tuple_order) == NULL)
 			txn_fold_PendingRows_absent(frame->pending, row);
+		else if (row->given && !txn_fold_pended_given(frame, row->tuple))
+			return;
+		else
+			txn_fold_PendingRow_drop(row);
 	}
 	frame->unfreed->len = 0;
 	left = frame->pending->len;
@@ -3608,9 +3744,11 @@ txn_fold_pended_pad(void *frame_)
  * them: a put of each base row's or delta row's tuple id the fold ends, with
  * its ender's xid, its heap bytes, and its row's value ids, and of each
  * tuple id no layer frees whose take leaves the delta (unfreed, which it
- * takes) that the tree doesn't hold, and a removal of each pending tuple id
- * the fold doesn't unpair that VACUUM has freed by the fold's point or that
- * a row took again, the fold pairing it (paired, ascending).
+ * takes) that the tree doesn't hold, again with no heap bytes of one it
+ * holds with some that a dead free's marker took, and a removal of each
+ * pending tuple id the fold doesn't unpair that VACUUM has freed by the
+ * fold's point or that a row took again, the fold pairing it (paired,
+ * ascending).
  */
 static bool
 txn_fold_pended(HostIoIo *io, TreesStoreNodeStore store, const HostSharedHeld *held, const TxnBaseBase *base,
@@ -3676,34 +3814,41 @@ txn_fold_advanced(HostIoIoDoors io, const TxnRecordBaseAdvanced *advanced, HostL
  */
 #define TXN_FOLD_STATUSES_MOST ((size_t) 1 << 16)
 
-/* txn_fold_slice returns the part of ascending writers from one place to another, borrowed, for a record's encode. */
+/*
+ * txn_fold_slice returns the part of ascending xids, which start at a place
+ * of the lists a fold logs end to end, that lies from one place of them to
+ * another, borrowed, for a record's encode.
+ */
 static StdVec
-txn_fold_slice(const StdVec *xids, size_t from, size_t to)
+txn_fold_slice(const StdVec *xids, size_t start, size_t from, size_t to)
 {
-	StdVec		slice = {(uint64 *) xids->ptr + from, to - from, to - from};
+	size_t		first = Min(Max(from, start) - start, xids->len);
+	size_t		last = Min(Max(to, start) - start, xids->len);
+	StdVec		slice = {(uint64 *) xids->ptr + first, last - first, last - first};
 
 	return slice;
 }
 
 /*
  * txn_fold_statuses logs a fold's writers answered aborted, then its
- * committed writers whose killed versions it answered aborted, as
- * FoldStatuses records of at most TXN_FOLD_STATUSES_MOST writers each, ahead
- * of its BaseAdvanced, and answers how many it logged.
+ * committed writers whose killed versions it answered aborted, then its
+ * pruners answered ended, as FoldStatuses records of at most
+ * TXN_FOLD_STATUSES_MOST xids each, ahead of its BaseAdvanced, and answers
+ * how many it logged.
  */
 static bool
 txn_fold_statuses(HostIoIoDoors io, const HostStorage *storage, uint64 folded, const StdVec *aborted,
-				  const StdVec *killed, uint64 *count, HostError *error)
+				  const StdVec *killed, const StdVec *pruned, uint64 *count, HostError *error)
 {
-	size_t		total = aborted->len + killed->len;
+	size_t		total = aborted->len + killed->len + pruned->len;
 
 	*count = 0;
 	for (size_t at = 0; at < total; at += TXN_FOLD_STATUSES_MOST)
 	{
 		size_t		end = Min(total, at + TXN_FOLD_STATUSES_MOST);
 		TxnRecordFoldStatuses statuses = {.storage = *storage, .folded = folded, .index = *count,
-			.aborted = txn_fold_slice(aborted, Min(at, aborted->len), Min(end, aborted->len)),
-		.killed = txn_fold_slice(killed, Max(at, aborted->len) - aborted->len, Max(end, aborted->len) - aborted->len)};
+			.aborted = txn_fold_slice(aborted, 0, at, end), .killed = txn_fold_slice(killed, aborted->len, at, end),
+		.pruned = txn_fold_slice(pruned, aborted->len + killed->len, at, end)};
 		StdVec		body;
 		HostLsn		lsn;
 		bool		ok;
@@ -3781,6 +3926,7 @@ txn_fold_Statuses_drop(TxnFoldStatuses *self)
 {
 	std_vec_free_Checked(&self->aborted, TXN_FOLD_U64);
 	std_vec_free_Checked(&self->killed, TXN_FOLD_U64);
+	std_vec_free_Checked(&self->pruned, TXN_FOLD_U64);
 }
 
 /* txn_fold_statuses_read_frame_t is statuses_read's state across its pad: the record read and decoded, each while live. */
@@ -3790,6 +3936,7 @@ typedef struct txn_fold_statuses_read_frame_t
 	const TxnRecordBaseAdvanced *advanced;
 	uint64		from;
 	uint64		end;
+	bool		counted;
 	TxnFoldStatuses *result;
 	HostError  *error;
 	bool		ok;
@@ -3798,6 +3945,26 @@ typedef struct txn_fold_statuses_read_frame_t
 	TxnRecordFoldStatuses statuses;
 	bool		statuses_live;
 } txn_fold_statuses_read_frame_t;
+
+/*
+ * txn_fold_replay is a start's replay of a database's records: the start of
+ * the record it redoes, which bounds the fold's reads of the WAL as replay's
+ * position does in Postgres' redo, and the timeline it reads on, both 0
+ * outside it (bugs row 549).
+ */
+static struct
+{
+	HostLsn		upto;
+	uint32		timeline;
+}			txn_fold_replay;
+
+/* txn_fold_replaying sets where a start's replay stands, the start of the record it redoes next, or 0 when it ends. */
+void
+txn_fold_replaying(HostLsn upto, uint32 timeline)
+{
+	txn_fold_replay.upto = upto;
+	txn_fold_replay.timeline = timeline;
+}
 
 /* txn_fold_statuses_read_body reads the fold's statuses records from the position up to its BaseAdvanced's end, in order. */
 static void
@@ -3810,9 +3977,10 @@ txn_fold_statuses_read_body(void *frame_)
 
 	std_vec_new(&frame->result->aborted, TXN_FOLD_U64);
 	std_vec_new(&frame->result->killed, TXN_FOLD_U64);
+	std_vec_new(&frame->result->pruned, TXN_FOLD_U64);
 	for (;;)
 	{
-		if (!host_next_fork_record(frame->doors, frame->from, kinds, false, &frame->record_live, &frame->record,
+		if (!host_next_fork_record(frame->doors, frame->from, kinds, false, txn_fold_replay.upto, txn_fold_replay.timeline, &frame->record_live, &frame->record,
 								   frame->error))
 			return;
 		if (!frame->record_live || frame->record.f1 > frame->end)
@@ -3834,6 +4002,8 @@ txn_fold_statuses_read_body(void *frame_)
 											  frame->statuses.aborted.len, TXN_FOLD_U64);
 			std_vec_extend_from_slice_Checked(&frame->result->killed, frame->statuses.killed.ptr,
 											  frame->statuses.killed.len, TXN_FOLD_U64);
+			std_vec_extend_from_slice_Checked(&frame->result->pruned, frame->statuses.pruned.ptr,
+											  frame->statuses.pruned.len, TXN_FOLD_U64);
 			count++;
 		}
 		frame->statuses_live = false;
@@ -3841,7 +4011,7 @@ txn_fold_statuses_read_body(void *frame_)
 		frame->record_live = false;
 		std_vec_free_Checked(&frame->record.f2, TXN_FOLD_BYTES);
 	}
-	if (count != 0 && count != advanced->statuses)
+	if ((count != 0 || frame->counted) && count != advanced->statuses)
 	{
 		*frame->error = txn_fold_fork("XX001", "a fold's statuses records are missing from the WAL");
 		return;
@@ -3865,19 +4035,20 @@ txn_fold_statuses_read_pad(void *frame_)
 /*
  * txn_fold_statuses_read reads back a fold's statuses: its statuses records
  * of its storage and point from a position up to its BaseAdvanced's end,
- * their lists joined in order. A position at the BaseAdvanced itself, since
- * no first record was noted, reads none, and the fold answers by the empty
- * rule, which the drop's state saved after it makes exact; from a noted
- * first record, fewer records than the BaseAdvanced counts, or one out of
- * order, is data corruption (bugs row 432). It answers the lists only when it
- * read them whole.
+ * their lists joined in order. A replay's position at the BaseAdvanced
+ * itself, since no first record was noted, reads none, and the fold answers
+ * by the empty rule, which the drop's state saved after it makes exact; from
+ * a noted first record, or for a reached point's fold, which is counted,
+ * fewer records than the BaseAdvanced counts, or one out of order, is data
+ * corruption (bugs rows 432 and 545). It answers the lists only when it read
+ * them whole.
  */
 static bool
 txn_fold_statuses_read(HostIoIoDoors doors, const TxnRecordBaseAdvanced *advanced, uint64 from, uint64 end,
-					   TxnFoldStatuses *result, HostError *error)
+					   bool counted, TxnFoldStatuses *result, HostError *error)
 {
 	txn_fold_statuses_read_frame_t frame = {.doors = doors, .advanced = advanced, .from = from, .end = end,
-	.result = result, .error = error};
+	.counted = counted, .result = result, .error = error};
 
 	std_landing(&frame, txn_fold_statuses_read_body, txn_fold_statuses_read_pad);
 	txn_fold_statuses_read_pad(&frame);
@@ -3901,7 +4072,7 @@ txn_fold_statuses_replayed(HostIoIo *io, const TxnRecordBaseAdvanced *advanced, 
 {
 	if (!txn_fold_noted_taken(&advanced->storage, advanced->folded, from))
 		*from = start;
-	return txn_fold_statuses_read(HOST_IO_IO_IO_DOORS(io), advanced, *from, end, result, error);
+	return txn_fold_statuses_read(HOST_IO_IO_IO_DOORS(io), advanced, *from, end, false, result, error);
 }
 
 /*
@@ -4111,8 +4282,9 @@ typedef struct txn_fold_folded_logging_t
 
 /*
  * txn_fold_folded_logged is a fold's install's logging: outside recovery it
- * inserts the records of the writers the fold answered aborted, then the
- * installed base's record, and gives its end, and from then on the fold answers as its
+ * inserts the records of the writers the fold answered aborted, pausing at
+ * doltgres-fold-statuses-logged after them, then the installed base's
+ * record, and gives its end, and from then on the fold answers as its
  * record decided; in recovery it gives the later of the point and the end of
  * the record the fold reached.
  */
@@ -4126,14 +4298,17 @@ txn_fold_folded_logged(void *captures, HostIoIoDoors io, HostLsn reached, HostLs
 	.packs = logging->installed->packs};
 	StdVec		aborted;
 	StdVec		killed;
+	StdVec		pruned;
 
 	if (host_wal_stand(io).recovering)
 	{
 		*end = Max(reached, folded->point);
 		return true;
 	}
-	txn_outcome_settled(&aborted, &killed);
-	if (!txn_fold_statuses(io, &logging->storage, folded->point, &aborted, &killed, &advanced.statuses, error))
+	txn_outcome_settled(&aborted, &killed, &pruned);
+	if (!txn_fold_statuses(io, &logging->storage, folded->point, &aborted, &killed, &pruned, &advanced.statuses,
+						   error) ||
+		!host_pause(HOST_SHARED_IO_PAUSES(folded->io), "doltgres-fold-statuses-logged", error))
 		return false;
 	if (logging->injected && advanced.base.has_root)
 		advanced.base.root.address = chunks_address_Address_of((const uint8 *) "doltgres-fold-record-root", 25);
@@ -4491,7 +4666,8 @@ txn_fold_folded_write(txn_fold_folded_frame_t *frame)
 		if (!done)
 			return false;
 	}
-	if (frame->spaces.emptied)
+	if (frame->spaces.emptied ||
+		txn_state_cut_since(host_shared_Held_record(frame->held), frame->base.folded, frame->point))
 		frame->fresh_end = frame->counter;
 	else
 	{
@@ -4543,7 +4719,8 @@ txn_fold_folded_scope(txn_fold_folded_frame_t *frame)
 
 	if (frame->reached != NULL)
 	{
-		txn_outcome_decided(frame->point, &frame->reached->statuses->aborted, &frame->reached->statuses->killed);
+		txn_outcome_decided(frame->point, &frame->reached->statuses->aborted, &frame->reached->statuses->killed,
+							&frame->reached->statuses->pruned);
 		return true;
 	}
 	if (host_wal_stand(doors).recovering)
@@ -4644,7 +4821,7 @@ txn_fold_folded_body(void *frame_)
 		txn_fold_held_pairing_t pairing = {store, frame->base.has_tuple_ids, frame->base.tuple_ids};
 
 		txn_outcome_shut();
-		txn_outcome_decided(frame->base.read, NULL, NULL);
+		txn_outcome_decided(frame->base.read, NULL, NULL, NULL);
 		frame->ok = txn_fold_dropped(frame->io, frame->held, frame->base.read, txn_fold_held_pairing, &pairing,
 									 frame->error) &&
 			txn_memtable_tuples_emptied(frame->io, record, frame->error);
@@ -4868,19 +5045,22 @@ txn_fold_folded(HostIoIo *io, const RepoRepo *repo, const HostSharedReader *read
 /*
  * txn_fold_point chooses a fold point for fold_now: past every commit
  * delaying a checkpoint, whose end it waits for, and lowered below each
- * transaction the status table holds pending; in recovery there is none,
- * since a standby folds only at its primary's points.
+ * transaction the status table holds pending, with the position it started
+ * from and the count of finished prepared transactions, read first, so a
+ * prepared transaction that finished before the count has its record below
+ * the position (bugs row 576); in recovery there is none, since a standby
+ * folds only at its primary's points.
  */
 bool
-txn_fold_point(HostIoIo *io, bool *has_result, HostLsn *result, HostError *error)
+txn_fold_point(HostIoIo *io, bool *has_result, TxnFoldPoint *result, HostError *error)
 {
 	HostIoIoDoors doors = HOST_IO_IO_IO_DOORS(io);
-	HostLsn		position;
 
 	*has_result = false;
 	if (host_wal_stand(doors).recovering)
 		return true;
-	if (!host_fold_point(doors, &position, error) || !txn_status_lowered(io, position, result, error))
+	if (!txn_state_finishes(&result->finishes, error) || !host_fold_point(doors, &result->position, error) ||
+		!txn_status_lowered(io, result->position, &result->point, error))
 		return false;
 	*has_result = true;
 	return true;
@@ -4893,11 +5073,14 @@ txn_fold_point(HostIoIo *io, bool *has_result, HostLsn *result, HostError *error
  * fold's must match, warned gathering a comparator tree's report that
  * doesn't; in recovery, with no point chosen, it folds at no other point, and
  * otherwise, once no reached point is left, at the chosen point, bounded by
- * the storage's horizon.
+ * the storage's horizon, whose end the state then records whether or not the
+ * fold installed (bugs row 576). It first waits out another fold's window
+ * between its install and the end of its drop, as a save does, so it never
+ * reads versions the newest base already applied (bugs row 579).
  */
 bool
 txn_fold_fold_now(HostIoIo *io, const RepoRepo *repo, const HostSharedReader *reading, const HostSharedHeld *held,
-				  const TreesKeyOrder *order, bool keyless, bool has_point, HostLsn point, uint64 horizon,
+				  const TreesKeyOrder *order, bool keyless, bool has_point, const TxnFoldPoint *point, uint64 horizon,
 				  StdVec *warned, const TxnInsertPage *page, TxnFoldReform *reform, bool rolled_back, bool *result,
 				  HostError *error)
 {
@@ -4905,17 +5088,20 @@ txn_fold_fold_now(HostIoIo *io, const RepoRepo *repo, const HostSharedReader *re
 	bool		left;
 	HostLsn		bounded;
 	bool		folded;
+	uint64		loose = txn_state_loose(host_shared_Held_record(held));
 
-	if (!txn_fold_in_order(io, repo, reading, held, order, keyless, false, warned, page, 0, NULL, &installed, &left,
+	if (!txn_state_dropped(io, host_shared_Held_record(held), error) ||
+		!txn_fold_in_order(io, repo, reading, held, order, keyless, false, warned, page, 0, NULL, &installed, &left,
 						   error))
 		return false;
 	*result = installed;
 	if (!has_point || left)
 		return true;
-	if (!txn_fold_bounded(io, held, point, horizon, &bounded, error) ||
+	if (!txn_fold_bounded(io, held, point->point, horizon, &bounded, error) ||
 		!txn_fold_folded(io, repo, reading, held, order, keyless, bounded, page, reform, NULL, rolled_back, &folded,
 						 error))
 		return false;
+	txn_state_fold_completed(host_shared_Held_record(held), bounded, point->position, point->finishes, loose);
 	*result = folded || installed;
 	return true;
 }
@@ -4998,7 +5184,7 @@ txn_fold_in_order_record(txn_fold_in_order_frame_t *frame, uint64 from, uint64 e
 
 	for (;;)
 	{
-		if (!host_next_fork_record(doors, from, kinds, false, &frame->record_live, &frame->record, frame->error))
+		if (!host_next_fork_record(doors, from, kinds, false, txn_fold_replay.upto, txn_fold_replay.timeline, &frame->record_live, &frame->record, frame->error))
 			return false;
 		if (!frame->record_live || frame->record.f1 > end)
 		{
@@ -5014,7 +5200,7 @@ txn_fold_in_order_record(txn_fold_in_order_frame_t *frame, uint64 from, uint64 e
 	if (!txn_record_BaseAdvanced_decode(frame->record.f2.ptr, frame->record.f2.len, &frame->advanced, frame->error))
 		return false;
 	frame->advanced_live = true;
-	if (!txn_fold_statuses_read(doors, &frame->advanced, start, end, &frame->statuses, frame->error))
+	if (!txn_fold_statuses_read(doors, &frame->advanced, start, end, true, &frame->statuses, frame->error))
 		return false;
 	frame->statuses_live = true;
 	return true;
@@ -5073,7 +5259,7 @@ txn_fold_in_order_body(void *frame_)
 			if (!host_pause(HOST_SHARED_IO_PAUSES(frame->io), "doltgres-fold-in-order-installed", frame->error))
 				return;
 		}
-		if (!txn_fold_caught_up(frame->io, frame->held, frame->page, frame->upto, &caught, frame->error))
+		if (!txn_fold_caught_up(frame->io, frame->held, frame->upto, &caught, frame->error))
 			return;
 		if (caught == TXN_FOLD_CAUGHT_NEXT)
 			continue;
@@ -5192,14 +5378,11 @@ typedef struct txn_fold_caught_up_frame_t
 {
 	HostIoIo   *io;
 	const HostSharedHeld *held;
-	const TxnInsertPage *page;
 	uint64		upto;
 	HostForkRecord record;
 	bool		record_live;
 	TxnRecordBaseAdvanced advanced;
 	bool		advanced_live;
-	TxnRecordTidsFreed freed;
-	bool		freed_live;
 	TxnFoldCaught *result;
 	HostError  *error;
 	bool		ok;
@@ -5209,16 +5392,14 @@ typedef struct txn_fold_caught_up_frame_t
 static void
 txn_fold_caught_up_record_drop(txn_fold_caught_up_frame_t *frame)
 {
-	if (frame->freed_live)
-		txn_record_TidsFreed_drop(&frame->freed);
 	if (frame->advanced_live)
 		txn_record_BaseAdvanced_drop(&frame->advanced);
 	if (frame->record_live)
 		std_vec_free_Checked(&frame->record.f2, TXN_FOLD_BYTES);
-	frame->freed_live = frame->advanced_live = frame->record_live = false;
+	frame->advanced_live = frame->record_live = false;
 }
 
-/* txn_fold_caught_up_body does each free's deferred take-outs past the slot's record, up to the next fold's record. */
+/* txn_fold_caught_up_body reads past the slot's record to the next fold's record. */
 static void
 txn_fold_caught_up_body(void *frame_)
 {
@@ -5228,8 +5409,7 @@ txn_fold_caught_up_body(void *frame_)
 	uint64		from;
 	HostStorage storage;
 	TxnStatePersistence persistence;
-	uint32		kinds = (1u << host_WalKind_value(HOST_WAL_KIND_BASE_ADVANCED)) |
-		(1u << host_WalKind_value(HOST_WAL_KIND_TIDS_FREED));
+	uint32		kinds = 1u << host_WalKind_value(HOST_WAL_KIND_BASE_ADVANCED);
 	HostWalStand stand = host_wal_stand(doors);
 	bool		done;
 
@@ -5245,7 +5425,7 @@ txn_fold_caught_up_body(void *frame_)
 	{
 		uint64		searched = from;
 
-		if (!host_next_fork_record(doors, from, kinds, false, &frame->record_live, &frame->record, frame->error))
+		if (!host_next_fork_record(doors, from, kinds, false, txn_fold_replay.upto, txn_fold_replay.timeline, &frame->record_live, &frame->record, frame->error))
 			return;
 		if (!frame->record_live)
 			break;
@@ -5255,31 +5435,18 @@ txn_fold_caught_up_body(void *frame_)
 			break;
 		}
 		from = frame->record.f1;
-		if (frame->record.f0 == host_WalKind_value(HOST_WAL_KIND_BASE_ADVANCED))
+		if (!txn_record_BaseAdvanced_decode(frame->record.f2.ptr, frame->record.f2.len, &frame->advanced,
+											frame->error))
+			return;
+		frame->advanced_live = true;
+		if (host_Storage_PartialEq_eq(&frame->advanced.storage, &storage))
 		{
-			if (!txn_record_BaseAdvanced_decode(frame->record.f2.ptr, frame->record.f2.len, &frame->advanced,
-												frame->error))
+			if (!txn_state_read_past(frame->io, frame->held, frame->record.f1, true, &frame->advanced.base, searched,
+									 frame->record.f1, &done, frame->error))
 				return;
-			frame->advanced_live = true;
-			if (host_Storage_PartialEq_eq(&frame->advanced.storage, &storage))
-			{
-				if (!txn_state_read_past(frame->io, frame->held, frame->record.f1, true, &frame->advanced.base, searched,
-										 frame->record.f1, &done, frame->error))
-					return;
-				*frame->result = TXN_FOLD_CAUGHT_NEXT;
-				frame->ok = true;
-				return;
-			}
-		}
-		else
-		{
-			if (!txn_record_TidsFreed_decode(frame->record.f2.ptr, frame->record.f2.len, frame->page->most,
-											 frame->page->bytes, &frame->freed, frame->error))
-				return;
-			frame->freed_live = true;
-			if (host_Storage_PartialEq_eq(&frame->freed.storage, &storage) &&
-				!txn_vacuum_taken_out(frame->io, frame->held, &frame->freed, frame->record.f1, frame->error))
-				return;
+			*frame->result = TXN_FOLD_CAUGHT_NEXT;
+			frame->ok = true;
+			return;
 		}
 		txn_fold_caught_up_record_drop(frame);
 	}
@@ -5298,21 +5465,17 @@ txn_fold_caught_up_pad(void *frame_)
 
 /*
  * txn_fold_caught_up reads, once the fold at a state's slot's point has
- * installed, its storage's records past the slot's record, in order: each
- * free's take-outs, which its redo deferred, are done as the primary's VACUUM
- * did them after that fold, up to the next fold's record, which the slot
- * takes for the next fold; with none left the read is done once no record
- * past its last was deferred, upto being one its caller redoes now. In
- * recovery it reads no record replay hasn't passed, so a fold at a point
- * runs only after its record's replay, which every commit at or below the
- * point precedes (bugs row 432).
+ * installed, its storage's fold records past the slot's record, in order, up
+ * to the next fold's record, which the slot takes for the next fold; with
+ * none left the read is done once no record past its last was deferred, upto
+ * being one its caller redoes now. In recovery it reads no record replay
+ * hasn't passed, so a fold at a point runs only after its record's replay,
+ * which every commit at or below the point precedes (bugs row 432).
  */
 bool
-txn_fold_caught_up(HostIoIo *io, const HostSharedHeld *held, const TxnInsertPage *page, uint64 upto,
-				   TxnFoldCaught *result, HostError *error)
+txn_fold_caught_up(HostIoIo *io, const HostSharedHeld *held, uint64 upto, TxnFoldCaught *result, HostError *error)
 {
-	txn_fold_caught_up_frame_t frame = {.io = io, .held = held, .page = page, .upto = upto, .result = result,
-	.error = error};
+	txn_fold_caught_up_frame_t frame = {.io = io, .held = held, .upto = upto, .result = result, .error = error};
 
 	std_landing(&frame, txn_fold_caught_up_body, txn_fold_caught_up_pad);
 	txn_fold_caught_up_pad(&frame);
@@ -5448,6 +5611,7 @@ txn_fold_kept_out(HostIoIo *io, uint64 top, uint64 horizon, HostLsn *bound, Host
  */
 static bool
 txn_fold_lower(HostIoIo *io, TxnMemtableVersionVersion *version, uint64 horizon, HostLsn *bound, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnFoldApplied applied;
 
@@ -5459,25 +5623,32 @@ txn_fold_lower(HostIoIo *io, TxnMemtableVersionVersion *version, uint64 horizon,
 }
 
 /*
- * txn_fold_bounded_captures_t is bounded's walks' captures: the state, its
- * newest base's fold point, the horizon, and the bound.
+ * txn_fold_walk_t is a walk's captures over every version a fold may apply:
+ * the state, its newest base's fold point, the map walked, the steps taken at
+ * each version and at each spilled or pended transaction, and what bounded's
+ * steps read and lower and oldest's keep.
  */
-typedef struct txn_fold_bounded_captures_t
+typedef struct txn_fold_walk_t
 {
 	HostSharedRecord record;
 	HostLsn		folded;
 	const TxnMemtableTableTreeOps *tree;
+	bool		(*version) (struct txn_fold_walk_t *walk, HostIoIo *io, TxnMemtableVersionVersion *version,
+							HostError *error);
+	bool		(*top) (struct txn_fold_walk_t *walk, HostIoIo *io, uint64 top, HostError *error);
 	uint64		horizon;
 	HostLsn    *bound;
-} txn_fold_bounded_captures_t;
+	bool		has_oldest;
+	uint64		oldest;
+} txn_fold_walk_t;
 
 /*
- * txn_fold_bounded_walk_frame_t is a bounded walk's state across its pad: its
- * hold and a key's versions, each while live.
+ * txn_fold_walk_frame_t is a walk's state across its pad at one key: its hold
+ * and the key's versions, each while live.
  */
-typedef struct txn_fold_bounded_walk_frame_t
+typedef struct txn_fold_walk_frame_t
 {
-	txn_fold_bounded_captures_t *walk;
+	txn_fold_walk_t *walk;
 	HostIoIo   *io;
 	const uint8 *key;
 	size_t		key_len;
@@ -5488,14 +5659,14 @@ typedef struct txn_fold_bounded_walk_frame_t
 	bool		versions_live;
 	HostError  *error;
 	bool		ok;
-} txn_fold_bounded_walk_frame_t;
+} txn_fold_walk_frame_t;
 
-/* txn_fold_bounded_walk_body lowers the bound over a key's versions, a row's or a map's. */
+/* txn_fold_walk_body takes the walk's step at each of a key's versions, a row's or a map's. */
 static void
-txn_fold_bounded_walk_body(void *frame_)
+txn_fold_walk_body(void *frame_)
 {
-	txn_fold_bounded_walk_frame_t *frame = frame_;
-	txn_fold_bounded_captures_t *walk = frame->walk;
+	txn_fold_walk_frame_t *frame = frame_;
+	txn_fold_walk_t *walk = frame->walk;
 
 	if (frame->map && frame->key_len != 4)
 	{
@@ -5505,6 +5676,8 @@ txn_fold_bounded_walk_body(void *frame_)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	if (frame->map ? !txn_memtable_map_versions(walk->tree, frame->io, &frame->hold, walk->record,
 												std_u32_from_be_bytes(frame->key), &frame->versions, frame->error)
 		: !txn_visible_versions(frame->io, &frame->hold, walk->record, frame->key, frame->key_len, walk->folded,
@@ -5512,103 +5685,264 @@ txn_fold_bounded_walk_body(void *frame_)
 		return;
 	frame->versions_live = true;
 	for (size_t i = 0; i < frame->versions.len; i++)
-		if (!txn_fold_lower(frame->io, &STD_VEC_AT(&frame->versions, TxnMemtableVersionVersion, i), walk->horizon,
-							walk->bound, frame->error))
+		if (!walk->version(walk, frame->io, &STD_VEC_AT(&frame->versions, TxnMemtableVersionVersion, i),
+						   frame->error))
 			return;
 	frame->ok = true;
 }
 
-/* txn_fold_bounded_walk_pad frees what a bounded walk holds live: the versions and its hold. */
+/* txn_fold_walk_pad frees what a walk holds live at a key: the versions and its hold. */
 static void
-txn_fold_bounded_walk_pad(void *frame_)
+txn_fold_walk_pad(void *frame_)
 {
-	txn_fold_bounded_walk_frame_t *frame = frame_;
+	txn_fold_walk_frame_t *frame = frame_;
 
 	if (frame->versions_live)
 		txn_memtable_version_versions_drop(&frame->versions, 0);
 	if (frame->hold_live)
+	{
+		host_delta_Hold_held(&frame->hold);
 		host_delta_Hold_drop(&frame->hold);
+	}
 	frame->versions_live = frame->hold_live = false;
 }
 
-/* txn_fold_bounded_closure_1 is bounded's walk's closure, of one key of the rows. */
+/* txn_fold_walk_rows is a walk's closure at one key of the rows. */
 static bool
-txn_fold_bounded_closure_1(void *captures, HostIoIo *io, const uint8 *key, size_t key_len, const StdVec *values,
-						   size_t values_len, HostError *error)
+txn_fold_walk_rows(void *captures, HostIoIo *io, const uint8 *key, size_t key_len, const StdVec *values,
+				   size_t values_len, HostError *error)
 {
-	txn_fold_bounded_walk_frame_t frame = {.walk = captures, .io = io, .key = key, .key_len = key_len,
-	.error = error};
+	txn_fold_walk_frame_t frame = {.walk = captures, .io = io, .key = key, .key_len = key_len, .error = error};
 
-	std_landing(&frame, txn_fold_bounded_walk_body, txn_fold_bounded_walk_pad);
-	txn_fold_bounded_walk_pad(&frame);
+	std_landing(&frame, txn_fold_walk_body, txn_fold_walk_pad);
+	txn_fold_walk_pad(&frame);
 	return frame.ok;
 }
 
-/* txn_fold_bounded_map_closure_0 is bounded_map's walk's closure, of one key of a map. */
+/* txn_fold_walk_map is a walk's closure at one key of a map. */
 static bool
-txn_fold_bounded_map_closure_0(void *captures, HostIoIo *io, const uint8 *key, size_t key_len, const StdVec *values,
-							   size_t values_len, HostError *error)
+txn_fold_walk_map(void *captures, HostIoIo *io, const uint8 *key, size_t key_len, const StdVec *values,
+				  size_t values_len, HostError *error)
 {
-	txn_fold_bounded_walk_frame_t frame = {.walk = captures, .io = io, .key = key, .key_len = key_len, .map = true,
+	txn_fold_walk_frame_t frame = {.walk = captures, .io = io, .key = key, .key_len = key_len, .map = true,
 	.error = error};
 
-	std_landing(&frame, txn_fold_bounded_walk_body, txn_fold_bounded_walk_pad);
-	txn_fold_bounded_walk_pad(&frame);
+	std_landing(&frame, txn_fold_walk_body, txn_fold_walk_pad);
+	txn_fold_walk_pad(&frame);
 	return frame.ok;
-}
-
-/* txn_fold_bounded_map lowers a fold point as bounded does over the versions of a storage's map. */
-static bool
-txn_fold_bounded_map(HostIoIo *io, HostSharedRecord record, const TxnMemtableTableTreeOps *tree, uint64 horizon,
-					 HostLsn *bound, HostError *error)
-{
-	txn_fold_bounded_captures_t walk = {.record = record, .tree = tree, .horizon = horizon, .bound = bound};
-
-	return txn_memtable_table_walked(tree, io, record, txn_fold_bounded_map_closure_0, &walk, NULL, error);
 }
 
 /*
- * txn_fold_bounded lowers a fold point so the fold applies no top-level
- * transaction at or past a horizon: below the commit end, at or below the
- * point, of each committed writer at or past the horizon among the storage's
- * row versions its newest base didn't apply, its free space and value maps'
- * versions, and its listed spills' transactions, every version a fold
- * applies.
+ * txn_fold_walked takes a walk's steps over every version a fold of a storage
+ * may apply: its row versions its newest base didn't apply, its free space and
+ * value maps' versions, and its listed spills' transactions and those
+ * processes' slots pend, which a fold reads through the slots (bugs row 484).
  */
 static bool
-txn_fold_bounded(HostIoIo *io, const HostSharedHeld *held, HostLsn point, uint64 horizon, HostLsn *result,
-				 HostError *error)
+txn_fold_walked(HostIoIo *io, const HostSharedHeld *held, txn_fold_walk_t *walk, HostError *error)
 {
-	HostSharedRecord record = host_shared_Held_record(held);
-	txn_fold_bounded_captures_t walk = {.record = record, .horizon = horizon, .bound = result};
 	bool		some;
 	TxnBaseBase newest;
 	HostStorage storage;
 	TxnStatePersistence persistence;
 	txn_TupleVecFileU64_t listed;
+	StdVec		slotted;
 	bool		ok = true;
 
-	*result = point;
+	walk->record = host_shared_Held_record(held);
 	if (!txn_state_newest(io, held, &some, &newest, error))
 		return false;
 	if (some)
 	{
-		walk.folded = newest.read;
+		walk->folded = newest.read;
 		txn_base_Base_drop(&newest);
 	}
-	if (!txn_memtable_table_walked(&TXN_MEMTABLE_TABLE_ROWS_TREE_OPS, io, record, txn_fold_bounded_closure_1, &walk,
-								   NULL, error) ||
-		!txn_fold_bounded_map(io, record, &TXN_MEMTABLE_MAP_FREE_TREE_OPS, horizon, result, error) ||
-		!txn_fold_bounded_map(io, record, &TXN_MEMTABLE_MAP_VALUES_TREE_OPS, horizon, result, error))
+	if (!txn_memtable_table_walked(&TXN_MEMTABLE_TABLE_ROWS_TREE_OPS, io, walk->record, txn_fold_walk_rows, walk,
+								   NULL, error))
 		return false;
-	if (!txn_state_described(record, &storage, &persistence))
+	walk->tree = &TXN_MEMTABLE_MAP_FREE_TREE_OPS;
+	if (!txn_memtable_table_walked(walk->tree, io, walk->record, txn_fold_walk_map, walk, NULL, error))
+		return false;
+	walk->tree = &TXN_MEMTABLE_MAP_VALUES_TREE_OPS;
+	if (!txn_memtable_table_walked(walk->tree, io, walk->record, txn_fold_walk_map, walk, NULL, error))
+		return false;
+	if (!txn_state_described(walk->record, &storage, &persistence))
 		return true;
-	if (!txn_spill_listed(&TXN_SPILL_STATE_HOME_OPS, io, record, &storage, &listed, error))
+	if (!txn_spill_listed(&TXN_SPILL_STATE_HOME_OPS, io, walk->record, &storage, &listed, error))
 		return false;
 	for (size_t k = 0; k < listed.f0.len && ok; k++)
-		ok = txn_fold_kept_out(io, STD_VEC_AT(&listed.f0, TxnSpillFile, k).xid, horizon, result, error);
+		ok = walk->top(walk, io, STD_VEC_AT(&listed.f0, TxnSpillFile, k).xid, error);
 	std_vec_free_Checked(&listed.f0, sizeof(TxnSpillFile), _Alignof(TxnSpillFile));
+	if (!ok || !txn_spill_pended(&TXN_SPILL_STATE_HOME_OPS, walk->record, &storage, &slotted, error))
+		return false;
+	for (size_t k = 0; k < slotted.len && ok; k++)
+		ok = walk->top(walk, io, STD_VEC_AT(&slotted, txn_TupleU64KindU32OptionU32_t, k).f0, error);
+	std_vec_free_Checked(&slotted, sizeof(txn_TupleU64KindU32OptionU32_t), _Alignof(txn_TupleU64KindU32OptionU32_t));
 	return ok;
+}
+
+/* txn_fold_bounded_version is bounded's step at a version, txn_fold_lower. */
+static bool
+txn_fold_bounded_version(txn_fold_walk_t *walk, HostIoIo *io, TxnMemtableVersionVersion *version, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
+{
+	return txn_fold_lower(io, version, walk->horizon, walk->bound, error);
+}
+
+/* txn_fold_bounded_top is bounded's step at a spilled or pended transaction, txn_fold_kept_out. */
+static bool
+txn_fold_bounded_top(txn_fold_walk_t *walk, HostIoIo *io, uint64 top, HostError *error)
+{
+	return txn_fold_kept_out(io, top, walk->horizon, walk->bound, error);
+}
+
+/*
+ * txn_fold_bounded lowers a fold point so the fold applies no top-level
+ * transaction at or past a horizon: below the commit end, at or below the
+ * point, of each committed writer at or past the horizon among the versions
+ * a fold may apply.
+ */
+static bool
+txn_fold_bounded(HostIoIo *io, const HostSharedHeld *held, HostLsn point, uint64 horizon, HostLsn *result,
+				 HostError *error)
+{
+	txn_fold_walk_t walk = {.version = txn_fold_bounded_version, .top = txn_fold_bounded_top, .horizon = horizon,
+	.bound = result};
+
+	*result = point;
+	return txn_fold_walked(io, held, &walk, error);
+}
+
+/* txn_fold_oldest_top is oldest's step at a top-level xid: it keeps the oldest normal one. */
+static bool
+txn_fold_oldest_top(txn_fold_walk_t *walk, HostIoIo *io, uint64 top, HostError *error)
+{
+	if (top >= TXN_STATUS_FIRST_NORMAL && (!walk->has_oldest || top < walk->oldest))
+	{
+		walk->has_oldest = true;
+		walk->oldest = top;
+	}
+	return true;
+}
+
+/*
+ * txn_fold_oldest_version is oldest's step at a version: its writer's
+ * top-level xid, and the ender a free space version stores, which an
+ * unfolded version names (H4), though VACUUM never asks its status.
+ */
+static bool
+txn_fold_oldest_version(txn_fold_walk_t *walk, HostIoIo *io, TxnMemtableVersionVersion *version, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
+{
+	TxnMemtableVersionRecord record = txn_memtable_version_Version_record(version);
+	TxnMemtableVersionWriter writer = txn_memtable_version_Record_writer(&record);
+	uint32		ender;
+
+	txn_fold_oldest_top(walk, io, writer.has_top ? writer.top : writer.xid, error);
+	if (txn_memtable_version_Version_ender(version, &ender))
+		txn_fold_oldest_top(walk, io, txn_memtable_map_widened(writer.xid, ender), error);
+	return true;
+}
+
+/* txn_fold_oldest_spilled_t is oldest's read of its storage's free space map spills: the walk, its hold, and the record. */
+typedef struct txn_fold_oldest_spilled_t
+{
+	txn_fold_walk_t *walk;
+	HostIoIo   *io;
+	const HostDeltaHold *hold;
+	HostSharedRecord record;
+} txn_fold_oldest_spilled_t;
+
+/*
+ * txn_fold_oldest_spilled_read steps oldest's walk at every version of its
+ * storage's free space map spills, key by key, its writer's top-level xid and
+ * the ender its stored record carries, which a spill keeps from the take's
+ * hint word (H4; bugs row 104).
+ */
+static bool
+txn_fold_oldest_spilled_read(void *captures, uint64 *listed, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
+{
+	txn_fold_oldest_spilled_t *c = captures;
+	bool		has_after = false;
+	StdVec		after;
+
+	std_vec_new(&after, 1, 1);
+	for (;;)
+	{
+		bool		some;
+		txn_TupleVecU8VecVersion_t next;
+		bool		read = txn_spill_next(&TXN_SPILL_STATE_HOME_OPS, c->io, c->hold, c->record,
+										  TXN_RUNS_KIND_SPILLED_FREE, has_after, after.ptr, after.len,
+										  TXN_MEMTABLE_TABLE_DIRECTION_FORWARD, listed, &some, &next, error);
+
+		std_vec_free_Checked(&after, 1, 1);
+		if (!read)
+			return false;
+		if (!some)
+			return true;
+		for (size_t k = 0; k < next.f1.len; k++)
+		{
+			TxnMemtableVersionRecord record =
+				txn_memtable_version_Version_record(&STD_VEC_AT(&next.f1, TxnMemtableVersionVersion, k));
+			TxnMemtableVersionWriter writer = txn_memtable_version_Record_writer(&record);
+			uint32		ender;
+
+			txn_fold_oldest_top(c->walk, c->io, writer.has_top ? writer.top : writer.xid, error);
+			if (txn_memtable_version_Record_ender(&record, &ender))
+				txn_fold_oldest_top(c->walk, c->io, txn_memtable_map_widened(writer.xid, ender), error);
+		}
+		txn_memtable_version_versions_drop(&next.f1, 0);
+		after = next.f0;
+		has_after = true;
+	}
+}
+
+/* txn_fold_oldest_spilled_dropped is the read's drop before a rerun: nothing, since a step only lowers the oldest. */
+static void
+txn_fold_oldest_spilled_dropped(void *captures)
+{
+	(void) captures;
+}
+
+/*
+ * txn_fold_oldest_spilled steps oldest's walk at its storage's free space map
+ * spills under a delta hold, no lock held across the files' reads (L1), as
+ * the fold's map runs read them (bugs row 104).
+ */
+static bool
+txn_fold_oldest_spilled(txn_fold_walk_t *walk, HostIoIo *io, const HostSharedHeld *held, HostError *error)
+{
+	HostDeltaHold hold;
+	txn_fold_oldest_spilled_t c = {.walk = walk, .io = io, .hold = &hold, .record = host_shared_Held_record(held)};
+	bool		ok;
+
+	if (!host_delta_hold(io, &hold, error))
+		return false;
+	host_delta_Hold_keep(&hold);
+	host_delta_Hold_held(&hold);
+	ok = txn_spill_taken(&TXN_SPILL_STATE_HOME_OPS, io, c.record, txn_fold_oldest_spilled_read,
+						 txn_fold_oldest_spilled_dropped, &c, error);
+	host_delta_Hold_drop(&hold);
+	return ok;
+}
+
+/*
+ * txn_fold_oldest answers the oldest top-level xid the versions a fold of a
+ * storage may apply name, its free space map spills' records and their stored
+ * enders included, or none, which a VACUUM's relfrozenxid may not pass (bugs
+ * row 104).
+ */
+bool
+txn_fold_oldest(HostIoIo *io, const HostSharedHeld *held, bool *has_result, uint64 *result, HostError *error)
+{
+	txn_fold_walk_t walk = {.version = txn_fold_oldest_version, .top = txn_fold_oldest_top};
+
+	if (!txn_fold_walked(io, held, &walk, error) || !txn_fold_oldest_spilled(&walk, io, held, error))
+		return false;
+	*has_result = walk.has_oldest;
+	*result = walk.oldest;
+	return true;
 }
 
 /*
@@ -7397,12 +7731,13 @@ txn_fold_reformed_body(void *frame_)
 			entry->value = frame->reformed.tuple;
 			entry->addresses = frame->reformed.addresses;
 			entry->values = frame->reformed.values;
-			heap_bytes = frame->reformed.heap_bytes;
 		}
 		for (size_t c = 0; c < entry->stamps.len; c++)
 		{
 			stamp = STD_VEC_AT(&entry->stamps, ChunksTrailerStamp, c);
-			if (row->epoch == end && !txn_fold_written_heap(&frame->ctids, stamp.tuple, &heap_bytes))
+			if (row->epoch != end)
+				heap_bytes = frame->reformed.heap_bytes;
+			else if (!txn_fold_written_heap(&frame->ctids, stamp.tuple, &heap_bytes))
 			{
 				txn_fold_reformed_corrupt(frame);
 				return;
@@ -8544,7 +8879,8 @@ txn_fold_redo_body(void *frame_)
 									frame->error);
 		return;
 	}
-	txn_outcome_decided(advanced->folded, &frame->statuses->aborted, &frame->statuses->killed);
+	txn_outcome_decided(advanced->folded, &frame->statuses->aborted, &frame->statuses->killed,
+						&frame->statuses->pruned);
 	for (;;)
 	{
 		uint64		generation = txn_state_generation(host_shared_Held_record(frame->held));
@@ -8661,6 +8997,7 @@ txn_fold_folded_given(HostIoIo *io, TreesStoreNodeStore store, const TxnFoldBase
 					  TxnVisibleRule rule, const uint8 *key, size_t key_len, TxnMemtableVersionVersion *versions,
 					  size_t versions_len, bool *has_result, TxnFoldKeyFold *result, uint64 *max_ended,
 					  StdVec *gone, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_fold_folded_key_frame_t frame = {.io = io, .store = store, .given = given, .keyless = keyless,
 		.index = index, .rule = rule, .key = key, .key_len = key_len, .versions = versions,
@@ -8873,6 +9210,7 @@ txn_fold_digest_step_drop(txn_fold_digest_frame_t *frame)
 	}
 	if (frame->hold_live)
 	{
+		host_delta_Hold_held(&frame->hold);
 		frame->hold_live = false;
 		host_delta_Hold_drop(&frame->hold);
 	}
@@ -9050,6 +9388,8 @@ txn_fold_digest_next(txn_fold_digest_frame_t *frame, HostSharedRecord record, bo
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return false;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	if (!txn_visible_next(frame->io, &frame->hold, record, frame->has_after, frame->after.ptr, frame->after.len,
 						  TXN_MEMTABLE_TABLE_DIRECTION_FORWARD, frame->walking->base.folded, some, &frame->next,
 						  frame->error))
@@ -9118,6 +9458,7 @@ txn_fold_digest_storage(txn_fold_digest_frame_t *frame, txn_fold_digest_storage_
 
 				if (!txn_fold_digest_next(frame, record, &some))
 					return false;
+				host_delta_Hold_held(&frame->hold);
 				if (!some)
 					break;
 				std_vec_clone(&key, &frame->next.f0, TXN_FOLD_BYTES);
@@ -9148,6 +9489,7 @@ txn_fold_digest_storage(txn_fold_digest_frame_t *frame, txn_fold_digest_storage_
 
 			if (!txn_fold_digest_next(frame, record, &some))
 				return false;
+			host_delta_Hold_held(&frame->hold);
 			if (!some)
 				break;
 			based = k < frame->keys.len && STD_VEC_AT(&frame->has_stashed, bool, k) ?

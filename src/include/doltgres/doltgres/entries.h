@@ -100,6 +100,8 @@ extern bool doltgres_entries_doltgres_movedb_copy(const PgCatalogCaps *caps, uin
 												  uint32 to_tablespace, PgPgError *error);
 extern bool doltgres_entries_doltgres_movedb_finish(const PgCatalogCaps *caps, uint32 database_id,
 													uint32 from_tablespace, uint32 to_tablespace, PgPgError *error);
+extern bool doltgres_entries_doltgres_db_copy_replaying(const PgCaps *caps, uint32 database_id, uint64 end,
+														PgPgError *error);
 extern bool doltgres_entries_doltgres_slot_init(const PgCaps *caps, PgSlot *slot, PgPgError *error);
 extern bool doltgres_entries_doltgres_slot_release(const PgCleanup *caps, PgSlot *slot, PgPgError *error);
 extern bool doltgres_entries_doltgres_slot_clear(const PgCleanup *caps, PgSlot *slot, PgPgError *error);
@@ -196,8 +198,13 @@ extern bool doltgres_entries_doltgres_index_delete_tuples(const PgCatalogCaps *c
 														  PgIndexDeleteOp *delstate, uint32 *result, PgPgError *error);
 extern bool doltgres_entries_doltgres_commit_registered(const PgCleanup *caps, PgPgError *error);
 extern bool doltgres_entries_doltgres_redo_committed(const PgCaps *caps, uint32 xid, uint64 end, PgPgError *error);
+extern bool doltgres_entries_doltgres_clog_bound(const PgCaps *caps, uint32 xid, uint32 *result, PgPgError *error);
+extern bool doltgres_entries_doltgres_clog_truncate(const PgCaps *caps, uint32 *oldest, int64 pageno, int32 per_page,
+													int64 *result, PgPgError *error);
 extern bool doltgres_entries_doltgres_prepared_committing(const PgCaps *caps, uint32 xid, PgPgError *error);
 extern bool doltgres_entries_doltgres_prepared_registered(const PgCleanup *caps, PgPgError *error);
+extern bool doltgres_entries_doltgres_abort_registered(const PgCleanup *caps, bool subtransaction, PgPgError *error);
+extern bool doltgres_entries_doltgres_prepared_aborted(const PgCleanup *caps, PgPgError *error);
 extern bool doltgres_entries_doltgres_index_routine(const PgCatalogCaps *caps, const PgRel *relation, PgPgError *error);
 extern bool doltgres_entries_doltgres_relation_vacuum(const PgCatalogCaps *caps, const PgRel *rel,
 													  const PgVacuumParams *params, const PgStrategy *bstrategy, PgPgError *error);
@@ -251,7 +258,7 @@ extern bool doltgres_entries_doltgres_index_copy_data(const PgCaps *caps, const 
 extern bool doltgres_entries_doltgres_fold_launch(const PgCatalogCaps *caps, PgDatum main_arg, PgPgError *error);
 extern bool doltgres_entries_doltgres_fold_work(const PgCatalogCaps *caps, PgDatum main_arg, PgPgError *error);
 extern bool doltgres_entries_doltgres_fold_relation(const PgCatalogCaps *caps, const PgRel *rel, const PgRel *heap,
-													bool *result, PgPgError *error);
+													bool rolled_back, bool *result, PgPgError *error);
 extern bool doltgres_entries_doltgres_fork_worker(const PgCleanup *caps, const PgBackgroundWorker *worker, bool *result,
 												  PgPgError *error);
 extern bool doltgres_entries_doltgres_worker_refused(const PgCleanup *caps, const PgBackgroundWorker *worker,
@@ -423,6 +430,8 @@ extern bool doltgres_entries_blob_bytes(HostIoIo *io, const uint8 address[32], S
 extern bool doltgres_entries_current(HostIoIo *io, uint32 command, TxnMemtableVersionWriter *result_0,
 									 TxnStatusRoomed *result_1, PgPgError *error);
 extern TxnInsertPage doltgres_entries_page(void);
+extern bool doltgres_entries_index_found(HostIoIo *io, HostStorage storage, TxnStatePersistence persistence,
+										 uint32 table, uint32 index, TxnStateFound *result, PgPgError *error);
 extern bool doltgres_entries_index_making(HostIoIo *io, const PgRel *index, TxnStateFound *result, PgPgError *error);
 extern bool doltgres_entries_shape(const PgCatalogCaps *caps, HostIoIo *io, const RepoRepo *repo,
 								   const HostSharedReader *reading, const PgRel *table, const PgRel *index,
@@ -470,7 +479,7 @@ extern uint64 doltgres_entries_blocks(const PgRel *relation, const HostSharedHel
 extern void doltgres_entries_speculated_clear(HostIoIo *io);
 extern bool doltgres_entries_serial(const PgCatalogCaps *caps, HostIoIo *io, const RepoRepo *repo,
 									const HostSharedReader *reading, const PgScan *scan, DoltgresScanDirection way,
-									DoltgresEntriesReading reading_kind, bool parallel, bool *has_result,
+									DoltgresEntriesReading reading_kind, bool checking, DoltgresScanRead *read,
 									DoltgresScanRow *result, PgPgError *error);
 extern void doltgres_entries_found_running(const PgSnapshot *snapshot, const HostSnapshot *read,
 										   const DoltgresScanRow *row);

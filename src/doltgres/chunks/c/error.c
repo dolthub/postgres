@@ -45,63 +45,139 @@ chunks_error_Error_FromError_from(HostError *error)
 }
 
 /*
- * describe_closure_0 is describe's shown: a path's text, lossy, with '/'
- * between its parts on every platform.
+ * ChunksErrorDamagedFrame is damaged's objects: the message, freed by the
+ * frame while it is live.
  */
-static void
-chunks_error_Action_describe_closure_0(const char *path, size_t path_len,
-									   StdString *result)
+typedef struct ChunksErrorDamagedFrame
 {
-	StdCowStr	lossy;
-	StdStr text;
+	const char *path;
+	size_t		path_len;
+	uint64		offset;
+	const void *what;
+	StdFmtFn	what_fmt;
+	ChunksErrorError *result;
+	StdString	message;
+	bool		message_live;
+} ChunksErrorDamagedFrame;
 
-	std_path_to_string_lossy(path, path_len, &lossy);
-	if (lossy.tag == STD_COW_STR_OWNED)
-	{
-		for (size_t i = 0, i_len = lossy.u.owned.len; i < i_len; i++)
-			if (((char *) lossy.u.owned.ptr)[i] == '\\')
-				((char *) lossy.u.owned.ptr)[i] = '/';
-		*result = lossy.u.owned;
-		return;
-	}
-	text = std_cow_str_deref(&lossy);
+/* chunks_error_Error_damaged_body makes the frame's damage error. */
+static void
+chunks_error_Error_damaged_body(void *frame_)
+{
+	ChunksErrorDamagedFrame *frame = frame_;
+	StdStr		shown = {frame->path, frame->path_len};
+	StdFmtPiece pieces[] = {STD_FMT_LIT("file \""), STD_FMT_ARG(0), STD_FMT_LIT("\" is damaged at offset "),
+	STD_FMT_ARG(1), STD_FMT_ARG(2)};
+	StdFmtArg	args[] = {{&shown, std_path_Display_fmt}, {&frame->offset, std_u64_Display_fmt},
+	{frame->what, frame->what_fmt}};
+	StdFmtArguments arguments = {pieces, 5, args};
 
-	std_vec_with_capacity_Checked(result, text.len, 1, 1);
-	for (size_t i = 0, i_len = text.len; i < i_len; i++)
-	{
-		char		b = text.ptr[i] == '\\' ? '/' : text.ptr[i];
+	std_fmt_format_Checked(&frame->message, &arguments);
+	frame->message_live = true;
+	std_path_to_path_buf(frame->path, frame->path_len, &frame->result->u.damaged.path);
+	frame->result->tag = CHUNKS_ERROR_ERROR_DAMAGED;
+	frame->result->u.damaged.offset = frame->offset;
+	frame->result->u.damaged.message = frame->message;
+	frame->message_live = false;
+}
 
-		((char *) result->ptr)[i] = b;
-	}
-	result->len = text.len;
+/* chunks_error_Error_damaged_pad frees what an unwinding damaged still owns: the message. */
+static void
+chunks_error_Error_damaged_pad(void *frame_)
+{
+	ChunksErrorDamagedFrame *frame = frame_;
+
+	if (frame->message_live)
+		std_vec_free_Checked(&frame->message, 1, 1);
 }
 
 /*
- * ChunksErrorActionDescribeFrame is describe's objects: the path shown and a
- * rename's target shown, each freed by the frame while it is live.
+ * chunks_error_Error_damaged returns the error of a durable file whose bytes
+ * are damaged at an offset, its message the path as its display shows it,
+ * with '/' between its parts on every platform, the offset, and what follows
+ * them.
  */
-typedef struct ChunksErrorActionDescribeFrame
+ChunksErrorError
+chunks_error_Error_damaged(const char *path, size_t path_len, uint64 offset, const void *what, StdFmtFn what_fmt)
 {
-	const ChunksErrorAction *self;
-	const char *path;
-	size_t		path_len;
-	StdString  *result;
-	StdString	shown;
-	bool		shown_live;
-	StdString	to;
-	bool		to_live;
-} ChunksErrorActionDescribeFrame;
+	ChunksErrorError result;
+	ChunksErrorDamagedFrame frame = {.path = path, .path_len = path_len, .offset = offset, .what = what,
+	.what_fmt = what_fmt, .result = &result};
 
-/* chunks_error_Action_describe_body writes the action's description of the frame's path. */
-static void
-chunks_error_Action_describe_body(void *frame_)
+	std_landing(&frame, chunks_error_Error_damaged_body, chunks_error_Error_damaged_pad);
+	return result;
+}
+
+/* chunks_error_Where_file returns where bytes read from a file came from: its path, and the offset there of base. */
+ChunksErrorWhere
+chunks_error_Where_file(const char *path, size_t path_len, const void *base, uint64 at)
 {
-	ChunksErrorActionDescribeFrame *frame = frame_;
-	const ChunksErrorAction *self = frame->self;
+	ChunksErrorWhere result = {path, path_len, false, base, at};
+
+	return result;
+}
+
+/* chunks_error_what_fmt is what a damage error says past its offset: a comma, then what a check found; value is that as a StdStr. */
+static bool
+chunks_error_what_fmt(const void *value, StdFormatter *f)
+{
+	return std_fmt_write_str(f, ", ", 2) && std_str_Display_fmt(value, f);
+}
+
+/*
+ * chunks_error_Where_damaged returns the error of a byte of the bytes a where
+ * names, which a check of what found: a file's as Error_damaged makes it, a
+ * test's bytes' as stored data that doesn't have the expected format, "<name>
+ * is damaged at offset <n>, <what>".
+ */
+ChunksErrorError
+chunks_error_Where_damaged(const ChunksErrorWhere *self, const uint8 *byte, StdStr what)
+{
+	uint64		offset = self->at + (uint64) (byte - self->base);
+	StdStr		name = {self->name, self->name_len};
+	StdFmtPiece pieces[] = {STD_FMT_ARG(0), STD_FMT_LIT(" is damaged at offset "), STD_FMT_ARG(1), STD_FMT_ARG(2)};
+	StdFmtArg	args[] = {{&name, std_str_Display_fmt}, {&offset, std_u64_Display_fmt}, {&what, chunks_error_what_fmt}};
+	StdFmtArguments arguments = {pieces, 4, args};
+	StdString	message;
+
+	if (!self->memory)
+		return chunks_error_Error_damaged(self->name, self->name_len, offset, &what, chunks_error_what_fmt);
+	std_fmt_format_Checked(&message, &arguments);
+	return chunks_error_Error_corrupt(&message);
+}
+
+/*
+ * chunks_error_Where_renamed returns a decoder's error of stored data that
+ * doesn't have the expected format as the damage of a byte of the bytes a
+ * where names, its message for what, taking it, and any other error as it is.
+ */
+ChunksErrorError
+chunks_error_Where_renamed(const ChunksErrorWhere *self, const uint8 *byte, ChunksErrorError *error)
+{
+	ChunksErrorError damaged;
+	StdStr		what;
+
+	if (error->tag != CHUNKS_ERROR_ERROR_CORRUPT)
+		return *error;
+	what.ptr = error->u.corrupt.ptr;
+	what.len = error->u.corrupt.len;
+	damaged = chunks_error_Where_damaged(self, byte, what);
+	std_vec_free_Checked(&error->u.corrupt, 1, 1);
+	return damaged;
+}
+
+/*
+ * chunks_error_Action_describe returns what the action did to a path as
+ * Postgres' messages say it after "could not", the path as its display shows
+ * it, with '/' between its parts on every platform.
+ */
+void
+chunks_error_Action_describe(const ChunksErrorAction *self, const char *path,
+							 size_t path_len, StdString *result)
+{
+	StdStr		shown = {path, path_len};
 	const char *verb = NULL;
 
-	chunks_error_Action_describe_closure_0(frame->path, frame->path_len, &frame->shown);
-	frame->shown_live = true;
 	switch (self->tag)
 	{
 		case CHUNKS_ERROR_ACTION_OPEN:
@@ -142,65 +218,23 @@ chunks_error_Action_describe_body(void *frame_)
 			break;
 		case CHUNKS_ERROR_ACTION_RENAME:
 			{
+				StdStr		to = {self->u.rename.bytes.ptr, self->u.rename.bytes.len};
 				StdFmtPiece pieces[] = {STD_FMT_LIT("rename file \""), STD_FMT_ARG(0),
 				STD_FMT_LIT("\" to \""), STD_FMT_ARG(1), STD_FMT_LIT("\"")};
-				StdFmtArg	args[2];
+				StdFmtArg	args[] = {{&shown, std_path_Display_fmt}, {&to, std_path_Display_fmt}};
 				StdFmtArguments arguments = {pieces, 5, args};
 
-				chunks_error_Action_describe_closure_0(self->u.rename.bytes.ptr,
-													   self->u.rename.bytes.len, &frame->to);
-				frame->to_live = true;
-				args[0] = (StdFmtArg)
-				{
-					&frame->shown, std_String_Display_fmt
-				};
-				args[1] = (StdFmtArg)
-				{
-					&frame->to, std_String_Display_fmt
-				};
-				std_fmt_format_Checked(frame->result, &arguments);
-				frame->to_live = false;
-				std_vec_free_Checked(&frame->to, 1, 1);
-				frame->shown_live = false;
-				std_vec_free_Checked(&frame->shown, 1, 1);
+				std_fmt_format_Checked(result, &arguments);
 				return;
 			}
 	}
 	{
 		StdFmtPiece pieces[] = {{verb, strlen(verb), 0, {0}}, STD_FMT_ARG(0), STD_FMT_LIT("\"")};
-		StdFmtArg	args[] = {{&frame->shown, std_String_Display_fmt}};
+		StdFmtArg	args[] = {{&shown, std_path_Display_fmt}};
 		StdFmtArguments arguments = {pieces, 3, args};
 
-		std_fmt_format_Checked(frame->result, &arguments);
+		std_fmt_format_Checked(result, &arguments);
 	}
-	frame->shown_live = false;
-	std_vec_free_Checked(&frame->shown, 1, 1);
-}
-
-/* chunks_error_Action_describe_pad frees what an unwinding describe still owns: the shown paths. */
-static void
-chunks_error_Action_describe_pad(void *frame_)
-{
-	ChunksErrorActionDescribeFrame *frame = frame_;
-
-	if (frame->to_live)
-		std_vec_free_Checked(&frame->to, 1, 1);
-	if (frame->shown_live)
-		std_vec_free_Checked(&frame->shown, 1, 1);
-}
-
-/*
- * chunks_error_Action_describe returns what the action did to a path as
- * Postgres' messages say it after "could not", the path with '/' between its
- * parts on every platform.
- */
-void
-chunks_error_Action_describe(const ChunksErrorAction *self, const char *path,
-							 size_t path_len, StdString *result)
-{
-	ChunksErrorActionDescribeFrame frame = {.self = self, .path = path, .path_len = path_len, .result = result};
-
-	std_landing(&frame, chunks_error_Action_describe_body, chunks_error_Action_describe_pad);
 }
 
 /* chunks_error_Error_corrupt returns an error for stored data that does not have the expected format. */
@@ -607,9 +641,9 @@ chunks_error_tests_display(void *captures)
 
 /*
  * test_chunks_error_tests_a_failed_allocation_in_a_lossy_description_leaks_nothing
- * describes an action on a path whose text isn't all text, so its lossy
- * text is owned, with each allocation and reallocation failing in turn: no
- * failure leaks the lossy text.
+ * describes an action on a path whose text isn't all text, with each
+ * allocation and reallocation failing in turn: no failure leaks the
+ * description.
  */
 void
 test_chunks_error_tests_a_failed_allocation_in_a_lossy_description_leaks_nothing(void)
@@ -692,6 +726,46 @@ test_chunks_error_tests_a_seams_failure_reads_as_its_message(void)
 	chunks_error_tests_assert_eq(&shown, text, 238, 9);
 	std_vec_free_Checked(&shown, 1, 1);
 	chunks_error_Error_drop(&error);
+}
+
+/* chunks_error_tests_shown asserts at its place that a path's display, as a message shows it, is a text. */
+static void
+chunks_error_tests_shown(const char *path, size_t path_len, const char *text, uint32 line)
+{
+	StdStr		path_str = {path, path_len};
+	StdFmtPiece pieces[] = {STD_FMT_ARG(0)};
+	StdFmtArg	args[] = {{&path_str, std_path_Display_fmt}};
+	StdFmtArguments arguments = {pieces, 1, args};
+	StdString	shown;
+
+	std_fmt_format_Checked(&shown, &arguments);
+	chunks_error_tests_assert_eq(&shown, text, line, 9);
+	std_vec_free_Checked(&shown, 1, 1);
+}
+
+/*
+ * Bugs row 540's case: a path's display, as every message shows one, has '/'
+ * between its parts on every platform, as Postgres shows a path, and on
+ * Windows a lone surrogate in it still shows as U+FFFD.
+ */
+void
+test_chunks_error_tests_a_paths_display_has_slashes_between_its_parts(void)
+{
+	StdPathBuf	parts;
+	StdPathBuf	joined;
+
+	std_path_join("pg_versioned", 12, "5", 1, &parts);
+	std_path_join(parts.bytes.ptr, parts.bytes.len, "manifest", 8, &joined);
+	chunks_error_tests_shown(joined.bytes.ptr, joined.bytes.len, "pg_versioned/5/manifest", __LINE__);
+	std_vec_free_Checked(&joined.bytes, 1, 1);
+	std_vec_free_Checked(&parts.bytes, 1, 1);
+#ifdef WIN32
+	{
+		static const char lone[] = {'a', '\\', (char) 0xED, (char) 0xA0, (char) 0x80, '\\', 'b'};
+
+		chunks_error_tests_shown(lone, sizeof(lone), "a/\xEF\xBF\xBD/b", __LINE__);
+	}
+#endif
 }
 
 #endif							/* DOLTGRES_TEST_CHUNKS */

@@ -42,6 +42,7 @@
 #include "doltgres/std/unwind.h"
 #include "doltgres/std/vec.h"
 #include "doltgres/store/databases.h"
+#include "doltgres/store/lib.h"
 #include "doltgres/txn/fold.h"
 #include "doltgres/txn/identity.h"
 #include "doltgres/txn/insert.h"
@@ -94,6 +95,9 @@
 
 /* STORE_DATABASES_COPYING is the suffix of a copy while it is written, renamed to the copy's own name only whole (bugs row 449). */
 #define STORE_DATABASES_COPYING ".copying"
+
+/* STORE_DATABASES_MOVING_MARK names the file in a move's copy that holds the moving transaction's xid until its outcome settles the copy (bugs row 560). */
+#define STORE_DATABASES_MOVING_MARK "moving"
 
 /* STORE_DATABASES_TEMPLATE1 is the id of template1, the database whose repository the start after bootstrap makes. */
 #define STORE_DATABASES_TEMPLATE1 1
@@ -661,6 +665,12 @@ typedef struct store_databases_pending_t
 	uint32		database;
 	uint32		tablespace;
 	uint64		xid;
+
+	/*
+	 * moving is whether it is a move's copy in the tablespace, not a creation
+	 * (bugs row 560).
+	 */
+	bool		moving;
 } store_databases_pending_t;
 
 /*
@@ -699,6 +709,17 @@ static struct
 	uint32		database;
 	uint32		tablespace;
 }			store_databases_creation;
+
+/*
+ * store_databases_move is the move whose copy the backend's transaction made,
+ * which the transaction's abort removes (bugs row 560).
+ */
+static struct
+{
+	bool		live;
+	uint32		database;
+	uint32		to;
+}			store_databases_move;
 
 /* store_databases_created_gather is created's save's gathering, which gathers nothing: the copy's identity tree is the template's. */
 static bool
@@ -1058,6 +1079,39 @@ store_databases_settled(HostIoIo *io, uint32 database, uint32 tablespace, bool c
 	return ok;
 }
 
+/* store_databases_unmoved removes a move's copy in the tablespace it moved to, its move having not committed (bugs row 560). */
+static bool
+store_databases_unmoved(HostIoIo *io, uint32 database, uint32 to, HostError *error)
+{
+	StdPathBuf	copy = store_databases_moving(database, to);
+	bool		removed;
+	bool		ok;
+
+	ok = host_remove_tree(HOST_IO_IO_IO_DOORS(io), copy.bytes.ptr, copy.bytes.len, &removed, error);
+	std_vec_free_Checked(&copy.bytes, 1, 1);
+	return ok;
+}
+
+/*
+ * store_databases_move_ended removes the copy of the move the backend's
+ * transaction made at its abort, which can't raise: a failure is reported at
+ * WARNING, and a later start or checkpoint settles the copy by the
+ * transaction's outcome (bugs row 560).
+ */
+bool
+store_databases_move_ended(HostIoIo *io, bool committed, HostError *error)
+{
+	HostError	failure;
+	uint8		code[5];
+
+	if (!store_databases_move.live)
+		return true;
+	store_databases_move.live = false;
+	if (committed || store_databases_unmoved(io, store_databases_move.database, store_databases_move.to, &failure))
+		return true;
+	return store_databases_warned(io, &failure, "ALTER DATABASE SET TABLESPACE", code, error);
+}
+
 /*
  * store_databases_creation_ended settles the repository the backend's
  * transaction created, at its commit or its abort, which can't raise: a
@@ -1131,6 +1185,173 @@ store_databases_started_pad_0(void *frame_)
 	std_vec_new(&frame->found, sizeof(std_TupleU32U32_t), _Alignof(std_TupleU32U32_t));
 }
 
+/*
+ * store_databases_copies_frame_0_t is copies_settled's state across its pad:
+ * the tablespaces, one tablespace's names, and a copy's mark, each while
+ * live.
+ */
+typedef struct store_databases_copies_frame_0_t
+{
+	HostIoIo   *io;
+	bool		starting;
+	HostError  *error;
+	bool		ok;
+	/* spaces is a Vec<u32>, and names a Vec<String>. */
+	StdVec		spaces;
+	bool		spaces_live;
+	StdVec		names;
+	bool		names_live;
+	StdVec		mark;
+	bool		mark_live;
+}			store_databases_copies_frame_0_t;
+
+/* store_databases_copies_pad_0 is copies_settled's pad: the mark, the names, then the tablespaces. */
+static void
+store_databases_copies_pad_0(void *frame_)
+{
+	store_databases_copies_frame_0_t *frame = frame_;
+
+	if (frame->mark_live)
+		std_vec_free_Checked(&frame->mark, 1, 1);
+	if (frame->names_live)
+		std_vec_drop_Checked(&frame->names, sizeof(StdString), _Alignof(StdString), std_String_drop);
+	if (frame->spaces_live)
+		std_vec_free_Checked(&frame->spaces, sizeof(uint32), _Alignof(uint32));
+	frame->mark_live = frame->names_live = frame->spaces_live = false;
+}
+
+/* store_databases_moving_named reports whether a name in a tablespace's directory of repositories is a move's copy's, and of which database. */
+static bool
+store_databases_moving_named(const StdString *name, uint32 *result)
+{
+	const char *s = name->ptr;
+	size_t		suffix = strlen(STORE_DATABASES_MOVING);
+	size_t		digits;
+	uint64		database = 0;
+
+	if (name->len <= suffix || memcmp(s + name->len - suffix, STORE_DATABASES_MOVING, suffix) != 0)
+		return false;
+	digits = name->len - suffix;
+	if (digits > 10)
+		return false;
+	for (size_t k = 0; k < digits; k++)
+	{
+		if (s[k] < '0' || s[k] > '9')
+			return false;
+		database = database * 10 + (uint64) (s[k] - '0');
+	}
+	if (database > PG_UINT32_MAX)
+		return false;
+	*result = (uint32) database;
+	return true;
+}
+
+/*
+ * store_databases_copy_settled settles one move's copy in a tablespace by its
+ * mark: one with none, which no move's copy step finished, is removed by a
+ * start; one whose transaction committed is kept for the move's finish; any
+ * other is kept for the replay at a start, as a creation is, and removed at a
+ * checkpoint once its transaction has ended.
+ */
+static bool
+store_databases_copy_settled(store_databases_copies_frame_0_t * frame, uint32 database, uint32 space)
+{
+	HostIoIo   *io = frame->io;
+	StdPathBuf	copy = store_databases_moving(database, space);
+	StdPathBuf	path;
+	ChunksErrorError failed;
+	store_databases_pending_t pending = {.database = database, .tablespace = space, .moving = true};
+	HostXid		xid;
+	HostStatus	status;
+	bool		has;
+	bool		read;
+
+	std_path_join(copy.bytes.ptr, copy.bytes.len, STORE_DATABASES_MOVING_MARK, strlen(STORE_DATABASES_MOVING_MARK),
+				  &path);
+	std_vec_free_Checked(&copy.bytes, 1, 1);
+	read = chunks_file_exists(HOST_IO_IO_READ_DOORS(io), path.bytes.ptr, path.bytes.len, &has, &failed) &&
+		(!has || chunks_file_read_file(HOST_IO_IO_READ_DOORS(io), path.bytes.ptr, path.bytes.len, &frame->mark,
+									   &failed));
+	std_vec_free_Checked(&path.bytes, 1, 1);
+	if (!read)
+	{
+		*frame->error = store_databases_raised(&failed);
+		return false;
+	}
+	frame->mark_live = has;
+	if (!has || frame->mark.len != 8)
+		return !frame->starting || store_databases_unmoved(io, database, space, frame->error);
+	pending.xid = std_u64_from_le_bytes(frame->mark.ptr);
+	frame->mark_live = false;
+	std_vec_free_Checked(&frame->mark, 1, 1);
+	xid.f0 = pending.xid;
+	if (!host_status(HOST_IO_IO_IO_DOORS(io), xid, &status, frame->error))
+		return false;
+	if (status == HOST_STATUS_COMMITTED)
+		return true;
+	if (frame->starting)
+	{
+		std_vec_push_Checked(&store_databases_pending, &pending, sizeof(pending), _Alignof(store_databases_pending_t));
+		return true;
+	}
+	return status == HOST_STATUS_IN_PROGRESS || store_databases_unmoved(io, database, space, frame->error);
+}
+
+/* store_databases_copies_settled_body_0 is copies_settled's body. */
+static void
+store_databases_copies_settled_body_0(void *frame_)
+{
+	store_databases_copies_frame_0_t *frame = frame_;
+
+	if (!store_databases_spaces(HOST_IO_IO_READ_DOORS(frame->io), &frame->spaces, frame->error))
+		goto done;
+	frame->spaces_live = true;
+	for (size_t k = 0, k_len = frame->spaces.len; k < k_len; k++)
+	{
+		uint32		space = STD_VEC_AT(&frame->spaces, uint32, k);
+		StdPathBuf	versioned = host_versioned_dir(space);
+		bool		has;
+		bool		listed;
+
+		listed = host_list_dir_if_there(HOST_IO_IO_READ_DOORS(frame->io), versioned.bytes.ptr, versioned.bytes.len,
+										&has, &frame->names, frame->error);
+		std_vec_free_Checked(&versioned.bytes, 1, 1);
+		if (!listed)
+			goto done;
+		if (!has)
+			continue;
+		frame->names_live = true;
+		for (size_t n = 0, n_len = frame->names.len; n < n_len; n++)
+		{
+			uint32		database;
+
+			if (store_databases_moving_named(&STD_VEC_AT(&frame->names, StdString, n), &database) &&
+				!store_databases_copy_settled(frame, database, space))
+				goto done;
+		}
+		frame->names_live = false;
+		std_vec_drop_Checked(&frame->names, sizeof(StdString), _Alignof(StdString), std_String_drop);
+	}
+	frame->ok = true;
+done:
+	store_databases_copies_pad_0(frame);
+}
+
+/*
+ * store_databases_copies_settled settles each move's copy in every tablespace
+ * by its transaction's outcome, at a start, which keeps one it can't settle
+ * for the replay, or at a checkpoint outside recovery, for a move whose abort
+ * couldn't remove its copy (bugs row 560).
+ */
+static bool
+store_databases_copies_settled(HostIoIo *io, bool starting, HostError *error)
+{
+	store_databases_copies_frame_0_t frame = {.io = io, .starting = starting, .error = error};
+
+	std_landing(&frame, store_databases_copies_settled_body_0, store_databases_copies_pad_0);
+	return frame.ok;
+}
+
 /* store_databases_started_body_0 is started's body. */
 static void
 store_databases_started_body_0(void *frame_)
@@ -1174,6 +1395,8 @@ store_databases_started_body_0(void *frame_)
 				 !store_databases_settled(io, found.f0, found.f1, status == HOST_STATUS_COMMITTED, frame->error))
 			goto done;
 	}
+	if (!store_databases_copies_settled(io, frame->page != NULL, frame->error))
+		goto done;
 	frame->ok = true;
 done:
 	store_databases_started_pad_0(frame);
@@ -1221,7 +1444,8 @@ store_databases_checkpointed(HostIoIo *io, HostError *error)
 }
 
 /*
- * store_databases_redo_settled settles a kept creation whose transaction's
+ * store_databases_redo_settled settles a kept creation or move's copy (bugs
+ * row 560) whose transaction's
  * commit or abort the startup process replays, and loads a committed one's
  * runs, answering through loaded whether it did (bugs row 404).
  */
@@ -1239,7 +1463,9 @@ store_databases_redo_settled(HostIoIo *io, const TxnInsertPage *page, uint64 xid
 		STD_VEC_AT(&store_databases_pending, store_databases_pending_t, k) =
 			STD_VEC_AT(&store_databases_pending, store_databases_pending_t, store_databases_pending.len - 1);
 		store_databases_pending.len--;
-		*loaded = committed;
+		*loaded = committed && !pending.moving;
+		if (pending.moving)
+			return committed || store_databases_unmoved(io, pending.database, pending.tablespace, error);
 		return committed ? store_databases_loaded(io, page, pending.database, pending.tablespace, error) :
 			store_databases_settled(io, pending.database, pending.tablespace, false, error);
 	}
@@ -1247,8 +1473,9 @@ store_databases_redo_settled(HostIoIo *io, const TxnInsertPage *page, uint64 xid
 }
 
 /*
- * store_databases_redo_ended settles each creation still kept at the end of
- * redo as aborted, since its transaction never committed (bugs row 404).
+ * store_databases_redo_ended settles each creation and move's copy still kept
+ * at the end of redo as aborted, since its transaction never committed (bugs
+ * rows 404 and 560).
  */
 bool
 store_databases_redo_ended(HostIoIo *io, HostError *error)
@@ -1259,7 +1486,8 @@ store_databases_redo_ended(HostIoIo *io, HostError *error)
 													   store_databases_pending.len - 1);
 
 		store_databases_pending.len--;
-		if (!store_databases_settled(io, pending.database, pending.tablespace, false, error))
+		if (pending.moving ? !store_databases_unmoved(io, pending.database, pending.tablespace, error) :
+			!store_databases_settled(io, pending.database, pending.tablespace, false, error))
 			return false;
 	}
 	return true;
@@ -1716,6 +1944,21 @@ store_databases_redo_dropped(HostIoIo *io, const uint8 *body, size_t body_len, H
 	return frame.ok;
 }
 
+/* store_databases_named returns the database a drop's or a move's record names, for a start's replay of one database's records. */
+bool
+store_databases_named(const uint8 *body, size_t body_len, bool moved, uint32 *result, HostError *error)
+{
+	StoreDatabasesMoved move;
+	StoreDatabasesDropped drop;
+
+	if (moved && !store_databases_Moved_decode(body, body_len, &move, error))
+		return false;
+	if (!moved && !store_databases_Dropped_decode(body, body_len, &drop, error))
+		return false;
+	*result = moved ? move.database : drop.database;
+	return true;
+}
+
 /* store_databases_copy_frame_0_t is copy's state across its pad: the repository's packs and the reader. */
 typedef struct store_databases_copy_frame_0_t
 {
@@ -1723,6 +1966,12 @@ typedef struct store_databases_copy_frame_0_t
 	uint32		repository;
 	uint32		from;
 	uint32		to;
+
+	/*
+	 * xid is the moving transaction's, written into the copy as its mark, or
+	 * 0 for a finish's copy.
+	 */
+	uint64		xid;
 	HostError  *error;
 	bool		ok;
 	StdPathBuf	copying;
@@ -1770,6 +2019,24 @@ store_databases_copy_renamed(store_databases_copy_frame_0_t *frame)
 	HostIoIoDoors doors = HOST_IO_IO_IO_DOORS(frame->io);
 	StdStr		parent = host_directory_of(frame->into.bytes.ptr, frame->into.bytes.len);
 
+	if (frame->xid != 0)
+	{
+		StdPathBuf	mark;
+		uint8		bytes[8];
+		ChunksErrorError failed;
+		bool		written;
+
+		std_u64_to_le_bytes(frame->xid, bytes);
+		std_path_join(frame->copying.bytes.ptr, frame->copying.bytes.len, STORE_DATABASES_MOVING_MARK,
+					  strlen(STORE_DATABASES_MOVING_MARK), &mark);
+		written = chunks_file_write_file(doors, mark.bytes.ptr, mark.bytes.len, bytes, sizeof(bytes), &failed);
+		std_vec_free_Checked(&mark.bytes, 1, 1);
+		if (!written)
+		{
+			*frame->error = store_databases_raised(&failed);
+			return false;
+		}
+	}
 	return host_rename(doors, frame->copying.bytes.ptr, frame->copying.bytes.len, frame->into.bytes.ptr,
 					   frame->into.bytes.len, frame->error) &&
 		host_sync_path(doors, frame->into.bytes.ptr, frame->into.bytes.len, true, frame->error) &&
@@ -1840,30 +2107,71 @@ done:
  * store_databases_copy copies a repository's own directory, the files its
  * pack record owes written first, into its copy's name in the tablespace it
  * moves to: under a temporary name, synced, then renamed, so a copy that
- * stands is whole (bugs row 449). A failed copy is reported at WARNING
+ * stands is whole (bugs row 449), with the moving transaction's xid as its
+ * mark when given one (bugs row 560). A failed copy is reported at WARNING
  * before the hold is closed, so no error is held through the close, and its
  * temporary is removed.
  */
 static bool
-store_databases_copy(HostIoIo *io, uint32 repository, uint32 from, uint32 to, HostError *error)
+store_databases_copy(HostIoIo *io, uint32 repository, uint32 from, uint32 to, uint64 xid, HostError *error)
 {
 	store_databases_copy_frame_0_t frame = {.io = io, .repository = repository, .from = from, .to = to,
-	.error = error};
+	.xid = xid, .error = error};
 
 	std_landing(&frame, store_databases_copy_body_0, store_databases_copy_pad_0);
 	return frame.ok;
 }
 
-/* store_databases_moved_copy_body_0 is moved_copy's body: the stale copies removed, then the copy made. */
+/*
+ * store_databases_readable opens a moving database's repository where it
+ * stands, reading its manifest, and closes it again, so a move of one whose
+ * manifest can't be read fails before its commit, as its finish after the
+ * commit would have to read it (bugs row 560).
+ */
+static bool
+store_databases_readable(HostIoIo *io, uint32 database, uint32 from, HostError *error)
+{
+	HostSharedReader reading;
+	RepoRepo	repo;
+	ChunksErrorError failed;
+	bool		closed;
+
+	if (!host_shared_read(io, &reading, error))
+		return false;
+	if (!repo_Repo_open(io, database, from, &repo, &failed))
+	{
+		host_shared_Reader_drop(&reading);
+		*error = store_databases_raised(&failed);
+		return false;
+	}
+	closed = repo_Repo_close(&repo, io, &reading, &failed);
+	host_shared_Reader_drop(&reading);
+	if (!closed)
+		*error = store_databases_raised(&failed);
+	return closed;
+}
+
+/* store_databases_moved_copy_body_0 is moved_copy's body: the repository read, the stale copies removed, then the copy made. */
 static void
 store_databases_moved_copy_body_0(void *frame_)
 {
 	store_databases_frame_t *frame = frame_;
 	HostIoIo   *io = frame->io;
 
-	frame->ok = store_databases_stale(io, &frame->held, frame->database, frame->error) &&
-		store_databases_copy(io, frame->database, frame->from, frame->to, frame->error) &&
-		host_pause(HOST_SHARED_IO_PAUSES(io), "doltgres-store-move-copied", frame->error);
+	HostXid		writer;
+	HostXid		top;
+
+	frame->ok = store_databases_readable(io, frame->database, frame->from, frame->error) &&
+		store_databases_stale(io, &frame->held, frame->database, frame->error) &&
+		host_current_writer(HOST_IO_IO_IO_DOORS(io), &writer, &top, frame->error) &&
+		store_databases_copy(io, frame->database, frame->from, frame->to, top.f0, frame->error);
+	if (frame->ok)
+	{
+		store_databases_move.live = true;
+		store_databases_move.database = frame->database;
+		store_databases_move.to = frame->to;
+	}
+	frame->ok = frame->ok && host_pause(HOST_SHARED_IO_PAUSES(io), "doltgres-store-move-copied", frame->error);
 	store_databases_pad(frame);
 }
 
@@ -1871,7 +2179,8 @@ store_databases_moved_copy_body_0(void *frame_)
  * store_databases_moved_copy copies a moving database's repository into the
  * tablespace it moves to, under a name no open reads, in movedb's cleanup
  * block after Postgres' copy, so a copy that fails fails the move before its
- * commit: a leftover copy of an earlier try is removed first. No record
+ * commit, as does a repository whose manifest can't be read (bugs row 560): a
+ * leftover copy of an earlier try is removed first. No record
  * repeats it: the move's finish makes the copy itself where none stands
  * (bugs row 449).
  */
@@ -2264,6 +2573,22 @@ store_databases_logged(store_databases_finish_frame_0_t *frame)
 												   frame->from, frame->moved, frame->error);
 }
 
+/* store_databases_unmarked takes a move's mark away, durably, from the repository's directory its copy was renamed to (bugs row 560). */
+static bool
+store_databases_unmarked(HostIoIo *io, const StdPathBuf *dir, ChunksErrorError *error)
+{
+	StdPathBuf	mark;
+	bool		removed;
+	bool		ok;
+
+	std_path_join(dir->bytes.ptr, dir->bytes.len, STORE_DATABASES_MOVING_MARK, strlen(STORE_DATABASES_MOVING_MARK),
+				  &mark);
+	ok = chunks_file_remove_if_there(HOST_IO_IO_IO_DOORS(io), mark.bytes.ptr, mark.bytes.len, &removed, error) &&
+		chunks_file_sync_dir(HOST_IO_IO_IO_DOORS(io), dir->bytes.ptr, dir->bytes.len, error);
+	std_vec_free_Checked(&mark.bytes, 1, 1);
+	return ok;
+}
+
 /* store_databases_finish_body_0 is finish's body: each step of a move's finish that isn't done. */
 static void
 store_databases_finish_body_0(void *frame_)
@@ -2294,7 +2619,7 @@ store_databases_finish_body_0(void *frame_)
 	}
 	if (!store_databases_there(HOST_IO_IO_READ_DOORS(io), &frame->new, &there, frame->error) ||
 		(!there && !store_databases_there(HOST_IO_IO_READ_DOORS(io), &frame->copy, &there, frame->error)) ||
-		(!there && !store_databases_copy(io, frame->repository, frame->from, frame->to, frame->error)))
+		(!there && !store_databases_copy(io, frame->repository, frame->from, frame->to, 0, frame->error)))
 		goto done;
 	if (!store_databases_logged(frame) ||
 		!host_pause(HOST_SHARED_IO_PAUSES(io), "doltgres-store-move-logged", frame->error))
@@ -2306,7 +2631,8 @@ store_databases_finish_body_0(void *frame_)
 	if (!chunks_packs_open_forgot(io, frame->repository, frame->from, &failed))
 		goto raised;
 	if (!chunks_packs_open_moved_in(io, frame->copy.bytes.ptr, frame->copy.bytes.len, frame->new.bytes.ptr,
-									frame->new.bytes.len, &failed))
+									frame->new.bytes.len, &failed) ||
+		!store_databases_unmarked(io, &frame->new, &failed))
 		goto raised;
 	if (!host_pause(HOST_SHARED_IO_PAUSES(io), "doltgres-store-move-renamed", frame->error) ||
 		!txn_state_rehomed(io, frame->repository, frame->from, frame->to, frame->error) ||
@@ -2504,14 +2830,38 @@ typedef struct store_databases_redo_moved_t
 	HostLsn		end;
 } store_databases_redo_moved_t;
 
-/* store_databases_redo_moved_closure_0 is redo_moved's replay: the move's finish. */
+/*
+ * store_databases_redo_moved_closure_0 is redo_moved's replay: the move's
+ * finish, which, meeting a repository that can't be read, warns and passes
+ * the database over as a start's skip does, writing its behind record at the
+ * record's end in the directory that stands, the new one once the finish
+ * renamed the copy, and leaving the rest of the finish to the start after the
+ * repair (bugs row 560).
+ */
 static bool
 store_databases_redo_moved_closure_0(void *captures, HostIoIo *io, HostError *error)
 {
 	const store_databases_redo_moved_t *moved = captures;
+	StdPathBuf	dir;
+	HostError	failure;
+	bool		there;
+	bool		looked;
 
-	return store_databases_finish(io, moved->record.database, moved->record.from, moved->record.to, moved->end,
-								  error);
+	if (store_databases_finish(io, moved->record.database, moved->record.from, moved->record.to, moved->end,
+							   &failure))
+		return true;
+	if (memcmp(host_Error_sqlstate(&failure), "XX001", 5) != 0)
+	{
+		*error = failure;
+		return false;
+	}
+	if (!host_warn(HOST_IO_IO_IO_DOORS(io), &failure, "the redo of a move's finish", error))
+		return false;
+	dir = host_tablespace_dir(moved->record.database, moved->record.to);
+	looked = store_databases_there(HOST_IO_IO_READ_DOORS(io), &dir, &there, error);
+	std_vec_free_Checked(&dir.bytes, 1, 1);
+	return looked && store_behind_skipped(io, moved->record.database, there ? moved->record.to : moved->record.from,
+										  moved->end, error);
 }
 
 /*
@@ -2729,7 +3079,13 @@ store_databases_moved_to(store_databases_frame_t *frame, uint32 repository, uint
 	return true;
 }
 
-/* store_databases_marked_moved finishes the move of a repository whose old directory in a tablespace carries the finish's mark, or warns that its copy is nowhere. */
+/*
+ * store_databases_marked_moved finishes the move of a repository whose old
+ * directory in a tablespace carries the finish's mark, or warns that its copy
+ * is nowhere, or that the finish found the repository damaged, leaving the
+ * rest of the finish to a later start and the database to the loader, which
+ * skips it (bugs row 560).
+ */
 static bool
 store_databases_marked_moved(store_databases_frame_t *frame, uint32 repository, uint32 from)
 {
@@ -2755,7 +3111,18 @@ store_databases_marked_moved(store_databases_frame_t *frame, uint32 repository, 
 	if (!store_databases_moved_to(frame, repository, from, &found, &to))
 		return false;
 	if (found)
-		return store_databases_finish(io, repository, from, to, 0, frame->error);
+	{
+		HostError	failure;
+
+		if (store_databases_finish(io, repository, from, to, 0, &failure))
+			return true;
+		if (memcmp(host_Error_sqlstate(&failure), "XX001", 5) != 0)
+		{
+			*frame->error = failure;
+			return false;
+		}
+		return host_warn(HOST_IO_IO_IO_DOORS(io), &failure, "the startup's open", frame->error);
+	}
 	{
 		HostError	nowhere;
 		StdString	message;

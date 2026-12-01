@@ -1436,7 +1436,30 @@ std_path_write_str_escaped(StdFormatter *f, const char *s, size_t s_len)
 }
 #endif
 
-#ifndef WIN32
+/*
+ * std_path_write_parts writes a path's valid text, each '\' between its parts
+ * as '/' on Windows, as Postgres' canonicalize_path writes a path there, so a
+ * path shows the same on every platform (bugs row 540).
+ */
+static bool
+std_path_write_parts(StdFormatter *f, const uint8 *s, size_t len)
+{
+#ifdef WIN32
+	size_t		from = 0;
+
+	for (size_t k = 0; k < len; k++)
+		if (s[k] == '\\')
+		{
+			if (!std_fmt_write_str(f, (const char *) (s + from), k - from) || !std_fmt_write_str(f, "/", 1))
+				return false;
+			from = k + 1;
+		}
+	return std_fmt_write_str(f, (const char *) (s + from), len - from);
+#else
+	return std_fmt_write_str(f, (const char *) s, len);
+#endif
+}
+
 /* std_path_ByteStr_emit is ByteStr's Display's emit: each UTF-8 chunk's valid text, and U+FFFD for its invalid bytes. */
 static bool
 std_path_ByteStr_emit(const uint8 *s, size_t len, StdFormatter *f)
@@ -1447,7 +1470,7 @@ std_path_ByteStr_emit(const uint8 *s, size_t len, StdFormatter *f)
 
 	while (std_utf8_next_chunk(s + pos, len - pos, &valid, &inspected))
 	{
-		if (!std_fmt_write_str(f, (const char *) (s + pos), valid))
+		if (!std_path_write_parts(f, s + pos, valid))
 			return false;
 		if (inspected != valid && !std_fmt_write_str(f, "\xEF\xBF\xBD", 3))
 			return false;
@@ -1455,42 +1478,15 @@ std_path_ByteStr_emit(const uint8 *s, size_t len, StdFormatter *f)
 	}
 	return true;
 }
-#endif
 
 /*
- * std_path_Display_fmt is Path::display's Display: on Windows Wtf8's, the
- * text with U+FFFD for each lone surrogate, padded as a str is when it has
- * none; elsewhere ByteStr's, the UTF-8 chunks with U+FFFD for each invalid
- * run, truncated to the precision and padded to the width by its characters.
- * value is the path as a StdStr.
+ * std_path_ByteStr_fmt is ByteStr's Display: the UTF-8 chunks with U+FFFD for
+ * each invalid run, truncated to the precision and padded to the width by its
+ * characters, as a str is padded when its bytes are all valid.
  */
-bool
-std_path_Display_fmt(const void *value, StdFormatter *f)
+static bool
+std_path_ByteStr_fmt(const uint8 *s, size_t len, StdFormatter *f)
 {
-	const StdStr *path = (const StdStr *) value;
-	const uint8 *s = (const uint8 *) path->ptr;
-	size_t		len = path->len;
-#ifdef WIN32
-	size_t		pos = 0;
-	size_t		at;
-	uint16		surrogate;
-
-	while (std_path_next_surrogate(s, len, pos, &at, &surrogate))
-	{
-		if (!std_fmt_write_str(f, (const char *) (s + pos), at - pos))
-			return false;
-		if (!std_fmt_write_char(f, 0xFFFD))
-			return false;
-		pos = at + 3;
-	}
-	if (pos == 0)
-	{
-		StdStr		whole = {(const char *) s, len};
-
-		return std_str_Display_fmt(&whole, f);
-	}
-	return std_fmt_write_str(f, (const char *) (s + pos), len - pos);
-#else
 	size_t		requested_width = f->options.has_width ? f->options.width : 0;
 	size_t		truncated_len = len;
 	size_t		actual_width = 0;
@@ -1587,6 +1583,38 @@ std_path_Display_fmt(const void *value, StdFormatter *f)
 	if (!std_path_ByteStr_emit(s, truncated_len, f))
 		return false;
 	return std_fmt_post_padding(f, post_fill, post_padding);
+}
+
+/*
+ * std_path_Display_fmt is Path::display's Display: on Windows Wtf8's, the
+ * text with U+FFFD for each lone surrogate, padded as a str is when it has
+ * none; elsewhere ByteStr's. A path's parts show with '/' between them on
+ * every platform (bugs row 540). value is the path as a StdStr.
+ */
+bool
+std_path_Display_fmt(const void *value, StdFormatter *f)
+{
+	const StdStr *path = (const StdStr *) value;
+	const uint8 *s = (const uint8 *) path->ptr;
+	size_t		len = path->len;
+#ifdef WIN32
+	size_t		pos = 0;
+	size_t		at;
+	uint16		surrogate;
+
+	while (std_path_next_surrogate(s, len, pos, &at, &surrogate))
+	{
+		if (!std_path_write_parts(f, s + pos, at - pos))
+			return false;
+		if (!std_fmt_write_char(f, 0xFFFD))
+			return false;
+		pos = at + 3;
+	}
+	if (pos == 0)
+		return std_path_ByteStr_fmt(s, len, f);
+	return std_path_write_parts(f, s + pos, len - pos);
+#else
+	return std_path_ByteStr_fmt(s, len, f);
 #endif
 }
 

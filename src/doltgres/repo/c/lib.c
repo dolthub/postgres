@@ -25,6 +25,7 @@
 #include "postgres_fe.h"
 #endif
 
+#include "doltgres/chunks/file.h"
 #include "doltgres/chunks/packs.h"
 #include "doltgres/chunks/packs/open.h"
 #include "doltgres/chunks/record.h"
@@ -75,44 +76,71 @@ static const uint8 REPO_MANIFEST_MAGIC[8] = {0xc4, 0x19, 0x6e, 0xf3, 0x58, 0x0a,
 /* REPO_ADDRESS is the length of an entry of the manifest's address table: an offset and a locator. */
 #define REPO_ADDRESS ((size_t) (4 + CHUNKS_TRAILER_LOCATOR_LEN))
 
-/* REPO_CORRUPT is the message of a manifest that isn't one. */
-#define REPO_CORRUPT "repository manifest is corrupt"
-
-/* repo_corrupt returns the error of a manifest that isn't one. */
+/* repo_damaged returns the damage error of a byte of a manifest's bytes a where names, which a check of what found. */
 static bool
-repo_corrupt(ChunksErrorError *error)
+repo_damaged(const ChunksErrorWhere *where, const uint8 *byte, const char *what, ChunksErrorError *error)
 {
-	*error = chunks_error_Error_corrupt_RefStr(REPO_CORRUPT, strlen(REPO_CORRUPT));
+	StdStr		found = {what, strlen(what)};
+
+	*error = chunks_error_Where_damaged(where, byte, found);
 	return false;
 }
 
-/* repo_known reports whether a record holds no field but those numbered in a list. */
+/* repo_place returns where a record's fields start in a manifest's bytes, or a place given for one with none. */
+static const uint8 *
+repo_place(const ChunksRecordRecord *record, const uint8 *otherwise)
+{
+	return record->fields.len > 0 ? STD_VEC_AT(&record->fields, ChunksRecordField, 0).bytes : otherwise;
+}
+
+/* repo_field_place returns where a record's field of a number starts in a manifest's bytes, or the record's place. */
+static const uint8 *
+repo_field_place(const ChunksRecordRecord *record, uint32 number, const uint8 *otherwise)
+{
+	const ChunksRecordField *field = chunks_record_Record_field(record, number);
+
+	return field != NULL ? field->bytes : repo_place(record, otherwise);
+}
+
+/* repo_uint returns a field of a record as the integer it holds, naming the field's place in a refusal. */
 static bool
-repo_known(const ChunksRecordRecord *record, const uint32 *numbers, size_t numbers_len)
+repo_uint(const ChunksErrorWhere *where, const ChunksRecordRecord *record, uint32 number, const uint8 *otherwise,
+		  uint64 *result, ChunksErrorError *error)
+{
+	if (chunks_record_Record_uint(record, number, result, error))
+		return true;
+	*error = chunks_error_Where_renamed(where, repo_field_place(record, number, otherwise), error);
+	return false;
+}
+
+/* repo_unknown returns a record's first field not numbered in a list, or NULL when it holds none. */
+static const ChunksRecordField *
+repo_unknown(const ChunksRecordRecord *record, const uint32 *numbers, size_t numbers_len)
 {
 	for (size_t k = 0, k_len = record->fields.len; k < k_len; k++)
 	{
-		uint32		number = STD_VEC_AT(&record->fields, ChunksRecordField, k).number;
+		const ChunksRecordField *field = &STD_VEC_AT(&record->fields, ChunksRecordField, k);
 		bool		listed = false;
 
 		for (size_t n = 0, n_len = numbers_len; n < n_len; n++)
-			listed |= numbers[n] == number;
+			listed |= numbers[n] == field->number;
 		if (!listed)
-			return false;
+			return field;
 	}
-	return true;
+	return NULL;
 }
 
 /* repo_narrow returns a field of a record of a manifest's runs as the u32 it holds, refusing one past four bytes. */
 static bool
-repo_narrow(const ChunksRecordRecord *item, uint32 number, uint32 *result, ChunksErrorError *error)
+repo_narrow(const ChunksErrorWhere *where, const ChunksRecordRecord *item, uint32 number, const uint8 *otherwise,
+			uint32 *result, ChunksErrorError *error)
 {
 	uint64		value;
 
-	if (!chunks_record_Record_uint(item, number, &value, error))
+	if (!repo_uint(where, item, number, otherwise, &value, error))
 		return false;
 	if (value > PG_UINT32_MAX)
-		return repo_corrupt(error);
+		return repo_damaged(where, repo_field_place(item, number, otherwise), "a number is past four bytes", error);
 	*result = (uint32) value;
 	return true;
 }
@@ -120,7 +148,10 @@ repo_narrow(const ChunksRecordRecord *item, uint32 number, uint32 *result, Chunk
 /* repo_runs_frame_0_t is runs's state across its pad: the items it reads and the files it read, while live. */
 typedef struct repo_runs_frame_0_t
 {
+	const ChunksErrorWhere *where;
 	const ChunksRecordRecord *record;
+	/* place is where the runs' field starts in the manifest's bytes. */
+	const uint8 *place;
 	RepoRuns   *result;
 	ChunksErrorError *error;
 	bool		ok;
@@ -157,43 +188,48 @@ repo_runs_pad_0(void *frame_)
  * without the tablespace its names carry.
  */
 static bool
-repo_runs_file(const ChunksRecordRecord *item, RepoRunFile *file, ChunksErrorError *error)
+repo_runs_file(const ChunksErrorWhere *where, const ChunksRecordRecord *item, const uint8 *otherwise,
+			   RepoRunFile *file, ChunksErrorError *error)
 {
 	static const uint32 numbers[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+	const uint8 *place = repo_place(item, otherwise);
+	const ChunksRecordField *unknown = repo_unknown(item, numbers, lengthof(numbers));
 	uint64		kind;
 	bool		has_xid;
 	bool		has_number;
 	bool		has_passed;
 	bool		has_from;
 
-	if (!repo_known(item, numbers, lengthof(numbers)))
-		return repo_corrupt(error);
-	if (!chunks_record_Record_uint(item, 1, &kind, error))
+	if (unknown != NULL)
+		return repo_damaged(where, unknown->bytes, "a run holds a field no run has", error);
+	file->at = where->at + (uint64) (place - where->base);
+	if (!repo_uint(where, item, 1, place, &kind, error))
 		return false;
 	if (kind > PG_UINT8_MAX)
-		return repo_corrupt(error);
+		return repo_damaged(where, repo_field_place(item, 1, place), "a run's kind is past a byte", error);
 	file->kind = (uint8) kind;
 	has_xid = chunks_record_Record_field(item, 6) != NULL;
 	has_number = chunks_record_Record_field(item, 7) != NULL;
 	has_passed = chunks_record_Record_field(item, 8) != NULL;
 	has_from = chunks_record_Record_field(item, 9) != NULL;
 	if (has_xid != has_number || (!has_xid && (has_passed || has_from)))
-		return repo_corrupt(error);
+		return repo_damaged(where, place, "a spill's xid, number, and points don't come together", error);
 	file->has_spilled = has_xid;
-	if (has_xid && (!chunks_record_Record_uint(item, 6, &file->spilled.xid, error) ||
-					!repo_narrow(item, 7, &file->spilled.number, error)))
+	if (has_xid && (!repo_uint(where, item, 6, place, &file->spilled.xid, error) ||
+					!repo_narrow(where, item, 7, place, &file->spilled.number, error)))
 		return false;
 	if (has_xid)
 	{
 		file->spilled.has_passed = has_passed;
 		file->spilled.has_from = has_from;
-		if ((has_passed && !chunks_record_Record_uint(item, 8, &file->spilled.passed, error)) ||
-			(has_from && !chunks_record_Record_uint(item, 9, &file->spilled.from, error)))
+		if ((has_passed && !repo_uint(where, item, 8, place, &file->spilled.passed, error)) ||
+			(has_from && !repo_uint(where, item, 9, place, &file->spilled.from, error)))
 			return false;
 	}
-	return repo_narrow(item, 2, &file->tablespace, error) && repo_narrow(item, 3, &file->relation, error) &&
-		chunks_record_Record_uint(item, 4, &file->len, error) && chunks_record_Record_uint(item, 5, &file->hash, error) &&
-		repo_narrow(item, 10, &file->space, error);
+	return repo_narrow(where, item, 2, place, &file->tablespace, error) &&
+		repo_narrow(where, item, 3, place, &file->relation, error) &&
+		repo_uint(where, item, 4, place, &file->len, error) && repo_uint(where, item, 5, place, &file->hash, error) &&
+		repo_narrow(where, item, 10, place, &file->space, error);
 }
 
 /* repo_runs_body_0 is runs's body. */
@@ -202,18 +238,22 @@ repo_runs_body_0(void *frame_)
 {
 	static const uint32 numbers[] = {1, 2};
 	repo_runs_frame_0_t *frame = frame_;
+	const ChunksRecordField *unknown = repo_unknown(frame->record, numbers, lengthof(numbers));
 	const ChunksRecordField *listed;
 
-	if (!repo_known(frame->record, numbers, lengthof(numbers)))
+	if (unknown != NULL)
 	{
-		repo_corrupt(frame->error);
+		repo_damaged(frame->where, unknown->bytes, "the runs hold a field no runs have", frame->error);
 		return;
 	}
 	listed = chunks_record_Record_field(frame->record, 2);
 	if (listed == NULL)
 		std_vec_new(&frame->items, sizeof(ChunksRecordRecord), _Alignof(ChunksRecordRecord));
 	else if (!chunks_record_Record_list(frame->record, listed, &frame->items, frame->error))
+	{
+		*frame->error = chunks_error_Where_renamed(frame->where, listed->bytes, frame->error);
 		return;
+	}
 	frame->items_live = true;
 	std_vec_new(&frame->files, sizeof(RepoRunFile), _Alignof(RepoRunFile));
 	frame->files_live = true;
@@ -228,14 +268,15 @@ repo_runs_body_0(void *frame_)
 	{
 		RepoRunFile file;
 
-		if (!repo_runs_file(&STD_VEC_AT(&frame->items, ChunksRecordRecord, k), &file, frame->error))
+		if (!repo_runs_file(frame->where, &STD_VEC_AT(&frame->items, ChunksRecordRecord, k), listed->bytes, &file,
+							frame->error))
 		{
 			repo_runs_pad_0(frame);
 			return;
 		}
 		std_vec_push_Checked(&frame->files, &file, sizeof(file), _Alignof(RepoRunFile));
 	}
-	if (!chunks_record_Record_uint(frame->record, 1, &frame->result->redo, frame->error))
+	if (!repo_uint(frame->where, frame->record, 1, frame->place, &frame->result->redo, frame->error))
 	{
 		repo_runs_pad_0(frame);
 		return;
@@ -252,9 +293,10 @@ repo_runs_body_0(void *frame_)
  * its number or its number without its xid.
  */
 static bool
-repo_runs(const ChunksRecordRecord *record, RepoRuns *result, ChunksErrorError *error)
+repo_runs(const ChunksErrorWhere *where, const ChunksRecordRecord *record, const uint8 *place, RepoRuns *result,
+		  ChunksErrorError *error)
 {
-	repo_runs_frame_0_t frame = {.record = record, .result = result, .error = error};
+	repo_runs_frame_0_t frame = {.where = where, .record = record, .place = place, .result = result, .error = error};
 
 	std_landing(&frame, repo_runs_body_0, repo_runs_pad_0);
 	return frame.ok;
@@ -417,6 +459,7 @@ repo_Manifest_encode(const RepoManifest *self, StdVec *result)
 /* repo_Manifest_decode_frame_0_t is decode's state across its pad: the address table, the fields, the record, and the manifest's parts, while live. */
 typedef struct repo_Manifest_decode_frame_0_t
 {
+	const ChunksErrorWhere *where;
 	const uint8 *bytes;
 	size_t		bytes_len;
 	TreesPublishedRepoId repo;
@@ -477,7 +520,11 @@ repo_Manifest_decode_name(repo_Manifest_decode_frame_0_t *frame, uint32 number, 
 	ChunksTrailerLocator locator;
 
 	if (!chunks_record_Record_address(&frame->record, number, has, &address, &locator, frame->error))
+	{
+		*frame->error = chunks_error_Where_renamed(frame->where, repo_field_place(&frame->record, number, frame->bytes),
+												   frame->error);
 		return false;
+	}
 	if (*has)
 		*result = trees_published_Published_decoded(frame->repo, address, locator);
 	return true;
@@ -499,29 +546,37 @@ repo_Manifest_decode_body_0(void *frame_)
 	size_t		table;
 	const uint8 *body;
 	const ChunksRecordField *runs;
+	size_t		counted;
 
 	if (frame->bytes_len < sizeof(REPO_MANIFEST_MAGIC) ||
 		memcmp(frame->bytes, REPO_MANIFEST_MAGIC, sizeof(REPO_MANIFEST_MAGIC)) != 0)
 	{
-		repo_corrupt(frame->error);
+		repo_damaged(frame->where, frame->bytes, "the file doesn't start with a manifest's magic", frame->error);
 		return;
 	}
 	rest = STD_PTR_AT(frame->bytes, sizeof(REPO_MANIFEST_MAGIC), 1);
 	rest_len = std_wrapping_sub_usize(frame->bytes_len, sizeof(REPO_MANIFEST_MAGIC));
 	if (!chunks_varint_read_varint(rest, rest_len, &at, &len, frame->error))
+	{
+		*frame->error = chunks_error_Where_renamed(frame->where, rest, frame->error);
 		return;
+	}
 	if (!std_checked_add_usize(at, (size_t) len, &end) || end > rest_len)
 	{
-		repo_corrupt(frame->error);
+		repo_damaged(frame->where, rest, "the record's length runs past the file", frame->error);
 		return;
 	}
 	body = STD_PTR_AT(rest, at, 1);
 	at = end;
+	counted = at;
 	if (!chunks_varint_read_varint(rest, rest_len, &at, &count, frame->error))
+	{
+		*frame->error = chunks_error_Where_renamed(frame->where, rest + counted, frame->error);
 		return;
+	}
 	if (!std_checked_mul_usize((size_t) count, REPO_ADDRESS, &table) || std_wrapping_sub_usize(rest_len, at) != table)
 	{
-		repo_corrupt(frame->error);
+		repo_damaged(frame->where, rest + counted, "the address table isn't its count's length", frame->error);
 		return;
 	}
 	std_vec_with_capacity_Checked(&frame->addresses, (size_t) count, sizeof(chunks_TupleU32Locator_t),
@@ -538,20 +593,21 @@ repo_Manifest_decode_body_0(void *frame_)
 	}
 	if (!chunks_record_fields(body, (size_t) len, &frame->fields, frame->error))
 	{
+		*frame->error = chunks_error_Where_renamed(frame->where, body, frame->error);
 		repo_Manifest_decode_pad_0(frame);
 		return;
 	}
 	frame->fields_live = true;
 	for (size_t k = 0, k_len = frame->fields.len; k < k_len; k++)
 	{
-		uint32		number = STD_VEC_AT(&frame->fields, ChunksRecordField, k).number;
+		const ChunksRecordField *field = &STD_VEC_AT(&frame->fields, ChunksRecordField, k);
 		bool		listed = false;
 
 		for (size_t n = 0, n_len = lengthof(numbers); n < n_len; n++)
-			listed |= numbers[n] == number;
+			listed |= numbers[n] == field->number;
 		if (!listed)
 		{
-			repo_corrupt(frame->error);
+			repo_damaged(frame->where, field->bytes, "the manifest holds a field no manifest has", frame->error);
 			repo_Manifest_decode_pad_0(frame);
 			return;
 		}
@@ -561,6 +617,7 @@ repo_Manifest_decode_body_0(void *frame_)
 	if (!chunks_record_Record_value(body, (size_t) len, frame->addresses.ptr, frame->addresses.len, &frame->record,
 									frame->error))
 	{
+		*frame->error = chunks_error_Where_renamed(frame->where, body, frame->error);
 		repo_Manifest_decode_pad_0(frame);
 		return;
 	}
@@ -576,11 +633,12 @@ repo_Manifest_decode_body_0(void *frame_)
 	{
 		if (!chunks_record_Record_nested(&frame->record, runs, &frame->nested, frame->error))
 		{
+			*frame->error = chunks_error_Where_renamed(frame->where, runs->bytes, frame->error);
 			repo_Manifest_decode_pad_0(frame);
 			return;
 		}
 		frame->nested_live = true;
-		if (!repo_runs(&frame->nested, &manifest->runs, frame->error))
+		if (!repo_runs(frame->where, &frame->nested, runs->bytes, &manifest->runs, frame->error))
 		{
 			repo_Manifest_decode_pad_0(frame);
 			return;
@@ -590,8 +648,8 @@ repo_Manifest_decode_body_0(void *frame_)
 		chunks_record_Record_drop(&frame->nested);
 	}
 	if (!repo_Manifest_decode_name(frame, REPO_IDENTITY, &manifest->has_identity, &manifest->identity) ||
-		!chunks_record_Record_uint(&frame->record, REPO_FOLDED, &manifest->folded, frame->error) ||
-		!chunks_record_Record_uint(&frame->record, REPO_REDO, &manifest->redo, frame->error))
+		!repo_uint(frame->where, &frame->record, REPO_FOLDED, body, &manifest->folded, frame->error) ||
+		!repo_uint(frame->where, &frame->record, REPO_REDO, body, &manifest->redo, frame->error))
 	{
 		repo_Manifest_decode_pad_0(frame);
 		return;
@@ -605,13 +663,14 @@ repo_Manifest_decode_body_0(void *frame_)
 /*
  * repo_Manifest_decode reads a manifest file's bytes, its base tree's and
  * its identity tree's names bound to the repository, refusing a field it
- * doesn't know.
+ * doesn't know; each refusal names the byte it judged in the bytes a where
+ * names (bugs row 541).
  */
 bool
-repo_Manifest_decode(const uint8 *bytes, size_t bytes_len, TreesPublishedRepoId repo, RepoManifest *result,
-					 ChunksErrorError *error)
+repo_Manifest_decode(const ChunksErrorWhere *where, const uint8 *bytes, size_t bytes_len, TreesPublishedRepoId repo,
+					 RepoManifest *result, ChunksErrorError *error)
 {
-	repo_Manifest_decode_frame_0_t frame = {.bytes = bytes, .bytes_len = bytes_len, .repo = repo, .result = result,
+	repo_Manifest_decode_frame_0_t frame = {.where = where, .bytes = bytes, .bytes_len = bytes_len, .repo = repo, .result = result,
 	.error = error};
 
 	std_landing(&frame, repo_Manifest_decode_body_0, repo_Manifest_decode_pad_0);
@@ -655,7 +714,7 @@ repo_Spilled_PartialEq_eq(const RepoSpilled *self, const RepoSpilled *other)
 		(!self->has_from || self->from == other->from);
 }
 
-/* repo_RunFile_Debug_fmt is RunFile's derived Debug. */
+/* repo_RunFile_Debug_fmt is RunFile's derived Debug, leaving out at, which is never written. */
 bool
 repo_RunFile_Debug_fmt(const void *value, StdFormatter *f)
 {
@@ -673,7 +732,7 @@ repo_RunFile_Debug_fmt(const void *value, StdFormatter *f)
 	return std_DebugStruct_finish(&s);
 }
 
-/* repo_RunFile_PartialEq_eq is RunFile's derived PartialEq. */
+/* repo_RunFile_PartialEq_eq is RunFile's derived PartialEq, leaving out at, which is never written. */
 bool
 repo_RunFile_PartialEq_eq(const RepoRunFile *self, const RepoRunFile *other)
 {
@@ -995,7 +1054,8 @@ repo_Repo_reader(const RepoRepo *self, HostCachePlacement placement, const HostS
 /*
  * repo_Repo_read reads the newest manifest from its file.  A manifest that
  * is missing or readable only as its previous generation is the startup
- * process's to settle, so it is refused.
+ * process's to settle, so it is refused, unless this server's start opened
+ * that previous generation, which it then reads (bugs row 556).
  */
 static bool
 repo_Repo_read(const RepoRepo *self, HostIoIo *io, RepoManifest *result, ChunksErrorError *error)
@@ -1004,14 +1064,15 @@ repo_Repo_read(const RepoRepo *self, HostIoIo *io, RepoManifest *result, ChunksE
 	StdVec		bytes;
 	bool		has_fallback;
 	ChunksFileFallback fallback;
+	StdPathBuf	path;
+	ChunksErrorWhere where;
 	bool		decoded;
 
 	if (!chunks_packs_backend_Packs_read_kept(&self->packs, io, CHUNKS_PACKS_BACKEND_KEPT_MANIFEST, &has, &bytes,
 											  &has_fallback, &fallback, error))
 		return false;
-	if (!has || has_fallback)
+	if (!has || (has_fallback && !chunks_packs_backend_Packs_falls_back(&self->packs)))
 	{
-		StdPathBuf	path;
 		StdStr		shown;
 		StdFmtPiece pieces[] = {STD_FMT_ARG(0), STD_FMT_LIT(" is not whole, which the startup process settles")};
 		StdFmtArg	args[] = {{&shown, std_path_Display_fmt}};
@@ -1029,7 +1090,11 @@ repo_Repo_read(const RepoRepo *self, HostIoIo *io, RepoManifest *result, ChunksE
 		*error = chunks_error_Error_corrupt(&message);
 		return false;
 	}
-	decoded = repo_Manifest_decode(bytes.ptr, bytes.len, repo_Repo_id(self), result, error);
+	std_path_join(self->dir.bytes.ptr, self->dir.bytes.len, CHUNKS_PACKS_MANIFEST, strlen(CHUNKS_PACKS_MANIFEST),
+				  &path);
+	where = chunks_error_Where_file(path.bytes.ptr, path.bytes.len, bytes.ptr, 0);
+	decoded = repo_Manifest_decode(&where, bytes.ptr, bytes.len, repo_Repo_id(self), result, error);
+	std_vec_free_Checked(&path.bytes, 1, 1);
 	std_vec_free_Checked(&bytes, 1, 1);
 	return decoded;
 }
@@ -1168,6 +1233,9 @@ repo_Repo_previous(const RepoRepo *self, HostIoIo *io, bool *has_result, RepoMan
 				   ChunksErrorError *error)
 {
 	StdVec		bytes;
+	StdPathBuf	manifest;
+	StdPathBuf	previous;
+	ChunksErrorWhere where;
 	bool		decoded;
 
 	if (!chunks_packs_backend_Packs_read_previous(&self->packs, io, CHUNKS_PACKS_BACKEND_KEPT_MANIFEST, has_result,
@@ -1175,7 +1243,13 @@ repo_Repo_previous(const RepoRepo *self, HostIoIo *io, bool *has_result, RepoMan
 		return false;
 	if (!*has_result)
 		return true;
-	decoded = repo_Manifest_decode(bytes.ptr, bytes.len, repo_Repo_id(self), result, error);
+	std_path_join(self->dir.bytes.ptr, self->dir.bytes.len, CHUNKS_PACKS_MANIFEST, strlen(CHUNKS_PACKS_MANIFEST),
+				  &manifest);
+	previous = chunks_file_previous(manifest.bytes.ptr, manifest.bytes.len);
+	std_vec_free_Checked(&manifest.bytes, 1, 1);
+	where = chunks_error_Where_file(previous.bytes.ptr, previous.bytes.len, bytes.ptr, 0);
+	decoded = repo_Manifest_decode(&where, bytes.ptr, bytes.len, repo_Repo_id(self), result, error);
+	std_vec_free_Checked(&previous.bytes, 1, 1);
 	std_vec_free_Checked(&bytes, 1, 1);
 	return decoded;
 }
@@ -2452,6 +2526,9 @@ repo_Repo_records(const RepoRepo *self, HostIoIo *io, const HostSharedReader *re
 
 #ifdef DOLTGRES_TEST_REPO
 
+/* REPO_TESTS_IN is where a test's manifest bytes no file holds came from, base their first. */
+#define REPO_TESTS_IN(base) CHUNKS_ERROR_IN_MEMORY("a test's manifest", base)
+
 /* repo_tests_frame_0_t is a codec test's state across its pad: the bytes it encodes and the manifest it decodes, while live. */
 typedef struct repo_tests_frame_0_t
 {
@@ -2493,7 +2570,7 @@ repo_tests_round_trip(repo_tests_frame_0_t *frame, const RepoManifest *written, 
 {
 	repo_Manifest_encode(written, &frame->bytes);
 	frame->bytes_live = true;
-	if (!repo_Manifest_decode(frame->bytes.ptr, frame->bytes.len, repo, &frame->read, &frame->error))
+	if (!repo_Manifest_decode(REPO_TESTS_IN(frame->bytes.ptr), frame->bytes.ptr, frame->bytes.len, repo, &frame->read, &frame->error))
 	{
 		frame->error_live = true;
 		STD_RESULT_EXPECT_FAILED(line, col, "called `Result::unwrap()` on an `Err` value", &frame->error,
@@ -2590,7 +2667,7 @@ repo_tests_refused(const uint8 *bytes, size_t bytes_len, TreesPublishedRepoId re
 	ChunksErrorError error;
 	bool		corrupt;
 
-	if (repo_Manifest_decode(bytes, bytes_len, repo, &read, &error))
+	if (repo_Manifest_decode(REPO_TESTS_IN(bytes), bytes, bytes_len, repo, &read, &error))
 	{
 		repo_Manifest_drop(&read);
 		return false;
@@ -3147,7 +3224,7 @@ repo_tests_decodes(repo_tests_frame_0_t *frame)
 {
 	RepoManifest read;
 	ChunksErrorError error;
-	bool		decoded = repo_Manifest_decode(frame->bytes.ptr, frame->bytes.len, trees_published_RepoId_unique(),
+	bool		decoded = repo_Manifest_decode(REPO_TESTS_IN(frame->bytes.ptr), frame->bytes.ptr, frame->bytes.len, trees_published_RepoId_unique(),
 											   &read, &error);
 
 	if (decoded)
@@ -3994,7 +4071,7 @@ repo_tests_pairs_body_0(void *frame_)
 	repo_tests_identity_is(frame, 'b', true, '2', 1015, 54, 1015, 9);
 	written = repo_tests_manifest(frame, &frame->repo, 1016, 41);
 	repo_Manifest_encode(written, &bytes);
-	if (!repo_Manifest_decode(bytes.ptr, bytes.len, repo_Repo_id(&frame->repo), &read, &frame->error))
+	if (!repo_Manifest_decode(REPO_TESTS_IN(bytes.ptr), bytes.ptr, bytes.len, repo_Repo_id(&frame->repo), &read, &frame->error))
 	{
 		std_vec_free_Checked(&bytes, 1, 1);
 		repo_tests_unwrap(frame, false, 1017, 67);
@@ -4388,7 +4465,7 @@ repo_tests_crash_body_0(void *frame_)
 		if (!has)
 			std_option_expect_failed("a manifest after the crash", strlen("a manifest after the crash"), RUST_FILE,
 									 837, 74);
-		if (!repo_Manifest_decode(bytes.ptr, bytes.len, trees_published_RepoId_unique(), &manifest, &frame->error))
+		if (!repo_Manifest_decode(REPO_TESTS_IN(bytes.ptr), bytes.ptr, bytes.len, trees_published_RepoId_unique(), &manifest, &frame->error))
 		{
 			std_vec_free_Checked(&bytes, 1, 1);
 			repo_tests_unwrap(frame, false, 838, 71);
@@ -4438,6 +4515,209 @@ test_repo_tests_a_save_cut_short_by_a_crash_at_any_step_leaves_one_whole_manifes
 	repo_tests_repo_frame_0_t frame = {0};
 
 	std_landing(&frame, repo_tests_crash_body_0, repo_tests_repo_pad_0);
+}
+
+/*
+ * repo_tests_damage_is asserts at its place that a decode refuses bytes
+ * naming their damage in the test's form: a message, whole or only begun.
+ */
+static void
+repo_tests_damage_is(const uint8 *bytes, size_t bytes_len, const char *wanted, bool whole, uint32 line)
+{
+	RepoManifest read;
+	ChunksErrorError error;
+	StdStr		got = {"", 0};
+	StdStr		want = {wanted, strlen(wanted)};
+	bool		refused = !repo_Manifest_decode(REPO_TESTS_IN(bytes), bytes, bytes_len, trees_published_RepoId_unique(),
+												&read, &error);
+
+	if (!refused)
+		repo_Manifest_drop(&read);
+	else if (error.tag == CHUNKS_ERROR_ERROR_CORRUPT)
+	{
+		got.ptr = error.u.corrupt.ptr;
+		got.len = error.u.corrupt.len;
+	}
+	STD_ASSERT_EQ(line, 9,
+				  refused && got.len >= want.len && memcmp(got.ptr, want.ptr, want.len) == 0 &&
+				  (!whole || got.len == want.len),
+				  &got, std_str_Debug_fmt, &want, std_str_Debug_fmt);
+	if (refused)
+		chunks_error_Error_drop(&error);
+}
+
+/*
+ * repo_tests_framed returns a manifest's bytes of a record's body with no
+ * address, and in offset the place where the body starts in them.
+ */
+static StdVec
+repo_tests_framed(const StdVec *body, size_t *offset)
+{
+	StdVec		bytes;
+
+	std_slice_to_vec_Checked(&bytes, REPO_MANIFEST_MAGIC, sizeof(REPO_MANIFEST_MAGIC), 1, 1);
+	chunks_varint_put_varint(&bytes, (uint64) body->len);
+	*offset = bytes.len;
+	std_vec_extend_from_slice_Checked(&bytes, body->ptr, body->len, 1, 1);
+	chunks_varint_put_varint(&bytes, 0);
+	return bytes;
+}
+
+/* repo_tests_field_at returns where a record's field of a number starts in its body. */
+static size_t
+repo_tests_field_at(const StdVec *body, uint32 number)
+{
+	StdVec		fields;
+	ChunksErrorError error;
+	size_t		at = SIZE_MAX;
+
+	if (!chunks_record_fields(body->ptr, body->len, &fields, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
+								 chunks_error_Error_Debug_fmt);
+	for (size_t k = 0; k < fields.len; k++)
+		if (STD_VEC_AT(&fields, ChunksRecordField, k).number == number)
+			at = (size_t) (STD_VEC_AT(&fields, ChunksRecordField, k).bytes - (const uint8 *) body->ptr);
+	std_vec_free_Checked(&fields, sizeof(ChunksRecordField), _Alignof(ChunksRecordField));
+	return at;
+}
+
+/*
+ * Bugs row 541's case: a manifest's decode names the place of the byte each
+ * refusal judged: another magic at offset 0, an address table cut short at its
+ * count, a field no manifest has at that field, and a nested record that
+ * doesn't decode at its field, that decoder's message following.
+ */
+void
+test_repo_tests_a_damaged_manifests_refusal_names_its_offset(void)
+{
+	TreesPublishedRepoId repo = trees_published_RepoId_unique();
+	RepoManifest written = {0};
+	ChunksAddressAddress address;
+	StdVec		bytes;
+	StdVec		body;
+	ChunksRecordRecordWriter w;
+	ChunksErrorError error;
+	size_t		at = 0;
+	size_t		offset;
+	uint64		len;
+	char		wanted[160];
+	static const uint8 cut[1] = {0xff};
+
+	memset(address.f0, 7, sizeof(address.f0));
+	written.has_bases = true;
+	written.bases = trees_published_Published_decoded(repo, address, chunks_trailer_Locator_at(3, 99, 41));
+	written.folded = 5;
+	written.redo = 4;
+	repo_Manifest_encode(&written, &bytes);
+	((uint8 *) bytes.ptr)[0] ^= 1;
+	repo_tests_damage_is(bytes.ptr, bytes.len,
+						 "a test's manifest is damaged at offset 0, the file doesn't start with a manifest's magic", true,
+						 __LINE__);
+	((uint8 *) bytes.ptr)[0] ^= 1;
+	if (!chunks_varint_read_varint((const uint8 *) bytes.ptr + sizeof(REPO_MANIFEST_MAGIC),
+								   bytes.len - sizeof(REPO_MANIFEST_MAGIC), &at, &len, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
+								 chunks_error_Error_Debug_fmt);
+	snprintf(wanted, sizeof(wanted),
+			 "a test's manifest is damaged at offset %zu, the address table isn't its count's length",
+			 sizeof(REPO_MANIFEST_MAGIC) + at + (size_t) len);
+	repo_tests_damage_is(bytes.ptr, bytes.len - 1, wanted, true, __LINE__);
+	std_vec_free_Checked(&bytes, 1, 1);
+
+	w = chunks_record_RecordWriter_new();
+	chunks_record_RecordWriter_uint(chunks_record_RecordWriter_uint(chunks_record_RecordWriter_uint(&w, 4, 1),
+																	REPO_FOLDED, 5), REPO_REDO, 4);
+	body = chunks_record_RecordWriter_finish(&w);
+	bytes = repo_tests_framed(&body, &offset);
+	snprintf(wanted, sizeof(wanted), "a test's manifest is damaged at offset %zu, the manifest holds a field no manifest has",
+			 offset + repo_tests_field_at(&body, 4));
+	repo_tests_damage_is(bytes.ptr, bytes.len, wanted, true, __LINE__);
+	std_vec_free_Checked(&bytes, 1, 1);
+	std_vec_free_Checked(&body, 1, 1);
+
+	w = chunks_record_RecordWriter_new();
+	chunks_record_RecordWriter_field(chunks_record_RecordWriter_uint(chunks_record_RecordWriter_uint(&w, REPO_FOLDED, 5),
+																	 REPO_REDO, 4), REPO_RUNS, cut, sizeof(cut));
+	body = chunks_record_RecordWriter_finish(&w);
+	bytes = repo_tests_framed(&body, &offset);
+	snprintf(wanted, sizeof(wanted), "a test's manifest is damaged at offset %zu, ",
+			 offset + repo_tests_field_at(&body, REPO_RUNS));
+	repo_tests_damage_is(bytes.ptr, bytes.len, wanted, false, __LINE__);
+	std_vec_free_Checked(&bytes, 1, 1);
+	std_vec_free_Checked(&body, 1, 1);
+}
+
+/*
+ * Bugs row 541's case through a repository's read: a manifest whose magic
+ * was rewritten under a trailer that matches it refuses the read, naming the
+ * manifest's file, with '/' between its parts, at offset 0; the test IO's
+ * root, an absolute path that differs by run, ends before "/pg_versioned".
+ */
+void
+test_repo_tests_a_manifest_of_another_magic_names_its_file_at_offset_0(void)
+{
+	SimcTestIo	test_io = simc_io();
+	HostIoIo   *io = &test_io.io;
+	RepoRepo	created;
+	RepoRepo	opened;
+	StdPathBuf	path;
+	const char *dir;
+	size_t		dir_len;
+	StdVec		bytes;
+	ChunksFileFallback why;
+	StdArcInner *manifest;
+	bool		has;
+	bool		has_why;
+	bool		same;
+	bool		refused;
+	StdStr		got = {"", 0};
+	StdStr		want = STD_STR("/pg_versioned/9438/manifest\" is damaged at offset 0, the file doesn't start with a "
+							   "manifest's magic");
+	ChunksErrorError failed;
+
+	if (!repo_Repo_create(io, 9438, HOST_PG_DEFAULT, &created, &failed))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &failed,
+								 chunks_error_Error_Debug_fmt);
+	dir = repo_Repo_dir(&created, &dir_len);
+	std_path_join(dir, dir_len, CHUNKS_PACKS_MANIFEST, strlen(CHUNKS_PACKS_MANIFEST), &path);
+	repo_Repo_drop(&created);
+	if (!chunks_file_read_kept(HOST_IO_IO_READ_DOORS(io), path.bytes.ptr, path.bytes.len, &has, &bytes, &has_why, &why,
+							   &failed))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &failed,
+								 chunks_error_Error_Debug_fmt);
+	STD_ASSERT(__LINE__, 9, has && !has_why, "the repository's manifest reads whole");
+	((uint8 *) bytes.ptr)[0] ^= 1;
+	if (!chunks_file_write_kept(HOST_IO_IO_IO_DOORS(io), path.bytes.ptr, path.bytes.len, bytes.ptr, bytes.len, &same,
+								&failed))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &failed,
+								 chunks_error_Error_Debug_fmt);
+	std_vec_free_Checked(&bytes, 1, 1);
+	refused = !repo_Repo_open(io, 9438, HOST_PG_DEFAULT, &opened, &failed);
+	if (!refused)
+	{
+		refused = !repo_Repo_manifest(&opened, io, &manifest, &failed);
+		if (!refused)
+			repo_ArcManifest_drop(manifest);
+		repo_Repo_drop(&opened);
+	}
+	if (refused && failed.tag == CHUNKS_ERROR_ERROR_DAMAGED)
+	{
+		got.ptr = failed.u.damaged.message.ptr;
+		got.len = failed.u.damaged.message.len;
+	}
+	else if (refused && failed.tag == CHUNKS_ERROR_ERROR_CORRUPT)
+	{
+		got.ptr = failed.u.corrupt.ptr;
+		got.len = failed.u.corrupt.len;
+	}
+	STD_ASSERT_EQ(__LINE__, 9,
+				  got.len > want.len && strncmp(got.ptr, "file \"", 6) == 0 && memchr(got.ptr, '\\', got.len) == NULL &&
+				  memcmp(got.ptr + got.len - want.len, want.ptr, want.len) == 0,
+				  &got, std_str_Debug_fmt, &want, std_str_Debug_fmt);
+	if (refused)
+		chunks_error_Error_drop(&failed);
+	std_vec_free_Checked(&path.bytes, 1, 1);
+	simc_TestIo_drop(&test_io);
 }
 
 #endif							/* DOLTGRES_TEST_REPO */

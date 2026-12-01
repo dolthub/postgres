@@ -1878,6 +1878,8 @@ RecordTransactionAbort(bool isSubXact)
 					   MyXactFlags, InvalidTransactionId,
 					   NULL);
 
+	doltgres_abort_registered(isSubXact);
+
 	if (replorigin)
 		/* Move LSNs forward for this replication origin */
 		replorigin_session_advance(replorigin_xact_state.origin_lsn,

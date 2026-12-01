@@ -73,7 +73,21 @@ typedef struct HostDeltaFull
 /* The modules whose types name these, then the module's functions, which take lib.h's types. */
 #include "doltgres/host/delta/directory.h"
 #include "doltgres/host/lib.h"
+#include "doltgres/std/capability.h"
 #include "doltgres/std/iter.h"
+
+/* HostDeltaHolding is the kind of HOST_DELTA_HOLDING, a capability with no value. */
+typedef struct HostDeltaHolding
+{
+	int			unused;
+}			STD_CAPABILITY("delta hold")
+HostDeltaHolding;
+
+/*
+ * HOST_DELTA_HOLDING is this process's delta holds: what a hold opens or
+ * lends is used only while one is live, which clang's builds check.
+ */
+extern HostDeltaHolding HOST_DELTA_HOLDING;
 
 /*
  * HostDeltaHold is a reader of the fork-wide epochs for the entry that took
@@ -85,6 +99,15 @@ typedef struct HostDeltaHold
 	HostHost	host;
 	uint64		epoch;
 } HostDeltaHold;
+
+/*
+ * HostDeltaRecord is a record of an aged shape opened under a hold, retired
+ * with the delta's pages, so used only while that hold lasts.
+ */
+typedef struct HostDeltaRecord
+{
+	HostSharedRecord record;
+} HostDeltaRecord;
 
 /* HostDeltaPageRef is a page opened under a hold: the one way to its bytes, its words, its appends, and its seal. */
 typedef struct HostDeltaPageRef
@@ -215,31 +238,47 @@ extern HostDeltaLeaving host_delta_Leaving_of(const HostSharedAgedOps *s, uint64
 #ifdef DOLTGRES_HOST_TESTING
 extern HostDeltaLeaving host_delta_Leaving_raw(uint64 id, uint64 location);
 #endif
-extern bool host_delta_hold(HostIoIo *io, HostDeltaHold *result, HostError *error);
+extern bool host_delta_hold(HostIoIo *io, HostDeltaHold *result, HostError *error)
+			STD_TRY_ACQUIRE_SHARED(true, HOST_DELTA_HOLDING) STD_NO_THREAD_SAFETY_ANALYSIS;
 extern bool host_delta_Hold_page(const HostDeltaHold *self, HostDeltaPagePage name,
-								 HostDeltaPageRef *result, HostError *error);
+								 HostDeltaPageRef *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool host_delta_Hold_record(const HostDeltaHold *self, const HostSharedAgedOps *s,
-								   uint64 location, HostSharedRecord *result, HostError *error);
-extern void host_delta_Hold_drop(HostDeltaHold *self);
+								   uint64 location, HostDeltaRecord *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
+extern void host_delta_Hold_drop(HostDeltaHold *self) STD_RELEASE_SHARED(HOST_DELTA_HOLDING)
+			STD_NO_THREAD_SAFETY_ANALYSIS;
 extern bool host_delta_PageRef_bytes(const HostDeltaPageRef *self, uint64 offset, uint64 len,
-									 HostDeltaLent *result, HostError *error);
-extern uint64 host_delta_PageRef_room(const HostDeltaPageRef *self);
-extern uint64 host_delta_PageRef_filled(const HostDeltaPageRef *self);
-extern uint64 host_delta_PageRef_words(const HostDeltaPageRef *self);
+									 HostDeltaLent *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
+extern uint64 host_delta_PageRef_room(const HostDeltaPageRef *self)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
+extern uint64 host_delta_PageRef_filled(const HostDeltaPageRef *self)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
+extern uint64 host_delta_PageRef_words(const HostDeltaPageRef *self)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool host_delta_PageRef_word(const HostDeltaPageRef *self, uint64 index,
-									HostDeltaWord *result, HostError *error);
+									HostDeltaWord *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool host_delta_PageRef_append(const HostDeltaPageRef *self, const HostSharedShapeOps *s,
 									  size_t l, HostSharedGuard *guard, const uint8 *record,
-									  size_t record_len, uint32 *result, HostError *error);
+									  size_t record_len, uint32 *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool host_delta_PageRef_seal(const HostDeltaPageRef *self, const HostSharedShapeOps *s,
-									size_t l, HostSharedGuard *guard, HostError *error);
-extern StdBytes host_delta_Lent_Deref_deref(const HostDeltaLent *self);
+									size_t l, HostSharedGuard *guard, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
+extern StdBytes host_delta_Lent_Deref_deref(const HostDeltaLent *self)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern void host_delta_Lent_drop(HostDeltaLent *self);
-extern uint64 host_delta_Word_load(const HostDeltaWord *self);
-extern void host_delta_Word_store(const HostDeltaWord *self, uint64 value);
+extern uint64 host_delta_Word_load(const HostDeltaWord *self)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
+extern void host_delta_Word_store(const HostDeltaWord *self, uint64 value)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern uint64 host_delta_Word_compare_exchange(const HostDeltaWord *self, uint64 expected,
-											   uint64 value);
-extern uint64 host_delta_Word_fetch_add(const HostDeltaWord *self, uint64 value);
+											   uint64 value)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
+extern uint64 host_delta_Word_fetch_add(const HostDeltaWord *self, uint64 value)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern HostDeltaPagePage host_delta_Owned_name(const HostDeltaOwned *self);
 extern bool host_delta_Owned_append(HostDeltaOwned *self, const uint8 *record, size_t record_len,
 									uint32 *result, HostError *error);
@@ -272,6 +311,7 @@ extern bool host_delta_alloc_replacing(HostIoIo *io, HostDeltaPageSize size, Hos
 									   bool *result_ok, HostDeltaOwned *result_owned, HostDeltaFull *result_full,
 									   HostError *error);
 extern bool host_delta_wait(HostIoIo *io, HostDeltaFull *full, HostError *error);
+extern bool host_state_wait(HostIoIo *io, bool *result, HostError *error);
 extern bool host_delta_retire(HostIoIo *io, const HostDeltaLeaving *records, size_t records_len,
 							  StdIterator pages, HostError *error);
 extern bool host_delta_packing(const uint64 *shapes, size_t shapes_len, StdVec *result, HostError *error);
@@ -279,5 +319,70 @@ extern void host_delta_advanced(uint64 *result_0, uint64 *result_1);
 extern uint64 host_delta_used(void);
 extern uint64 host_delta_budget(void);
 extern void host_delta_seed(uint8 *result);
+
+/* host_delta_Guard_record returns the delta record a guard of an aged shape's lock holds. */
+static inline HostDeltaRecord
+host_delta_Guard_record(const HostSharedGuard *self)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
+{
+	HostDeltaRecord record = {host_shared_Guard_record(self)};
+
+	return record;
+}
+
+/* host_delta_Record_atomic operates on one of the record's atomics, returning its value before. */
+static inline uint64
+host_delta_Record_atomic(HostDeltaRecord self, size_t a, HostSharedOp op)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
+{
+	return host_shared_Record_atomic(self.record, a, op);
+}
+
+/* host_delta_Record_lock takes one of the record's locks exclusively. */
+static inline bool
+host_delta_Record_lock(HostDeltaRecord self, HostIoTakesShort io, size_t l, HostSharedGuard *result,
+					   HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
+{
+	return host_shared_Record_lock(self.record, io, l, result, error);
+}
+
+/* host_delta_Record_lock_shared takes one of the record's locks shared. */
+static inline bool
+host_delta_Record_lock_shared(HostDeltaRecord self, HostIoTakesShort io, size_t l, HostSharedGuard *result,
+							  HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
+{
+	return host_shared_Record_lock_shared(self.record, io, l, result, error);
+}
+
+/* host_delta_Record_names_past returns one of the record's atomics as a word that takes a name one past it. */
+static inline HostSharedPast
+host_delta_Record_names_past(HostDeltaRecord self, size_t a)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
+{
+	return host_shared_Record_names_past(self.record, a);
+}
+
+/*
+ * host_delta_Hold_keep marks a hold just taken as kept by its caller's frame
+ * or state, which a pad or a later entry ends, for the analysis alone.
+ */
+static inline void
+host_delta_Hold_keep(HostDeltaHold *self)
+STD_RELEASE_SHARED(HOST_DELTA_HOLDING) STD_NO_THREAD_SAFETY_ANALYSIS
+{
+}
+
+/*
+ * host_delta_Hold_held marks the hold its caller's frame or state keeps as
+ * live for the rest of its block, placed only right after its take and keep,
+ * after a taking helper's success, or first in a block its live flag guards.
+ */
+static inline void
+host_delta_Hold_held(const HostDeltaHold *self)
+STD_ASSERT_SHARED(HOST_DELTA_HOLDING)
+{
+}
 
 #endif							/* DOLTGRES_HOST_DELTA_H */

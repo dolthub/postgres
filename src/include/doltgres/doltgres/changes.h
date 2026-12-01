@@ -120,7 +120,9 @@ typedef bool (*DoltgresChangesBased) (void *captures, HostIoIo *io, bool *result
 extern bool doltgres_changes_decided(HostIoIo *io, TxnMemtableVersionVersion *versions, size_t versions_len,
 									 const DoltgresChangesAsked *asked, DoltgresChangesBased based,
 									 void *based_captures, TxnChangeRead *result, DoltgresChangesStop *stopped,
-									 HostError *error);
-extern uint64 doltgres_changes_successor(TxnMemtableVersionVersion *ender, uint64 tuple);
+									 HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
+extern uint64 doltgres_changes_successor(TxnMemtableVersionVersion *ender, uint64 tuple)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 
 #endif							/* DOLTGRES_DOLTGRES_CHANGES_H */

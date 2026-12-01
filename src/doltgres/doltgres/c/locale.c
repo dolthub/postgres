@@ -653,8 +653,7 @@ doltgres_locale_field(StdStr table, StdStr name, size_t after, StdStr *result)
 	{
 		StdStr		first;
 
-		(void) doltgres_locale_split_next(&row, &first);
-		if (!doltgres_locale_eq_ignore_ascii_case(first, name))
+		if (!doltgres_locale_split_next(&row, &first) || !doltgres_locale_eq_ignore_ascii_case(first, name))
 			continue;
 		for (size_t i = 0; i < after; i++)
 			(void) doltgres_locale_split_next(&row, &first);

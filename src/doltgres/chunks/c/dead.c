@@ -1049,4 +1049,76 @@ test_chunks_dead_tests_a_damaged_vector_is_refused(void)
 				test_chunks_dead_tests_a_damaged_vector_is_refused_pad_0);
 }
 
+/*
+ * Bugs row 540's case: a vector cut short, its pack in a subdirectory, is
+ * refused with a message that shows its path with '/' between its parts on
+ * every platform; the temporary directory's own path differs by run.
+ */
+void
+test_chunks_dead_tests_a_damaged_vectors_message_shows_its_path_with_slashes(void)
+{
+	SimcTestIo	test_io = simc_io();
+	SimcTempDir dir;
+	const char *dir_path;
+	size_t		dir_path_len;
+	StdPathBuf	sub;
+	StdPathBuf	pack;
+	StdPathBuf	path;
+	uint64		arr[1] = {8};
+	StdBTreeMap offsets;
+	StdVec		written;
+	StdIoError	io_error;
+	ChunksErrorError error;
+	ChunksDeadDead found;
+	StdStr		name;
+	StdString	tail;
+	StdStr		want;
+	StdStr		got = {"", 0};
+	static const char lead[] = "deletion vector file \"";
+
+	if (!simc_tempdir(&dir, &io_error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, CHUNKS_DEAD_TESTS_UNWRAP, &io_error, std_io_Error_Debug_fmt);
+	dir_path = simc_TempDir_path(&dir, &dir_path_len);
+	std_path_join(dir_path, dir_path_len, "sub", 3, &sub);
+	if (!std_fs_create_dir_all(sub.bytes.ptr, sub.bytes.len, &io_error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, CHUNKS_DEAD_TESTS_UNWRAP, &io_error, std_io_Error_Debug_fmt);
+	std_path_join(sub.bytes.ptr, sub.bytes.len, "0a.pack", 7, &pack);
+	path = chunks_dead_Dead_path(pack.bytes.ptr, pack.bytes.len, chunks_dead_tests_generation(3));
+	offsets = std_btree_BTreeSetU64_FromArray_from(arr, 1);
+	if (!chunks_dead_Dead_write(HOST_IO_IO_IO_DOORS(&test_io.io), pack.bytes.ptr, pack.bytes.len,
+								chunks_dead_tests_generation(3), &offsets, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, CHUNKS_DEAD_TESTS_UNWRAP, &error, chunks_error_Error_Debug_fmt);
+	std_btree_BTreeMapU64Set_drop(&offsets);
+	if (!std_fs_read(path.bytes.ptr, path.bytes.len, &written, &io_error) ||
+		!std_fs_write(path.bytes.ptr, path.bytes.len, written.ptr, written.len - 1, &io_error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, CHUNKS_DEAD_TESTS_UNWRAP, &io_error, std_io_Error_Debug_fmt);
+	if (chunks_dead_Dead_read(HOST_IO_IO_READ_DOORS(&test_io.io), pack.bytes.ptr, pack.bytes.len,
+							  chunks_dead_tests_generation(3), &found, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, CHUNKS_DEAD_TESTS_UNWRAP_ERR, &found, chunks_dead_Dead_Debug_fmt);
+	if (!std_path_file_name(path.bytes.ptr, path.bytes.len, &name))
+		STD_OPTION_UNWRAP_FAILED(__LINE__, 9);
+	std_string_from_Checked(&tail, "/sub/", 5);
+	std_vec_extend_from_slice_Checked(&tail, name.ptr, name.len, 1, 1);
+	std_vec_extend_from_slice_Checked(&tail, "\" is not a whole deletion vector", 32, 1, 1);
+	want.ptr = tail.ptr;
+	want.len = tail.len;
+	if (error.tag == CHUNKS_ERROR_ERROR_DAMAGED)
+	{
+		got.ptr = error.u.damaged.message.ptr;
+		got.len = error.u.damaged.message.len;
+	}
+	STD_ASSERT_EQ(__LINE__, 9,
+				  got.len > want.len && strncmp(got.ptr, lead, sizeof(lead) - 1) == 0 &&
+				  memchr(got.ptr, '\\', got.len) == NULL && memcmp(got.ptr + got.len - want.len, want.ptr, want.len) == 0,
+				  &got, std_str_Debug_fmt, &want, std_str_Debug_fmt);
+	std_vec_free_Checked(&tail, 1, 1);
+	chunks_error_Error_drop(&error);
+	std_vec_free_Checked(&written, 1, 1);
+	std_vec_free_Checked(&path.bytes, 1, 1);
+	std_vec_free_Checked(&pack.bytes, 1, 1);
+	std_vec_free_Checked(&sub.bytes, 1, 1);
+	simc_TempDir_drop(&dir);
+	simc_TestIo_drop(&test_io);
+}
+
 #endif							/* DOLTGRES_TEST_CHUNKS */

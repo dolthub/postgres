@@ -36,6 +36,9 @@
 
 #define RUST_FILE "host" STD_SEP "src" STD_SEP "delta.rs"
 
+/* HOST_DELTA_HOLDING is this process's delta holds, a capability with no value. */
+HostDeltaHolding HOST_DELTA_HOLDING;
+
 /* host_delta_hold begins a hold for the running entry. */
 bool
 host_delta_hold(HostIoIo *io, HostDeltaHold *result, HostError *error)
@@ -82,14 +85,14 @@ host_delta_Hold_page(const HostDeltaHold *self, HostDeltaPagePage name, HostDelt
  */
 bool
 host_delta_Hold_record(const HostDeltaHold *self, const HostSharedAgedOps *s, uint64 location,
-					   HostSharedRecord *result, HostError *error)
+					   HostDeltaRecord *result, HostError *error)
 {
 	HostSharedKind kind = host_shared_Kind_aged(s);
 	uint64		place;
 
 	if (!self->host.ops->delta_record(self->host.self, &kind, location, self->epoch, &place, error))
 		return false;
-	*result = host_shared_Record_at(place);
+	result->record = host_shared_Record_at(place);
 	return true;
 }
 
@@ -260,6 +263,7 @@ host_delta_Word_fetch_add(const HostDeltaWord *self, uint64 value)
 /* host_delta_Word_Takes_take stores a page's name in the word. */
 static void
 host_delta_Word_Takes_take(void *self, uint64 name)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	host_delta_Word_store((const HostDeltaWord *) self, name);
 }
@@ -914,6 +918,24 @@ host_delta_wait(HostIoIo *io, HostDeltaFull *full, HostError *error)
 	HostMayRaise raise = host_doors(HOST_IO_IO_READ_DOORS(io));
 
 	return host.ops->delta_wait(host.self, &raise, full->frees, error);
+}
+
+/*
+ * host_state_wait waits one round of folds for a make whose pool has nothing
+ * to free while a dirty state holds versions a fold would apply: it asks the
+ * fold launcher and waits until the launcher has served the ask and its
+ * workers for it ended, answering whether it waited. A process the delta's
+ * budget wait would refuse, one with a hold on the delta's pages or owning
+ * one, isn't made to wait and answers false, as does one holding any fork
+ * lock and one with no launcher to ask (bugs row 582).
+ */
+bool
+host_state_wait(HostIoIo *io, bool *result, HostError *error)
+{
+	HostHost	host = host_current();
+	HostMayRaise raise = host_doors(HOST_IO_IO_READ_DOORS(io));
+
+	return host.ops->state_wait(host.self, &raise, result, error);
 }
 
 /* HOST_DELTA_BATCH is the most names one take of the epoch lock retires. */

@@ -98,13 +98,17 @@ extern bool txn_memtable_pages_room(TxnMemtableIndexKeyedOpen *open, const HostD
 									uint64 words,
 									bool *has_fresh, HostDeltaOwned *fresh, const HostDeltaOwned *spare,
 									size_t spare_len, bool *result_ok, TxnMemtablePagesRoom *result,
-									TxnMemtablePagesWant *result_err, HostError *error);
+									TxnMemtablePagesWant *result_err, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern void txn_memtable_pages_Room_drop(TxnMemtablePagesRoom *self);
 extern bool txn_memtable_pages_Room_append(TxnMemtablePagesRoom *self, const uint8 *record, size_t record_len,
-										   uint32 *result, HostError *error);
-extern bool txn_memtable_pages_Room_store(TxnMemtablePagesRoom *self, uint64 word, uint64 value, HostError *error);
+										   uint32 *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
+extern bool txn_memtable_pages_Room_store(TxnMemtablePagesRoom *self, uint64 word, uint64 value, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_pages_Room_finish(TxnMemtablePagesRoom self,
 										   const HostDeltaHold *hold, StdVec *spare, TxnMemtableIndexKeyedOpen **result,
-										   HostError *error);
+										   HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 
 #endif							/* DOLTGRES_TXN_MEMTABLE_PAGES_H */

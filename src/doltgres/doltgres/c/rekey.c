@@ -753,6 +753,7 @@ doltgres_rekey_ids_of(const uint8 *bytes, size_t bytes_len, StdVec *result, PgPg
 		case TXN_MEMTABLE_VERSION_OP_REF_UPDATE_ROW:
 			put = &op.u.update_row.f1;
 			break;
+		case TXN_MEMTABLE_VERSION_OP_REF_TAKE_OUT:
 		default:
 			return true;
 	}
@@ -931,7 +932,8 @@ doltgres_rekey_rekeyed_body(void *frame_)
 	std_vec_with_capacity_Checked(&frame->moved, frame->read->olds.len, DOLTGRES_REKEY_MOVED);
 	frame->moved_live = true;
 	for (size_t at = 0; at < frame->read->olds.len; at++)
-		if (!doltgres_rekey_moved(frame, at))
+		if (STD_VEC_AT(&frame->read->olds, DoltgresRewriteOld, at).vacuumed != TXN_VISIBLE_VACUUMED_DEAD &&
+			!doltgres_rekey_moved(frame, at))
 			return;
 	std_vec_new(&frame->keys, DOLTGRES_REKEY_KEY);
 	frame->keys_live = true;
@@ -974,20 +976,22 @@ doltgres_rekey_rekeyed_body(void *frame_)
 }
 
 /*
- * doltgres_rekey_rekeyed re-forms every row version of the old storage under
- * the new key's columns and lays each new key's versions out (the text's
- * §10): a key whose rows never overlap as one chain, its row in the new base
- * when it is a base row, its delta rows as Puts and each end as the
- * successor's Put at the same key, a Move naming the successor's new key and
- * tuple id, or a Delete; a key whose rows overlap as rows named by their
- * tuple ids, a base row as an AddRow written frozen (Differences row 31),
- * each end an UpdateRow by the successor at the same key or a DeleteRow; and
- * a keyless table's rows as counted copies, ended by Remove. Before anything
- * is written, a live row with a NULL in a new key column raises 23502, as
- * Postgres' ALTER TABLE does; a row the rewriting transaction deleted isn't
- * live, since the table's lock leaves no other delete running, as Postgres'
- * check passes over it. Row locks carry nothing, since a lock vanishes with
- * its transaction and the rewriting transaction's own conflict with nothing.
+ * doltgres_rekey_rekeyed re-forms every row version of the old storage but
+ * the dead ones, which no snapshot sees and heap's rewrite drops, an aborted
+ * writer's among them (bugs row 523), under the new key's columns and lays
+ * each new key's versions out (the text's §10): a key whose rows never
+ * overlap as one chain, its row in the new base when it is a base row, its
+ * delta rows as Puts and each end as the successor's Put at the same key, a
+ * Move naming the successor's new key and tuple id, or a Delete; a key whose
+ * rows overlap as rows named by their tuple ids, a base row as an AddRow
+ * written frozen (Differences row 31), each end an UpdateRow by the successor
+ * at the same key or a DeleteRow; and a keyless table's rows as counted
+ * copies, ended by Remove. Before anything is written, a live row with a NULL
+ * in a new key column raises 23502, as Postgres' ALTER TABLE does; a row the
+ * rewriting transaction deleted isn't live, since the table's lock leaves no
+ * other delete running, as Postgres' check passes over it. Row locks carry
+ * nothing, since a lock vanishes with its transaction and the rewriting
+ * transaction's own conflict with nothing.
  */
 bool
 doltgres_rekey_rekeyed(const PgCatalogCaps *caps, HostIoIo *io, DoltgresRewriteReformer *reformer,

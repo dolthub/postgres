@@ -2405,7 +2405,9 @@ chunks_packs_backend_Packs_kept_path(const ChunksPacksBackendPacks *self, Chunks
  * chunks_packs_backend_Packs_rewrite_kept is write_kept under the
  * repository's files' flag, which its caller holds: the mark that the
  * manifest's generations may differ set before the renames, and cleared
- * after a write that replaced the same bytes.
+ * after a write that replaced the same bytes, and the mark that the
+ * previous generation is read in place of the newest cleared after any
+ * write, which sets a newest not whole aside (bugs row 556).
  */
 static bool
 chunks_packs_backend_Packs_rewrite_kept(const ChunksPacksBackendPacks *self, HostSharedFlagIo *io, const char *path,
@@ -2423,6 +2425,7 @@ chunks_packs_backend_Packs_rewrite_kept(const ChunksPacksBackendPacks *self, Hos
 	if (!written)
 		return false;
 	chunks_packs_shared_set(record, CHUNKS_PACKS_SHARED_DIFFERS_INDEX, !same);
+	chunks_packs_shared_set(record, CHUNKS_PACKS_SHARED_FALLS_BACK_INDEX, 0);
 	return true;
 }
 
@@ -2572,9 +2575,33 @@ chunks_packs_backend_Packs_write_kept_if(const ChunksPacksBackendPacks *self, Ho
 }
 
 /*
+ * chunks_packs_backend_Packs_fell_back marks the repository's record as one
+ * whose start opened its previous manifest generation in place of a newest
+ * not whole, which every process then reads and the next whole write of the
+ * newest ends, and as one whose generations differ, so the next checkpoint
+ * writes it (bugs row 556).
+ */
+void
+chunks_packs_backend_Packs_fell_back(const ChunksPacksBackendPacks *self)
+{
+	HostSharedRecord record = host_shared_Held_record(&self->held);
+
+	chunks_packs_shared_set(record, CHUNKS_PACKS_SHARED_FALLS_BACK_INDEX, 1);
+	chunks_packs_shared_set(record, CHUNKS_PACKS_SHARED_DIFFERS_INDEX, 1);
+}
+
+/* chunks_packs_backend_Packs_falls_back reports whether this server reads the repository's previous manifest generation in place of its newest (bugs row 556). */
+bool
+chunks_packs_backend_Packs_falls_back(const ChunksPacksBackendPacks *self)
+{
+	return chunks_packs_shared_load(host_shared_Held_record(&self->held), CHUNKS_PACKS_SHARED_FALLS_BACK_INDEX) != 0;
+}
+
+/*
  * chunks_packs_backend_Packs_even_manifest_body_0 is even_manifest's body:
  * the newest manifest read and written once more under one take of the
- * files' flag.
+ * files' flag, the previous generation written as the newest where this
+ * server reads it in place of a newest not whole (bugs row 556).
  */
 static void
 chunks_packs_backend_Packs_even_manifest_body_0(void *frame_)
@@ -2599,7 +2626,7 @@ chunks_packs_backend_Packs_even_manifest_body_0(void *frame_)
 	}
 	if (!has_bytes)
 		std_vec_new(&frame->read, 1, 1);
-	if (!has_bytes || has_fallback)
+	if (!has_bytes || (has_fallback && !chunks_packs_backend_Packs_falls_back(frame->self)))
 	{
 		StdString	message;
 		StdStr		shown = {frame->path.bytes.ptr, frame->path.bytes.len};

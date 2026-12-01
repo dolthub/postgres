@@ -1,0 +1,7 @@
+[
+ {
+  "before": "create temp table tt1 as select * from int8_tbl limit 2;",
+  "table": "int8_tbl",
+  "order": "array_position(ARRAY[$o$(4567890123456789,4567890123456789)$o$, $o$(123,4567890123456789)$o$, $o$(4567890123456789,123)$o$, $o$(4567890123456789,-4567890123456789)$o$, $o$(123,456)$o$]::text[], record_rows::text)"
+ }
+]

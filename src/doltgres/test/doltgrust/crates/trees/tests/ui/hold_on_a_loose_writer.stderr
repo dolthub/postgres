@@ -1,0 +1,10 @@
+error[E0599]: no method named `hold` found for reference `&Writer<'_>` in the current scope
+  --> tests/ui/hold_on_a_loose_writer.rs:18:20
+   |
+18 |     let _ = writer.hold(root);
+   |                    ^^^^
+   |
+help: there is a method `holds` with a similar name
+   |
+18 |     let _ = writer.holds(root);
+   |                        +
