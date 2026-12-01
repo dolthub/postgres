@@ -1,4 +1,21 @@
 #!/usr/bin/env bats
+#
+# Copyright 2026 Dolthub, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# The fork's replacement, with bodies for the two tests Doltgrust skips as not yet implemented, each checking stock
+# Postgres 19's output, for Doltgrust's bats/psql-commands.bats at 1cc06b328cd9.
 load $BATS_TEST_DIRNAME/setup/common.bash
 
 setup() {
@@ -48,7 +65,13 @@ teardown() {
  }
 
 @test 'psql-commands: \d table' {
-    skip "this command has not yet been implemented"
+    run query_server --csv -c "\d test2"
+    [ "$status" -eq 0 ]
+    [ "${lines[0]}" = "Column,Type,Collation,Nullable,Default" ]
+    [ "${lines[1]}" = "pk,bigint,,not null," ]
+    [ "${lines[2]}" = "v1,integer,,," ]
+    [ "${lines[3]}" = "v2,smallint,,," ]
+    [ "${#lines[@]}" -eq 4 ]
 }
 
 @test 'psql-commands: \dn' {
@@ -72,5 +95,9 @@ teardown() {
 }
 
 @test 'psql-commands: \du' {
-    skip "users have not yet been implemented"
+    run query_server --csv -c "\du"
+    [ "$status" -eq 0 ]
+    [ "${lines[0]}" = "Role name,Attributes" ]
+    [ "${lines[1]}" = 'postgres,"Superuser, Create role, Create DB, Replication, Bypass RLS"' ]
+    [ "${#lines[@]}" -eq 2 ]
 }

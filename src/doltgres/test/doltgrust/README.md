@@ -31,7 +31,7 @@ them against the fork's server from its own tree.
   replaces the files and their rows together.
 - **The fork's own:** this workspace's `Cargo.toml`, `rust-toolchain.toml` (the fork's pin, which a tree with only the C
   keeps here), and `clippy.toml` (empty, so clippy lints the copy as Doltgrust does instead of by the fork's doors), and
-  twenty-three files that replace Doltgrust's, each saying which file it replaces. Doltgrust's harness starts the server
+  twenty-four files that replace Doltgrust's, each saying which file it replaces. Doltgrust's harness starts the server
   it tests as a separate process, as Doltgres' Go tests do, and reaches Doltgrust's engine crates only to parse SQL and
   convert client encodings, so the fork's `crates/harness/Cargo.toml` drops those crates, `order.rs` decides row orders
   with the `pg_query` crate (Postgres' own grammar), `pgx/stream.rs` converts client encodings with `encoding_rs`, and
@@ -42,7 +42,8 @@ them against the fork's server from its own tree.
   writes to another database, and a session without a current database), where Doltgrust only skipped them, and
   `crates/tests/tests/dumps.rs` runs the one statement of a dump Doltgrust left out, which Postgres accepts. Nine more
   drop the assertions of Doltgrust's own plans (its plan facts), which Postgres' EXPLAIN doesn't show, and the scripts
-  that checked nothing else.
+  that checked nothing else. `bats/psql-commands.bats` gives the two tests Doltgrust skips as not yet implemented
+  bodies that check stock Postgres 19's output.
 - **Running:** `.github/workflows/pgfork-ci.yml` runs them once a tree's build installs a server: `bats/` on Ubuntu
   and macOS, with `.github/workflows/pgfork/doltgrust` starting the fork's server where the tests start Doltgrust's,
   and on Ubuntu `cargo test -p doltgrust-tests`, the corpus, server tests, and dump imports, with

@@ -37,7 +37,6 @@ bats/doltgrust.bats	https://github.com/dolthub/doltgrust	presentation	1cc06b328c
 bats/foreign-keys.bats	https://github.com/dolthub/doltgrust	presentation	1cc06b328cd943dc7d26c05234e91b3bb433f591	testing/bats/foreign-keys.bats	10aebd5a680d87c11351499e5e96dee1a49cecae
 bats/fsck.bats	https://github.com/dolthub/doltgrust	presentation	1cc06b328cd943dc7d26c05234e91b3bb433f591	testing/bats/fsck.bats	c2b19cdfea6ef0d289ae656eaeec13c2abdd3f89
 bats/pgcatalog.bats	https://github.com/dolthub/doltgrust	presentation	1cc06b328cd943dc7d26c05234e91b3bb433f591	testing/bats/pgcatalog.bats	b91d1bb9377b55dfd942ac8bb3a7278e25ec19fd
-bats/psql-commands.bats	https://github.com/dolthub/doltgrust	presentation	1cc06b328cd943dc7d26c05234e91b3bb433f591	testing/bats/psql-commands.bats	c5aa085ed1926e6e3120f46d3cc13e533521ad85
 bats/remotes-file-system.bats	https://github.com/dolthub/doltgrust	presentation	1cc06b328cd943dc7d26c05234e91b3bb433f591	testing/bats/remotes-file-system.bats	7aa13202f6029b616dc0ca8ec3d4433234e72cb9
 bats/replication-config.yaml	https://github.com/dolthub/doltgrust	presentation	1cc06b328cd943dc7d26c05234e91b3bb433f591	testing/bats/replication-config.yaml	0069b889f97a8a06948aaa53df214454282ca1ba
 bats/replication.bats	https://github.com/dolthub/doltgrust	presentation	1cc06b328cd943dc7d26c05234e91b3bb433f591	testing/bats/replication.bats	c6a03f7c3d4d00558fca10067fcf2036c47506d6

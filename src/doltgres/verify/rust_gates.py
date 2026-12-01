@@ -38,7 +38,7 @@ VENDORED = {"third_party", DOLTGRUST_COPY}  # the folders of others' code, which
 COPY_OWN = {"Cargo.lock", "Cargo.toml", "README.md", "clippy.toml", "pins.tsv", "rust-toolchain.toml"}  # the copy's own
 # The fork's replacements of Doltgrust's files, its README says why.
 COPY_REPLACED = {"crates/harness/Cargo.toml", "crates/harness/src/order.rs", "crates/harness/src/pgx/stream.rs",
-                 "crates/harness/src/prepared.rs", "crates/tests/tests/dumps.rs"} | {
+                 "crates/harness/src/prepared.rs", "crates/tests/tests/dumps.rs", "bats/psql-commands.bats"} | {
     f"crates/tests/tests/scripts/{name}.rs" for name in (
         "bats_constraint_violations", "bats_keyless_foreign_keys", "bats_merge", "dolt_queries_diff",
         "dolt_queries_dtables", "dolt_queries_merge", "dolt_queries_merge_multiple_bases", "dolt_queries_rebase",

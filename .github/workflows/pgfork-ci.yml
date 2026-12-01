@@ -317,9 +317,7 @@ jobs:
       # fork's server where they start Doltgrust's, from a template cluster so a server starts within the tests' wait.
       # Each test runs once, so an intermittent failure shows. A test that runs that server in the foreground expecting
       # it to refuse and exit gets the fork's server, which keeps running, so each test has a time limit and such a test
-      # fails instead of stopping the run. No test is skipped: the replication tests' switch is on, and the two tests
-      # Doltgrust skips as not yet implemented, whose bodies hold only the skip, are left out of the copy CI runs, since
-      # they check nothing (row 625 gives them real bodies).
+      # fails instead of stopping the run. No test is skipped: the replication tests' switch is on.
       - name: Run Doltgrust's bats
         if: >-
           steps.build.outputs.cache-hit == 'true' && matrix.run.group == 'bats' &&
@@ -338,12 +336,6 @@ jobs:
           npm ci --prefix "$pgfork/bats" --no-audit --no-fund
           export PATH="$pgfork/bats/node_modules/.bin:$pgfork:$GITHUB_WORKSPACE/build/install/bin:$PATH"
           doltgrust --template "$PGFORK_DOLTGRUST_TEMPLATE"
-          sed -i.orig -e "/^@test 'psql-commands: .d table' {\$/,/^}\$/d" \
-            -e "/^@test 'psql-commands: .du' {\$/,/^}\$/d" psql-commands.bats
-          if [ "$(diff psql-commands.bats.orig psql-commands.bats | grep -c '^<')" != 6 ]; then
-            echo "::error::psql-commands.bats' two empty tests changed"
-            exit 1
-          fi
           bats --tap . > "$RUNNER_TEMP/bats.tap" 2>&1 || true
           touch "$RUNNER_TEMP/finished"
       - name: Cache the build of Doltgrust's tests
