@@ -351,9 +351,9 @@ is( $node->safe_psql(
 	),
 	$node->safe_psql(
 		'postgres',
-		'SELECT md5('
-		  . join(q{ || ' ' || }, map { "c$_" } 1 .. 450)
-		  . ') FROM source_overflowed'),
+		'SELECT md5(array_to_string(ARRAY['
+		  . join(', ', map { "c$_" } 1 .. 450)
+		  . "], ' ')) FROM source_overflowed"),
 	"a row whose references take more than a tree's entry reads its overflow chunk back whole"
 );
 # Bugs row 70: a tsvector's key is exact and is read back from the key: a

@@ -1,0 +1,41 @@
+[package]
+name = "chunks"
+description = "Content-addressed chunks: addresses, chunk headers, records and features, packs, locators, and the address index"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+# sim runs the storage simulation's fault injection at the file doors; only the simulation's own test enables it.
+sim = []
+# trace records the storage protocol's transitions for the trace check, which only tests enable.
+trace = []
+# testing keeps what tests of the store check about an open, such as the files it removed unread.
+testing = []
+
+[package.metadata.verus]
+verify = true
+
+[dependencies]
+parking_lot = { version = "0.12", features = ["arc_lock"] }
+blake3 = "1"
+foldhash = "0.2"
+fs4 = "0.13"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+zstd = "0.13"
+# Verus' library of specifications and proofs, which a normal build erases, pinned to the Verus release in out/verus.
+vstd = "=0.0.0-2026-11-01-0251"
+
+# Files sync with the plain system calls and open write-through with the platform's flags on Unix, as Postgres does, and
+# packs read ahead with the platform's read advice on macOS and Linux.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[dev-dependencies]
+chunks = { path = ".", features = ["testing"] }
+tempfile = "3"
+trybuild = "1"
+
+[lints]
+workspace = true

@@ -84,8 +84,11 @@ static const uint8 TXN_RUNS_MAGIC[8] = {0x72, 0x75, 0x6e, 0x73, 0x9e, 0x31, 0xc4
 /* TXN_RUNS_HEADER is HEADER, a run's header record: its kind, its persistence, tablespace, database, relation, and redo point. */
 #define TXN_RUNS_HEADER (1 + 1 + 4 + 4 + 4 + 8)
 
-/* TXN_RUNS_TAIL is TAIL, what a free space run's and an entries run's headers hold past the others'. */
+/* TXN_RUNS_TAIL is TAIL, what an entries run's header holds past the others'. */
 #define TXN_RUNS_TAIL 8
+
+/* TXN_RUNS_COUNTER_TAIL is what a free space run's header holds past the others': its counter and truncation (bugs row 590). */
+#define TXN_RUNS_COUNTER_TAIL 16
 
 /* TXN_RUNS_TRAILER is TRAILER, a run's trailer record: its count of versions again, and the xxh3 of every frame before. */
 #define TXN_RUNS_TRAILER (8 + 8)
@@ -96,8 +99,11 @@ static const uint8 TXN_RUNS_MAGIC[8] = {0x72, 0x75, 0x6e, 0x73, 0x9e, 0x31, 0xc4
 /* TXN_RUNS_TRAILED is TRAILED, a spill's trailer frame: its length, its record, and its xxh3. */
 #define TXN_RUNS_TRAILED (1 + TXN_RUNS_TRAILER + TXN_RUNS_INDEXED + 8)
 
-/* TXN_RUNS_STRIDE is STRIDE, the most bytes of key frames between two of a spill's index entries. */
-#define TXN_RUNS_STRIDE (UINT64CONST(64) << 10)
+/*
+ * TXN_RUNS_STRIDE is STRIDE, the bytes of key frames after which a spill's
+ * next key starts an index entry, Doltgrust's SpillRun BLOCK (bugs row 507).
+ */
+#define TXN_RUNS_STRIDE (UINT64CONST(32) << 10)
 
 /*
  * TXN_RUNS_PAGE is the most bytes a spill's index page's record holds past a
@@ -105,15 +111,41 @@ static const uint8 TXN_RUNS_MAGIC[8] = {0x72, 0x75, 0x6e, 0x73, 0x9e, 0x31, 0xc4
  */
 #define TXN_RUNS_PAGE 4096
 
-/* txn_runs_corrupt returns the error of a run's file that is damaged or isn't the one its manifest names. */
+/* txn_runs_damaged_in returns the data corruption error of a byte of the bytes a where names, which a check of what found. */
 static HostError
-txn_runs_corrupt(void)
+txn_runs_damaged_in(const ChunksErrorWhere *where, const uint8 *byte, const char *what)
 {
-	StdString	message;
-	const char *text = "a checkpoint's run of the delta is corrupt";
+	StdStr		found = {what, strlen(what)};
+	ChunksErrorError damaged = chunks_error_Where_damaged(where, byte, found);
 
-	std_string_from_Checked(&message, text, strlen(text));
-	return host_Error_fork((const uint8 *) "XX001", &message);
+	return txn_base_storage(&damaged);
+}
+
+/* txn_runs_damaged returns the data corruption error of a file damaged at an offset, which a check of what found. */
+HostError
+txn_runs_damaged(const char *path, size_t path_len, uint64 offset, const char *what)
+{
+	static const uint8 place = 0;
+	ChunksErrorWhere where = chunks_error_Where_file(path, path_len, &place, offset);
+
+	return txn_runs_damaged_in(&where, &place, what);
+}
+
+/*
+ * txn_runs_relocated returns a decoder's data corruption error of the bytes
+ * a where names as their damage at a byte, with its message for what, taking
+ * it, and any other error as it is.
+ */
+static HostError
+txn_runs_relocated(const ChunksErrorWhere *where, const uint8 *byte, HostError error)
+{
+	ChunksErrorError damaged;
+
+	if (memcmp(host_Error_sqlstate(&error), "XX001", 5) != 0)
+		return error;
+	damaged = chunks_error_Where_damaged(where, byte, host_Error_message(&error));
+	host_Error_drop(&error);
+	return txn_base_storage(&damaged);
 }
 
 /* txn_runs_Kind_of returns the kind a file's number names, answering false for a number no kind has. */
@@ -247,7 +279,7 @@ txn_runs_Encoder_drop(TxnRunsEncoder *self)
 static void
 txn_runs_Encoder_begin(const TxnRunsNames *names, TxnRunsTail tail, TxnRunsEncoder *self, StdVec *out)
 {
-	uint8		header[TXN_RUNS_HEADER + TXN_RUNS_TAIL];
+	uint8		header[TXN_RUNS_HEADER + TXN_RUNS_COUNTER_TAIL];
 	size_t		len = TXN_RUNS_HEADER;
 
 	header[0] = (uint8) names->kind;
@@ -259,7 +291,8 @@ txn_runs_Encoder_begin(const TxnRunsNames *names, TxnRunsTail tail, TxnRunsEncod
 	if (tail.tag == TXN_RUNS_TAIL_COUNTER)
 	{
 		std_u64_to_le_bytes(tail.counter, header + len);
-		len += 8;
+		std_u64_to_le_bytes(tail.truncated, header + len + 8);
+		len += TXN_RUNS_COUNTER_TAIL;
 	}
 	else if (tail.tag == TXN_RUNS_TAIL_INDEX)
 	{
@@ -539,10 +572,12 @@ txn_runs_storage(ChunksErrorError *error)
 
 /*
  * txn_runs_frame reads the frame at a place of a file's bytes, checking its
- * xxh3, and answers its bytes and where the next starts.
+ * xxh3, and answers its bytes and where the next starts; a damaged frame's
+ * error names the frame's start.
  */
 static bool
-txn_runs_frame(const uint8 *bytes, size_t bytes_len, size_t at, StdBytes *result, size_t *next, HostError *error)
+txn_runs_frame(const ChunksErrorWhere *where, const uint8 *bytes, size_t bytes_len, size_t at, StdBytes *result,
+			   size_t *next, HostError *error)
 {
 	size_t		place = at;
 	uint64		read;
@@ -552,24 +587,24 @@ txn_runs_frame(const uint8 *bytes, size_t bytes_len, size_t at, StdBytes *result
 
 	if (!chunks_varint_read_varint(bytes, bytes_len, &place, &read, &failed))
 	{
-		*error = txn_runs_storage(&failed);
+		*error = txn_runs_relocated(where, bytes + at, txn_runs_storage(&failed));
 		return false;
 	}
 	if (read > SIZE_MAX)
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged_in(where, bytes + at, "a frame's length is too large");
 		return false;
 	}
 	len = (size_t) read;
 	if (len > SIZE_MAX - place || STD_ADD(usize, place + len, 8, 272, 51) > bytes_len)
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged_in(where, bytes + at, "a frame runs past the end of its bytes");
 		return false;
 	}
 	end = place + len;
 	if (XXH3_64bits(bytes + at, end - at) != std_u64_from_le_bytes(bytes + end))
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged_in(where, bytes + at, "a frame's xxh3 doesn't match");
 		return false;
 	}
 	result->ptr = bytes + place;
@@ -580,19 +615,20 @@ txn_runs_frame(const uint8 *bytes, size_t bytes_len, size_t at, StdBytes *result
 
 /* txn_runs_varint reads a varint at a place of a record, refusing one cut short. */
 static bool
-txn_runs_varint(StdBytes record, size_t *at, size_t *result, HostError *error)
+txn_runs_varint(const ChunksErrorWhere *where, StdBytes record, size_t *at, size_t *result, HostError *error)
 {
+	const uint8 *start = record.ptr + *at;
 	uint64		read;
 	ChunksErrorError failed;
 
 	if (!chunks_varint_read_varint(record.ptr, record.len, at, &read, &failed))
 	{
-		*error = txn_runs_storage(&failed);
+		*error = txn_runs_relocated(where, start, txn_runs_storage(&failed));
 		return false;
 	}
 	if (read > SIZE_MAX)
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged_in(where, start, "a varint is too large");
 		return false;
 	}
 	*result = (size_t) read;
@@ -601,11 +637,12 @@ txn_runs_varint(StdBytes record, size_t *at, size_t *result, HostError *error)
 
 /* txn_runs_part reads a part of a record of a length at a place, refusing one cut short. */
 static bool
-txn_runs_part(StdBytes record, size_t *at, size_t len, StdBytes *result, HostError *error)
+txn_runs_part(const ChunksErrorWhere *where, StdBytes record, size_t *at, size_t len, StdBytes *result,
+			  HostError *error)
 {
 	if (len > SIZE_MAX - *at || *at + len > record.len)
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged_in(where, record.ptr + *at, "a part runs past the end of its record");
 		return false;
 	}
 	result->ptr = record.ptr + *at;
@@ -647,8 +684,8 @@ txn_runs_body(const uint8 *bytes, size_t bytes_len, StdBytes *result)
  * its tail, which it answers.
  */
 static bool
-txn_runs_opened(const uint8 *bytes, size_t bytes_len, const TxnRunsNames *names, TxnRunsOpened *result,
-				HostError *error)
+txn_runs_opened(const ChunksErrorWhere *where, const uint8 *bytes, size_t bytes_len, const TxnRunsNames *names,
+				TxnRunsOpened *result, HostError *error)
 {
 	StdBytes	header;
 	const uint8 *tail;
@@ -657,23 +694,24 @@ txn_runs_opened(const uint8 *bytes, size_t bytes_len, const TxnRunsNames *names,
 
 	if (!txn_runs_body(bytes, bytes_len, &result->body))
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged_in(where, bytes, "the file doesn't start with a run's magic");
 		return false;
 	}
-	if (!txn_runs_frame(result->body.ptr, result->body.len, 0, &header, &result->at, error))
+	if (!txn_runs_frame(where, result->body.ptr, result->body.len, 0, &header, &result->at, error))
 		return false;
 	if (header.len < TXN_RUNS_HEADER)
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged_in(where, result->body.ptr, "the header is too short");
 		return false;
 	}
 	tail = header.ptr + TXN_RUNS_HEADER;
 	tail_len = header.len - TXN_RUNS_HEADER;
 	memset(&result->tail, 0, sizeof(result->tail));
-	if (names->kind == TXN_RUNS_KIND_FREE && tail_len == TXN_RUNS_TAIL)
+	if (names->kind == TXN_RUNS_KIND_FREE && tail_len == TXN_RUNS_COUNTER_TAIL)
 	{
 		result->tail.tag = TXN_RUNS_TAIL_COUNTER;
 		result->tail.counter = std_u64_from_le_bytes(tail);
+		result->tail.truncated = std_u64_from_le_bytes(tail + 8);
 	}
 	else if ((names->kind == TXN_RUNS_KIND_ENTRIES || names->kind == TXN_RUNS_KIND_SPILLED_ENTRIES) &&
 			 tail_len == TXN_RUNS_TAIL)
@@ -687,7 +725,7 @@ txn_runs_opened(const uint8 *bytes, size_t bytes_len, const TxnRunsNames *names,
 		result->tail.tag = TXN_RUNS_TAIL_NONE;
 	else
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged_in(where, result->body.ptr, "the header's tail isn't its kind's");
 		return false;
 	}
 	if (header.ptr[1] == 0)
@@ -696,12 +734,12 @@ txn_runs_opened(const uint8 *bytes, size_t bytes_len, const TxnRunsNames *names,
 		result->persistence = TXN_STATE_PERSISTENCE_UNLOGGED;
 	else
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged_in(where, result->body.ptr, "the header names no persistence");
 		return false;
 	}
 	if (!txn_runs_Kind_of(header.ptr[0], &named.kind))
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged_in(where, result->body.ptr, "the header names no kind");
 		return false;
 	}
 	named.persistence = result->persistence;
@@ -715,7 +753,7 @@ txn_runs_opened(const uint8 *bytes, size_t bytes_len, const TxnRunsNames *names,
 		asked.persistence = result->persistence;
 		if (!txn_runs_Names_PartialEq_eq(&named, &asked))
 		{
-			*error = txn_runs_corrupt();
+			*error = txn_runs_damaged_in(where, result->body.ptr, "the header names another run");
 			return false;
 		}
 	}
@@ -728,19 +766,25 @@ txn_runs_opened(const uint8 *bytes, size_t bytes_len, const TxnRunsNames *names,
  * before it or hash, the manifest entry's.
  */
 static bool
-txn_runs_trailed(StdBytes record, XXH3_state_t * hasher, uint64 read, uint64 hash, HostError *error)
+txn_runs_trailed(const ChunksErrorWhere *where, StdBytes record, XXH3_state_t * hasher, uint64 read, uint64 hash,
+				 HostError *error)
 {
 	uint64		sum;
 
 	if (record.len != TXN_RUNS_TRAILER)
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged_in(where, record.ptr, "the trailer is of another length");
 		return false;
 	}
 	sum = std_u64_from_le_bytes(record.ptr + 8);
-	if (std_u64_from_le_bytes(record.ptr) != read || XXH3_64bits_digest(hasher) != sum || hash != sum)
+	if (std_u64_from_le_bytes(record.ptr) != read)
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged_in(where, record.ptr, "the trailer's count isn't the records'");
+		return false;
+	}
+	if (XXH3_64bits_digest(hasher) != sum || hash != sum)
+	{
+		*error = txn_runs_damaged_in(where, record.ptr, "the trailer's xxh3 isn't the file's");
 		return false;
 	}
 	return true;
@@ -773,12 +817,16 @@ txn_runs_put_of(const TxnMemtableVersionOpRef *op, TxnMemtableVersionPutRef *res
 		case TXN_MEMTABLE_VERSION_OP_REF_UPDATE_ROW:
 			*result = op->u.update_row.f1;
 			return true;
+		case TXN_MEMTABLE_VERSION_OP_REF_TAKE_OUT:
 		default:
 			return false;
 	}
 }
 
-/* txn_runs_refused reports whether a run of a kind refuses a version decode read. */
+/*
+ * txn_runs_refused reports whether a run of a kind refuses a version decode
+ * read; a take-out belongs only in a rows run (PLAN's take-out versions).
+ */
 static bool
 txn_runs_refused(const TxnRunsNames *names, const TxnMemtableVersionRecord *version)
 {
@@ -794,6 +842,8 @@ txn_runs_refused(const TxnRunsNames *names, const TxnMemtableVersionRecord *vers
 	bool		heaped_false = has_heaped && put.heap_bytes == 0;
 	bool		command = shown.tag == TXN_MEMTABLE_VERSION_SHOWN_COMMAND;
 
+	if (op.tag == TXN_MEMTABLE_VERSION_OP_REF_TAKE_OUT)
+		return names->kind != TXN_RUNS_KIND_ROWS;
 	switch (names->kind)
 	{
 		case TXN_RUNS_KIND_ROWS:
@@ -882,15 +932,18 @@ txn_runs_bytes_eq(StdBytes a, StdBytes b)
 	return a.len == b.len && memcmp(a.ptr, b.ptr, a.len) == 0;
 }
 
-static bool txn_runs_spill_tail(StdBytes body, size_t *index_at, size_t *filter_at, HostError *error);
-static bool txn_runs_filtered(StdBytes body, size_t at, XXH3_state_t * hasher, uint64 *result, HostError *error);
-static bool txn_runs_tree(const uint8 *bytes, size_t len, uint64 place, XXH3_state_t * hasher, StdVec *result,
-						  HostError *error);
-static bool txn_runs_indexed(const StdVec *starts, StdVec *entries, HostError *error);
+static bool txn_runs_spill_tail(const ChunksErrorWhere *where, StdBytes body, size_t *index_at, size_t *filter_at,
+								HostError *error);
+static bool txn_runs_filtered(const ChunksErrorWhere *where, StdBytes body, size_t at, XXH3_state_t * hasher,
+							  uint64 *result, HostError *error);
+static bool txn_runs_tree(const ChunksErrorWhere *where, const uint8 *bytes, size_t len, uint64 place,
+						  XXH3_state_t * hasher, StdVec *result, HostError *error);
+static bool txn_runs_indexed(const ChunksErrorWhere *where, const StdVec *starts, StdVec *entries, HostError *error);
 
 /* txn_runs_decode_frame_0_t is decode's state across its pad: its keys, the spill's key starts, and a key's versions, while live. */
 typedef struct txn_runs_decode_frame_0_t
 {
+	const ChunksErrorWhere *where;
 	const uint8 *bytes;
 	size_t		bytes_len;
 	const TxnRunsNames *names;
@@ -950,7 +1003,7 @@ txn_runs_decode_versions(txn_runs_decode_frame_0_t *frame, StdBytes record, size
 {
 	size_t		count;
 
-	if (!txn_runs_varint(record, place, &count, frame->error))
+	if (!txn_runs_varint(frame->where, record, place, &count, frame->error))
 		return false;
 	for (size_t k = 0; k < count; k++)
 	{
@@ -958,13 +1011,17 @@ txn_runs_decode_versions(txn_runs_decode_frame_0_t *frame, StdBytes record, size
 		StdBytes	part;
 		TxnMemtableVersionRecord version;
 
-		if (!txn_runs_varint(record, place, &len, frame->error) ||
-			!txn_runs_part(record, place, len, &part, frame->error) ||
-			!txn_memtable_version_stored(part.ptr, part.len, &version, frame->error))
+		if (!txn_runs_varint(frame->where, record, place, &len, frame->error) ||
+			!txn_runs_part(frame->where, record, place, len, &part, frame->error))
 			return false;
+		if (!txn_memtable_version_stored(part.ptr, part.len, &version, frame->error))
+		{
+			*frame->error = txn_runs_relocated(frame->where, part.ptr, *frame->error);
+			return false;
+		}
 		if (txn_runs_refused(frame->names, &version))
 		{
-			*frame->error = txn_runs_corrupt();
+			*frame->error = txn_runs_damaged_in(frame->where, part.ptr, "a version its run's kind refuses");
 			return false;
 		}
 		if (!std_vec_try_reserve(&frame->versions, 1, sizeof(version), _Alignof(TxnMemtableVersionRecord)))
@@ -986,21 +1043,21 @@ txn_runs_decode_end(txn_runs_decode_frame_0_t *frame, StdBytes body, size_t inde
 	size_t		end;
 	uint64		bits;
 
-	if (!txn_runs_tree(body.ptr + index_at, filter_at - index_at, (uint64) index_at + sizeof(TXN_RUNS_MAGIC),
-					   &frame->hasher, &frame->entries, frame->error) ||
-		!txn_runs_indexed(&frame->starts, &frame->entries, frame->error))
+	if (!txn_runs_tree(frame->where, body.ptr + index_at, filter_at - index_at,
+					   (uint64) index_at + sizeof(TXN_RUNS_MAGIC), &frame->hasher, &frame->entries, frame->error) ||
+		!txn_runs_indexed(frame->where, &frame->starts, &frame->entries, frame->error))
 		return false;
-	if (!txn_runs_filtered(body, filter_at, &frame->hasher, &bits, frame->error) ||
-		!txn_runs_frame(body.ptr, body.len, STD_SUB(usize, body.len, TXN_RUNS_TRAILED, 402, 44),
+	if (!txn_runs_filtered(frame->where, body, filter_at, &frame->hasher, &bits, frame->error) ||
+		!txn_runs_frame(frame->where, body.ptr, body.len, STD_SUB(usize, body.len, TXN_RUNS_TRAILED, 402, 44),
 						&trailer, &end, frame->error))
 		return false;
 	if (trailer.len < TXN_RUNS_TRAILER)
 	{
-		*frame->error = txn_runs_corrupt();
+		*frame->error = txn_runs_damaged_in(frame->where, trailer.ptr, "the trailer is too short");
 		return false;
 	}
 	trailer.len = TXN_RUNS_TRAILER;
-	return txn_runs_trailed(trailer, &frame->hasher, read, frame->hash, frame->error);
+	return txn_runs_trailed(frame->where, trailer, &frame->hasher, read, frame->hash, frame->error);
 }
 
 /* txn_runs_decode_body_0 is decode's body. */
@@ -1017,14 +1074,14 @@ txn_runs_decode_body_0(void *frame_)
 	uint64		read = 0;
 	size_t		at;
 
-	if (!txn_runs_opened(frame->bytes, frame->bytes_len, frame->names, &opened, frame->error))
+	if (!txn_runs_opened(frame->where, frame->bytes, frame->bytes_len, frame->names, &opened, frame->error))
 		return;
-	if (opened.tail.tag == TXN_RUNS_TAIL_COUNTER)
+	if (opened.tail.tag == TXN_RUNS_TAIL_COUNTER && opened.tail.truncated == 0)
 	{
 		has_above = true;
 		std_u32_to_be_bytes((uint32) (opened.tail.counter >> 16), above);
 	}
-	if (spilled && !txn_runs_spill_tail(opened.body, &index_at, &filter_at, frame->error))
+	if (spilled && !txn_runs_spill_tail(frame->where, opened.body, &index_at, &filter_at, frame->error))
 		return;
 	XXH3_64bits_reset(&frame->hasher);
 	XXH3_64bits_update(&frame->hasher, opened.body.ptr, opened.at);
@@ -1056,11 +1113,11 @@ txn_runs_decode_body_0(void *frame_)
 			frame->ok = true;
 			break;
 		}
-		if (!txn_runs_frame(opened.body.ptr, opened.body.len, at, &record, &next, frame->error))
+		if (!txn_runs_frame(frame->where, opened.body.ptr, opened.body.len, at, &record, &next, frame->error))
 			break;
 		if (next == opened.body.len && !spilled)
 		{
-			if (!txn_runs_trailed(record, &frame->hasher, read, frame->hash, frame->error))
+			if (!txn_runs_trailed(frame->where, record, &frame->hasher, read, frame->hash, frame->error))
 				break;
 			*frame->result = frame->decoded;
 			frame->decoded_live = false;
@@ -1068,8 +1125,8 @@ txn_runs_decode_body_0(void *frame_)
 			break;
 		}
 		XXH3_64bits_update(&frame->hasher, opened.body.ptr + at, next - at);
-		if (!txn_runs_varint(record, &place, &len, frame->error) ||
-			!txn_runs_part(record, &place, len, &key, frame->error))
+		if (!txn_runs_varint(frame->where, record, &place, &len, frame->error) ||
+			!txn_runs_part(frame->where, record, &place, len, &key, frame->error))
 			break;
 		if (spilled && (last == NULL || !txn_runs_bytes_eq(last->key, key)))
 		{
@@ -1082,10 +1139,15 @@ txn_runs_decode_body_0(void *frame_)
 			}
 			std_vec_push_Checked(&frame->starts, &start, sizeof(start), _Alignof(txn_runs_Start_t));
 		}
-		if ((last != NULL && txn_runs_bytes_lt(key, last->key)) ||
-			(has_above && std_bytes_Ord_cmp(key.ptr, key.len, above, 4) == STD_ORDERING_GREATER))
+		if (last != NULL && txn_runs_bytes_lt(key, last->key))
 		{
-			*frame->error = txn_runs_corrupt();
+			*frame->error = txn_runs_damaged_in(frame->where, opened.body.ptr + at, "a key is out of order");
+			break;
+		}
+		if (has_above && std_bytes_Ord_cmp(key.ptr, key.len, above, 4) == STD_ORDERING_GREATER)
+		{
+			*frame->error = txn_runs_damaged_in(frame->where, opened.body.ptr + at,
+												"a key is past its free space run's counter");
 			break;
 		}
 		std_vec_new(&frame->versions, sizeof(TxnMemtableVersionRecord), _Alignof(TxnMemtableVersionRecord));
@@ -1094,7 +1156,7 @@ txn_runs_decode_body_0(void *frame_)
 			break;
 		if (place != record.len)
 		{
-			*frame->error = txn_runs_corrupt();
+			*frame->error = txn_runs_damaged_in(frame->where, record.ptr + place, "bytes follow a key's versions");
 			break;
 		}
 		read = STD_ADD(u64, read, (uint64) frame->versions.len, 477, 9);
@@ -1133,10 +1195,10 @@ txn_runs_decode_body_0(void *frame_)
  * borrow the bytes.
  */
 bool
-txn_runs_decode(const uint8 *bytes, size_t bytes_len, const TxnRunsNames *names, uint64 hash, TxnRunsDecoded *result,
-				HostError *error)
+txn_runs_decode(const ChunksErrorWhere *where, const uint8 *bytes, size_t bytes_len, const TxnRunsNames *names,
+				uint64 hash, TxnRunsDecoded *result, HostError *error)
 {
-	txn_runs_decode_frame_0_t frame = {.bytes = bytes, .bytes_len = bytes_len, .names = names, .hash = hash,
+	txn_runs_decode_frame_0_t frame = {.where = where, .bytes = bytes, .bytes_len = bytes_len, .names = names, .hash = hash,
 	.result = result, .error = error};
 
 	std_landing(&frame, txn_runs_decode_body_0, txn_runs_decode_pad_0);
@@ -1162,7 +1224,7 @@ txn_runs_place(StdBytes trailer, size_t from, size_t *result)
  * answers where its index and its filter start in the body.
  */
 static bool
-txn_runs_spill_tail(StdBytes body, size_t *index_at, size_t *filter_at, HostError *error)
+txn_runs_spill_tail(const ChunksErrorWhere *where, StdBytes body, size_t *index_at, size_t *filter_at, HostError *error)
 {
 	size_t		at;
 	StdBytes	trailer;
@@ -1170,17 +1232,17 @@ txn_runs_spill_tail(StdBytes body, size_t *index_at, size_t *filter_at, HostErro
 
 	if (body.len < TXN_RUNS_TRAILED)
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged_in(where, body.ptr + body.len, "the file ends before a spill's trailer");
 		return false;
 	}
 	at = body.len - TXN_RUNS_TRAILED;
-	if (!txn_runs_frame(body.ptr, body.len, at, &trailer, &end, error))
+	if (!txn_runs_frame(where, body.ptr, body.len, at, &trailer, &end, error))
 		return false;
 	if (end != body.len || trailer.len != TXN_RUNS_TRAILER + TXN_RUNS_INDEXED ||
 		!txn_runs_place(trailer, TXN_RUNS_TRAILER, index_at) || !txn_runs_place(trailer, TXN_RUNS_TRAILER + 8, filter_at) ||
 		!(*index_at < *filter_at && *filter_at <= at))
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged_in(where, body.ptr + at, "the trailer's index and filter don't fit the file");
 		return false;
 	}
 	return true;
@@ -1193,7 +1255,8 @@ txn_runs_spill_tail(StdBytes body, size_t *index_at, size_t *filter_at, HostErro
  * words, past FILTER_WORDS, or short of them before the last.
  */
 static bool
-txn_runs_filtered(StdBytes body, size_t at, XXH3_state_t * hasher, uint64 *result, HostError *error)
+txn_runs_filtered(const ChunksErrorWhere *where, StdBytes body, size_t at, XXH3_state_t * hasher, uint64 *result,
+				  HostError *error)
 {
 	size_t		end = STD_SUB(usize, body.len, TXN_RUNS_TRAILED, 519, 40);
 	size_t		words = 0;
@@ -1204,11 +1267,11 @@ txn_runs_filtered(StdBytes body, size_t at, XXH3_state_t * hasher, uint64 *resul
 		StdBytes	page;
 		size_t		next;
 
-		if (!txn_runs_frame(body.ptr, body.len, at, &page, &next, error))
+		if (!txn_runs_frame(where, body.ptr, body.len, at, &page, &next, error))
 			return false;
 		if (short_page || page.len == 0 || page.len % 8 != 0 || page.len > TXN_RUNS_FILTER_WORDS * 8)
 		{
-			*error = txn_runs_corrupt();
+			*error = txn_runs_damaged_in(where, body.ptr + at, "a filter page is of another length");
 			return false;
 		}
 		short_page = page.len < TXN_RUNS_FILTER_WORDS * 8;
@@ -1218,7 +1281,7 @@ txn_runs_filtered(StdBytes body, size_t at, XXH3_state_t * hasher, uint64 *resul
 	}
 	if (at != end)
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged_in(where, body.ptr + at, "the filter doesn't end at the trailer");
 		return false;
 	}
 	*result = STD_MUL(u64, (uint64) words, 64, 531, 20);
@@ -1231,7 +1294,8 @@ txn_runs_filtered(StdBytes body, size_t at, XXH3_state_t * hasher, uint64 *resul
  * and filtered refuse.
  */
 bool
-txn_runs_spill_bits(const uint8 *bytes, size_t bytes_len, uint64 *result, HostError *error)
+txn_runs_spill_bits(const ChunksErrorWhere *where, const uint8 *bytes, size_t bytes_len, uint64 *result,
+					HostError *error)
 {
 	StdBytes	body;
 	size_t		index_at;
@@ -1240,12 +1304,12 @@ txn_runs_spill_bits(const uint8 *bytes, size_t bytes_len, uint64 *result, HostEr
 
 	if (!txn_runs_body(bytes, bytes_len, &body))
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged_in(where, bytes, "the file doesn't start with a run's magic");
 		return false;
 	}
 	XXH3_64bits_reset(&hasher);
-	return txn_runs_spill_tail(body, &index_at, &filter_at, error) &&
-		txn_runs_filtered(body, filter_at, &hasher, result, error);
+	return txn_runs_spill_tail(where, body, &index_at, &filter_at, error) &&
+		txn_runs_filtered(where, body, filter_at, &hasher, result, error);
 }
 
 /* txn_runs_filter_frame returns the length of the frame of a page of a spill's filter of a count of words. */
@@ -1280,8 +1344,8 @@ txn_runs_File_read(HostIoIo *io, const HostFile *file, uint64 at, size_t len, St
  * past the filter's or whose frame doesn't read whole.
  */
 bool
-txn_runs_spill_filter(HostIoIo *io, const HostFile *file, uint64 len, uint64 bits, uint64 page, StdVec *result,
-					  HostError *error)
+txn_runs_spill_filter(HostIoIo *io, const HostFile *file, const StdPathBuf *path, uint64 len, uint64 bits,
+					  uint64 page, StdVec *result, HostError *error)
 {
 	size_t		words = (size_t) (bits / 64);
 	size_t		full = words / TXN_RUNS_FILTER_WORDS;
@@ -1298,19 +1362,20 @@ txn_runs_spill_filter(HostIoIo *io, const HostFile *file, uint64 len, uint64 bit
 	StdVec		bytes;
 	StdBytes	read;
 	size_t		end;
+	ChunksErrorWhere where;
 	bool		ok;
 
-	if (len < trailed || page > SIZE_MAX)
+	if (len < trailed)
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged(path->bytes.ptr, path->bytes.len, len, "the file ends before its filter");
 		return false;
 	}
 	filter_at = len - trailed;
 	at_page = (size_t) page;
 	count = at_page < full ? TXN_RUNS_FILTER_WORDS : last;
-	if (at_page > full || count == 0)
+	if (page > full || count == 0)
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged(path->bytes.ptr, path->bytes.len, filter_at, "the filter has no such page");
 		return false;
 	}
 	at = STD_ADD(u64, filter_at,
@@ -1319,10 +1384,11 @@ txn_runs_spill_filter(HostIoIo *io, const HostFile *file, uint64 len, uint64 bit
 				 567, 14);
 	if (!txn_runs_File_read(io, file, at, txn_runs_filter_frame(count), &bytes, error))
 		return false;
-	ok = txn_runs_frame(bytes.ptr, bytes.len, 0, &read, &end, error);
+	where = chunks_error_Where_file(path->bytes.ptr, path->bytes.len, bytes.ptr, at);
+	ok = txn_runs_frame(&where, bytes.ptr, bytes.len, 0, &read, &end, error);
 	if (ok && !(read.len == STD_MUL(usize, count, 8, 570, 25) && end == bytes.len))
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged_in(&where, bytes.ptr, "a filter page is of another length");
 		ok = false;
 	}
 	if (!ok)
@@ -1338,11 +1404,11 @@ txn_runs_spill_filter(HostIoIo *io, const HostFile *file, uint64 len, uint64 bit
 
 /* txn_runs_trailer_word returns a word of a spill's trailer at an offset, refusing a trailer too short to hold it. */
 static bool
-txn_runs_trailer_word(StdBytes trailer, size_t from, uint64 *result, HostError *error)
+txn_runs_trailer_word(const ChunksErrorWhere *where, StdBytes trailer, size_t from, uint64 *result, HostError *error)
 {
 	if (trailer.len < from + 8)
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged_in(where, trailer.ptr, "the trailer is too short");
 		return false;
 	}
 	*result = std_u64_from_le_bytes(trailer.ptr + from);
@@ -1351,55 +1417,66 @@ txn_runs_trailer_word(StdBytes trailer, size_t from, uint64 *result, HostError *
 
 /* txn_runs_spill_hash returns the xxh3 a spill's trailer holds, refusing as data corruption a file whose last frame isn't a spill's trailer. */
 bool
-txn_runs_spill_hash(const uint8 *bytes, size_t bytes_len, uint64 *result, HostError *error)
+txn_runs_spill_hash(const ChunksErrorWhere *where, const uint8 *bytes, size_t bytes_len, uint64 *result,
+					HostError *error)
 {
 	StdBytes	body;
 	StdBytes	trailer;
 	size_t		end;
 
-	if (!txn_runs_body(bytes, bytes_len, &body) || body.len < TXN_RUNS_TRAILED)
+	if (!txn_runs_body(bytes, bytes_len, &body))
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged_in(where, bytes, "the file doesn't start with a run's magic");
 		return false;
 	}
-	return txn_runs_frame(body.ptr, body.len, body.len - TXN_RUNS_TRAILED, &trailer, &end, error) &&
-		txn_runs_trailer_word(trailer, 8, result, error);
+	if (body.len < TXN_RUNS_TRAILED)
+	{
+		*error = txn_runs_damaged_in(where, bytes + bytes_len, "the file ends before a spill's trailer");
+		return false;
+	}
+	return txn_runs_frame(where, body.ptr, body.len, body.len - TXN_RUNS_TRAILED, &trailer, &end, error) &&
+		txn_runs_trailer_word(where, trailer, 8, result, error);
 }
 
 /* txn_runs_spill_trailer reads a spill's trailer from the end of its file of a length, answering one of its words at an offset. */
 static bool
-txn_runs_spill_trailer(HostIoIo *io, const HostFile *file, uint64 len, size_t from, uint64 *result, HostError *error)
+txn_runs_spill_trailer(HostIoIo *io, const HostFile *file, const StdPathBuf *path, uint64 len, size_t from,
+					   uint64 *result, HostError *error)
 {
 	StdVec		bytes;
 	StdBytes	trailer;
 	size_t		end;
+	ChunksErrorWhere where;
 	bool		ok;
 
 	if (len < TXN_RUNS_TRAILED)
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged(path->bytes.ptr, path->bytes.len, len, "the file ends before a spill's trailer");
 		return false;
 	}
 	if (!txn_runs_File_read(io, file, len - TXN_RUNS_TRAILED, TXN_RUNS_TRAILED, &bytes, error))
 		return false;
-	ok = txn_runs_frame(bytes.ptr, bytes.len, 0, &trailer, &end, error) &&
-		txn_runs_trailer_word(trailer, from, result, error);
+	where = chunks_error_Where_file(path->bytes.ptr, path->bytes.len, bytes.ptr, len - TXN_RUNS_TRAILED);
+	ok = txn_runs_frame(&where, bytes.ptr, bytes.len, 0, &trailer, &end, error) &&
+		txn_runs_trailer_word(&where, trailer, from, result, error);
 	std_vec_free_Checked(&bytes, 1, 1);
 	return ok;
 }
 
 /* txn_runs_spill_tail_hash returns the xxh3 a spill's trailer holds, read from the end of its file of a length. */
 bool
-txn_runs_spill_tail_hash(HostIoIo *io, const HostFile *file, uint64 len, uint64 *result, HostError *error)
+txn_runs_spill_tail_hash(HostIoIo *io, const HostFile *file, const StdPathBuf *path, uint64 len, uint64 *result,
+						 HostError *error)
 {
-	return txn_runs_spill_trailer(io, file, len, 8, result, error);
+	return txn_runs_spill_trailer(io, file, path, len, 8, result, error);
 }
 
 /* txn_runs_spill_tail_count returns the count of versions a spill's trailer holds, read from the end of its file of a length. */
 bool
-txn_runs_spill_tail_count(HostIoIo *io, const HostFile *file, uint64 len, uint64 *result, HostError *error)
+txn_runs_spill_tail_count(HostIoIo *io, const HostFile *file, const StdPathBuf *path, uint64 len, uint64 *result,
+						  HostError *error)
 {
-	return txn_runs_spill_trailer(io, file, len, 0, result, error);
+	return txn_runs_spill_trailer(io, file, path, len, 0, result, error);
 }
 
 /*
@@ -1408,22 +1485,25 @@ txn_runs_spill_tail_count(HostIoIo *io, const HostFile *file, uint64 len, uint64
  * eight-byte one, refusing a record cut short.
  */
 static bool
-txn_runs_page_entry(StdBytes record, size_t *at, bool leaf, txn_TupleRefSliceU8U64_t *result, HostError *error)
+txn_runs_page_entry(const ChunksErrorWhere *where, StdBytes record, size_t *at, bool leaf,
+					txn_TupleRefSliceU8U64_t *result, HostError *error)
 {
 	size_t		len;
 	StdBytes	place;
 	ChunksErrorError failed;
 
-	if (!txn_runs_varint(record, at, &len, error) || !txn_runs_part(record, at, len, &result->f0, error))
+	if (!txn_runs_varint(where, record, at, &len, error) || !txn_runs_part(where, record, at, len, &result->f0, error))
 		return false;
 	if (leaf)
 	{
+		const uint8 *start = record.ptr + *at;
+
 		if (chunks_varint_read_varint(record.ptr, record.len, at, &result->f1, &failed))
 			return true;
-		*error = txn_runs_storage(&failed);
+		*error = txn_runs_relocated(where, start, txn_runs_storage(&failed));
 		return false;
 	}
-	if (!txn_runs_part(record, at, 8, &place, error))
+	if (!txn_runs_part(where, record, at, 8, &place, error))
 		return false;
 	result->f1 = std_u64_from_le_bytes(place.ptr);
 	return true;
@@ -1441,8 +1521,8 @@ txn_runs_page_entry(StdBytes record, size_t *at, bool leaf, txn_TupleRefSliceU8U
  * the last's at the index.
  */
 static bool
-txn_runs_tree(const uint8 *bytes, size_t len, uint64 place, XXH3_state_t * hasher, StdVec *result,
-			  HostError *error)
+txn_runs_tree(const ChunksErrorWhere *where, const uint8 *bytes, size_t len, uint64 place, XXH3_state_t * hasher,
+			  StdVec *result, HostError *error)
 {
 	size_t		at = 0;
 	size_t		level = 0;
@@ -1460,10 +1540,12 @@ txn_runs_tree(const uint8 *bytes, size_t len, uint64 place, XXH3_state_t * hashe
 		size_t		page_level;
 		size_t		count;
 		uint64		leaf_end = 0;
+		const uint8 *leaf_end_at;
 		ChunksErrorError failed;
 
-		if (!txn_runs_frame(bytes, len, at, &record, &next, error) ||
-			!txn_runs_varint(record, &cursor, &page_level, error) || !txn_runs_varint(record, &cursor, &count, error))
+		if (!txn_runs_frame(where, bytes, len, at, &record, &next, error) ||
+			!txn_runs_varint(where, record, &cursor, &page_level, error) ||
+			!txn_runs_varint(where, record, &cursor, &count, error))
 			return false;
 		if (hasher != NULL)
 			XXH3_64bits_update(hasher, bytes + at, next - at);
@@ -1471,7 +1553,7 @@ txn_runs_tree(const uint8 *bytes, size_t len, uint64 place, XXH3_state_t * hashe
 		{
 			if (level == 0 || page_level != level - 1 || named != from - parent)
 			{
-				*error = txn_runs_corrupt();
+				*error = txn_runs_damaged_in(where, bytes + at, "an index page's level doesn't follow the page before");
 				return false;
 			}
 			parent = from;
@@ -1482,12 +1564,13 @@ txn_runs_tree(const uint8 *bytes, size_t len, uint64 place, XXH3_state_t * hashe
 						STD_VEC_AT(result, txn_TupleRefSliceU8U64_t, parent + named).f1 != place + at)) ||
 			(at == 0 && count == 0 && page_level != 0))
 		{
-			*error = txn_runs_corrupt();
+			*error = txn_runs_damaged_in(where, bytes + at, "an index page isn't the one its level above names");
 			return false;
 		}
+		leaf_end_at = record.ptr + cursor;
 		if (page_level == 0 && !chunks_varint_read_varint(record.ptr, record.len, &cursor, &leaf_end, &failed))
 		{
-			*error = txn_runs_storage(&failed);
+			*error = txn_runs_relocated(where, leaf_end_at, txn_runs_storage(&failed));
 			return false;
 		}
 		for (size_t k = 0; k < count; k++)
@@ -1495,8 +1578,9 @@ txn_runs_tree(const uint8 *bytes, size_t len, uint64 place, XXH3_state_t * hashe
 			txn_TupleRefSliceU8U64_t entry;
 			const txn_TupleRefSliceU8U64_t *last = page_level == 0 && result->len > from ?
 				&STD_VEC_AT(result, txn_TupleRefSliceU8U64_t, result->len - 1) : NULL;
+			const uint8 *entry_at = record.ptr + cursor;
 
-			if (!txn_runs_page_entry(record, &cursor, page_level == 0, &entry, error))
+			if (!txn_runs_page_entry(where, record, &cursor, page_level == 0, &entry, error))
 				return false;
 			if ((k == 0 && at > 0 &&
 				 !txn_runs_bytes_eq(STD_VEC_AT(result, txn_TupleRefSliceU8U64_t, parent + named).f0, entry.f0)) ||
@@ -1504,7 +1588,7 @@ txn_runs_tree(const uint8 *bytes, size_t len, uint64 place, XXH3_state_t * hashe
 				 ((k == 0 && has_end && entry.f1 != end) || entry.f1 >= leaf_end ||
 				  (last != NULL && !(txn_runs_bytes_lt(last->f0, entry.f0) && last->f1 < entry.f1)))))
 			{
-				*error = txn_runs_corrupt();
+				*error = txn_runs_damaged_in(where, entry_at, "an index entry is out of order");
 				return false;
 			}
 			if (!std_vec_try_reserve(result, 1, sizeof(entry), _Alignof(txn_TupleRefSliceU8U64_t)))
@@ -1516,7 +1600,7 @@ txn_runs_tree(const uint8 *bytes, size_t len, uint64 place, XXH3_state_t * hashe
 		}
 		if (cursor != record.len)
 		{
-			*error = txn_runs_corrupt();
+			*error = txn_runs_damaged_in(where, record.ptr + cursor, "bytes follow an index page's entries");
 			return false;
 		}
 		if (page_level == 0)
@@ -1531,7 +1615,7 @@ txn_runs_tree(const uint8 *bytes, size_t len, uint64 place, XXH3_state_t * hashe
 	}
 	if (level != 0 || named != from - parent || !has_end || end != place)
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged_in(where, bytes, "the index's pages don't make one tree");
 		return false;
 	}
 	memmove(result->ptr, &STD_VEC_AT(result, txn_TupleRefSliceU8U64_t, from),
@@ -1548,11 +1632,18 @@ txn_runs_tree(const uint8 *bytes, size_t len, uint64 place, XXH3_state_t * hashe
  * a key; it empties the scratch Vec.
  */
 static bool
-txn_runs_indexed(const StdVec *starts, StdVec *entries, HostError *error)
+txn_runs_indexed(const ChunksErrorWhere *where, const StdVec *starts, StdVec *entries, HostError *error)
 {
-	if ((entries->len == 0) != (starts->len == 0))
+	if (entries->len == 0 && starts->len != 0)
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged_in(where, STD_VEC_AT(starts, txn_runs_Start_t, 0).f1.ptr,
+									 "the index names none of the spill's keys");
+		return false;
+	}
+	if (entries->len != 0 && starts->len == 0)
+	{
+		*error = txn_runs_damaged_in(where, STD_VEC_AT(entries, txn_TupleRefSliceU8U64_t, 0).f0.ptr,
+									 "the index names keys of a spill with none");
 		return false;
 	}
 	for (size_t k = 0; k < entries->len; k++)
@@ -1564,7 +1655,7 @@ txn_runs_indexed(const StdVec *starts, StdVec *entries, HostError *error)
 
 		if (entry->f1 > SIZE_MAX)
 		{
-			*error = txn_runs_corrupt();
+			*error = txn_runs_damaged_in(where, entry->f0.ptr, "an index entry names a place past the file");
 			return false;
 		}
 		while (low < high)
@@ -1584,7 +1675,7 @@ txn_runs_indexed(const StdVec *starts, StdVec *entries, HostError *error)
 		}
 		if (!found)
 		{
-			*error = txn_runs_corrupt();
+			*error = txn_runs_damaged_in(where, entry->f0.ptr, "an index entry names no key's first frame");
 			return false;
 		}
 	}
@@ -1613,6 +1704,8 @@ typedef struct txn_runs_read_frame_0_t
 {
 	HostIoIo   *io;
 	const HostFile *file;
+	const StdPathBuf *path;
+	const ChunksErrorWhere *where;
 	const TxnRunsNames *names;
 	uint64		index_at;
 	uint64		filter_at;
@@ -1671,28 +1764,31 @@ txn_runs_read_pad_0(void *frame_)
  * row 487).
  */
 bool
-txn_runs_spill_places(HostIoIo *io, const HostFile *file, uint64 len, uint64 *index_at, uint64 *filter_at,
-					  HostError *error)
+txn_runs_spill_places(HostIoIo *io, const HostFile *file, const StdPathBuf *path, uint64 len, uint64 *index_at,
+					  uint64 *filter_at, HostError *error)
 {
 	StdVec		bytes;
 	StdBytes	trailer;
 	size_t		end;
+	ChunksErrorWhere where;
 	bool		ok;
 
 	if (len < TXN_RUNS_TRAILED || len - TXN_RUNS_TRAILED < sizeof(TXN_RUNS_MAGIC))
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged(path->bytes.ptr, path->bytes.len, len, "the file ends before a spill's trailer");
 		return false;
 	}
 	if (!txn_runs_File_read(io, file, len - TXN_RUNS_TRAILED, TXN_RUNS_TRAILED, &bytes, error))
 		return false;
-	ok = txn_runs_frame(bytes.ptr, bytes.len, 0, &trailer, &end, error) &&
-		txn_runs_trailer_word(trailer, TXN_RUNS_TRAILER, index_at, error) &&
-		txn_runs_trailer_word(trailer, TXN_RUNS_TRAILER + 8, filter_at, error);
+	where = chunks_error_Where_file(path->bytes.ptr, path->bytes.len, bytes.ptr, len - TXN_RUNS_TRAILED);
+	ok = txn_runs_frame(&where, bytes.ptr, bytes.len, 0, &trailer, &end, error) &&
+		txn_runs_trailer_word(&where, trailer, TXN_RUNS_TRAILER, index_at, error) &&
+		txn_runs_trailer_word(&where, trailer, TXN_RUNS_TRAILER + 8, filter_at, error);
 	std_vec_free_Checked(&bytes, 1, 1);
 	if (ok && (*filter_at <= *index_at || *filter_at - *index_at > SIZE_MAX))
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged(path->bytes.ptr, path->bytes.len, len - TXN_RUNS_TRAILED,
+								  "the trailer's index and filter don't fit the file");
 		ok = false;
 	}
 	return ok;
@@ -1703,6 +1799,7 @@ static void
 txn_runs_spill_index_body_0(void *frame_)
 {
 	txn_runs_read_frame_0_t *frame = frame_;
+	ChunksErrorWhere where;
 
 	if (!txn_runs_File_read(frame->io, frame->file, frame->index_at, (size_t) (frame->filter_at - frame->index_at),
 							&frame->bytes, frame->error))
@@ -1710,7 +1807,9 @@ txn_runs_spill_index_body_0(void *frame_)
 	frame->bytes_live = true;
 	std_vec_new(&frame->entries, sizeof(txn_TupleRefSliceU8U64_t), _Alignof(txn_TupleRefSliceU8U64_t));
 	frame->entries_live = true;
-	if (!txn_runs_tree(frame->bytes.ptr, frame->bytes.len, frame->index_at, NULL, &frame->entries, frame->error))
+	where = chunks_error_Where_file(frame->path->bytes.ptr, frame->path->bytes.len, frame->bytes.ptr, frame->index_at);
+	if (!txn_runs_tree(&where, frame->bytes.ptr, frame->bytes.len, frame->index_at, NULL, &frame->entries,
+					   frame->error))
 	{
 		txn_runs_read_pad_0(frame);
 		return;
@@ -1744,11 +1843,11 @@ txn_runs_spill_index_body_0(void *frame_)
  * refuses.
  */
 bool
-txn_runs_spill_index(HostIoIo *io, const HostFile *file, uint64 index_at, uint64 filter_at, StdVec *result,
-					 HostError *error)
+txn_runs_spill_index(HostIoIo *io, const HostFile *file, const StdPathBuf *path, uint64 index_at, uint64 filter_at,
+					 StdVec *result, HostError *error)
 {
-	txn_runs_read_frame_0_t frame = {.io = io, .file = file, .index_at = index_at, .filter_at = filter_at,
-	.result = result, .error = error};
+	txn_runs_read_frame_0_t frame = {.io = io, .file = file, .path = path, .index_at = index_at,
+	.filter_at = filter_at, .result = result, .error = error};
 
 #ifdef USE_INJECTION_POINTS
 	txn_runs_indexes_read++;
@@ -1764,7 +1863,10 @@ uint64		txn_runs_versions_checked;
 /* txn_runs_names_built is how many spill files' names the process has built, which tests count. */
 uint64		txn_runs_names_built;
 
-/* txn_runs_strides_walked is how many spills' chunks the process has walked whole, which tests count. */
+/* txn_runs_directories_built is how many paths of spills' directories the process has built, which tests count (bugs row 513). */
+uint64		txn_runs_directories_built;
+
+/* txn_runs_strides_walked is how many spills' chunks the process has read and walked, which tests count. */
 uint64		txn_runs_strides_walked;
 
 /* txn_runs_indexes_read is how many spill files' indexes the process has read, which tests count (bugs row 487). */
@@ -1808,13 +1910,13 @@ txn_runs_spill_chunk_record(txn_runs_read_frame_0_t *frame, StdBytes record)
 	StdBytes	key;
 	txn_TupleVecU8VecVecU8_t *last;
 
-	if (!txn_runs_varint(record, &cursor, &len, frame->error) ||
-		!txn_runs_part(record, &cursor, len, &key, frame->error) ||
-		!txn_runs_varint(record, &cursor, &count, frame->error))
+	if (!txn_runs_varint(frame->where, record, &cursor, &len, frame->error) ||
+		!txn_runs_part(frame->where, record, &cursor, len, &key, frame->error) ||
+		!txn_runs_varint(frame->where, record, &cursor, &count, frame->error))
 		return false;
 	if (frame->names->kind == TXN_RUNS_KIND_SPILLED_TUPLES && (count != 1 || key.len != 8))
 	{
-		*frame->error = txn_runs_corrupt();
+		*frame->error = txn_runs_damaged_in(frame->where, record.ptr, "a record isn't one tuple id's");
 		return false;
 	}
 	std_vec_new(&frame->versions, sizeof(StdVec), _Alignof(StdVec));
@@ -1825,13 +1927,17 @@ txn_runs_spill_chunk_record(txn_runs_read_frame_0_t *frame, StdBytes record)
 		bool		refused;
 		StdVec		copy;
 
-		if (!txn_runs_varint(record, &cursor, &len, frame->error) ||
-			!txn_runs_part(record, &cursor, len, &value, frame->error) ||
-			!txn_runs_chunk_refused(frame->names, value, &refused, frame->error))
+		if (!txn_runs_varint(frame->where, record, &cursor, &len, frame->error) ||
+			!txn_runs_part(frame->where, record, &cursor, len, &value, frame->error))
 			return false;
+		if (!txn_runs_chunk_refused(frame->names, value, &refused, frame->error))
+		{
+			*frame->error = txn_runs_relocated(frame->where, value.ptr, *frame->error);
+			return false;
+		}
 		if (refused)
 		{
-			*frame->error = txn_runs_corrupt();
+			*frame->error = txn_runs_damaged_in(frame->where, value.ptr, "a version its spill refuses");
 			return false;
 		}
 		if (!std_vec_try_reserve(&frame->versions, 1, sizeof(StdVec), _Alignof(StdVec)))
@@ -1845,7 +1951,7 @@ txn_runs_spill_chunk_record(txn_runs_read_frame_0_t *frame, StdBytes record)
 	}
 	if (cursor != record.len)
 	{
-		*frame->error = txn_runs_corrupt();
+		*frame->error = txn_runs_damaged_in(frame->where, record.ptr + cursor, "bytes follow a key's versions");
 		return false;
 	}
 	last = keys->len > 0 ? &STD_VEC_AT(keys, txn_TupleVecU8VecVecU8_t, keys->len - 1) : NULL;
@@ -1859,7 +1965,7 @@ txn_runs_spill_chunk_record(txn_runs_read_frame_0_t *frame, StdBytes record)
 	}
 	if (last != NULL && std_bytes_Ord_cmp(last->f0.ptr, last->f0.len, key.ptr, key.len) == STD_ORDERING_GREATER)
 	{
-		*frame->error = txn_runs_corrupt();
+		*frame->error = txn_runs_damaged_in(frame->where, record.ptr, "a key is out of order");
 		return false;
 	}
 	if (!std_vec_try_reserve(keys, 1, sizeof(txn_TupleVecU8VecVecU8_t), _Alignof(txn_TupleVecU8VecVecU8_t)))
@@ -1895,7 +2001,7 @@ txn_runs_spill_records(txn_runs_read_frame_0_t *frame)
 		StdBytes	record;
 		size_t		next;
 
-		if (!txn_runs_frame(frame->bytes.ptr, frame->bytes.len, place, &record, &next, frame->error) ||
+		if (!txn_runs_frame(frame->where, frame->bytes.ptr, frame->bytes.len, place, &record, &next, frame->error) ||
 			!txn_runs_spill_chunk_record(frame, record))
 			return false;
 		place = next;
@@ -1909,81 +2015,133 @@ txn_runs_spill_records(txn_runs_read_frame_0_t *frame)
  * (bugs row 479), and answers its key.
  */
 static bool
-txn_runs_spill_lengths(const TxnRunsNames *names, StdBytes record, StdBytes *key, HostError *error)
+txn_runs_spill_lengths(const ChunksErrorWhere *where, const TxnRunsNames *names, StdBytes record, StdBytes *key,
+					   HostError *error)
 {
 	size_t		cursor = 0;
 	size_t		len;
 	size_t		count;
 
-	if (!txn_runs_varint(record, &cursor, &len, error) || !txn_runs_part(record, &cursor, len, key, error) ||
-		!txn_runs_varint(record, &cursor, &count, error))
+	if (!txn_runs_varint(where, record, &cursor, &len, error) || !txn_runs_part(where, record, &cursor, len, key, error) ||
+		!txn_runs_varint(where, record, &cursor, &count, error))
 		return false;
 	if (names->kind == TXN_RUNS_KIND_SPILLED_TUPLES && (count != 1 || key->len != 8))
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged_in(where, record.ptr, "a record isn't one tuple id's");
 		return false;
 	}
 	for (size_t k = 0; k < count; k++)
 	{
 		StdBytes	value;
 
-		if (!txn_runs_varint(record, &cursor, &len, error) || !txn_runs_part(record, &cursor, len, &value, error))
+		if (!txn_runs_varint(where, record, &cursor, &len, error) ||
+			!txn_runs_part(where, record, &cursor, len, &value, error))
 			return false;
 	}
 	if (cursor != record.len)
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged_in(where, record.ptr + cursor, "bytes follow a key's versions");
 		return false;
 	}
 	return true;
 }
 
 /*
- * txn_runs_spill_spans_of walks a chunk's key frames once, each frame's xxh3,
- * each record's lengths, and the keys' order checked, and answers each key's
- * span in the chunk's bytes, decoding no version (bugs row 479, as
- * Doltgrust's SpillRun::read_block walks a block).
+ * txn_runs_spill_walk walks a chunk's key frames from a place, each frame's
+ * xxh3, each record's lengths, and the keys' order checked, decoding no
+ * version, adding each key's span in the chunk's bytes to spans, a frame that
+ * goes on the last span's key joining it; it stops at the chunk's end or,
+ * given a key, at the first frame past it, checked but not added, and answers
+ * where it stopped, so a later walk goes on from there (bugs rows 479, 527,
+ * and 542). The frames further on are checked by the reads that reach them,
+ * as I12 has damage fail only the reads it touches, where Doltgrust's
+ * SpillRun::read_block walks a whole block.
  */
 static bool
-txn_runs_spill_spans_of(const TxnRunsNames *names, const uint8 *bytes, size_t bytes_len, StdVec *result,
-						HostError *error)
+txn_runs_spill_walk(const ChunksErrorWhere *where, const TxnRunsNames *names, const uint8 *bytes, size_t bytes_len,
+					size_t from, bool has_key, const uint8 *key, size_t key_len, StdVec *spans, size_t *to,
+					HostError *error)
 {
-	size_t		place = 0;
+	size_t		place = from;
 
-	std_vec_new(result, sizeof(TxnRunsSpan), _Alignof(TxnRunsSpan));
 	while (place < bytes_len)
 	{
 		StdBytes	record;
-		StdBytes	key;
+		StdBytes	frame_key;
 		size_t		next;
-		TxnRunsSpan *last = result->len > 0 ? &STD_VEC_AT(result, TxnRunsSpan, result->len - 1) : NULL;
+		TxnRunsSpan *last = spans->len > 0 ? &STD_VEC_AT(spans, TxnRunsSpan, spans->len - 1) : NULL;
 		StdOrdering order = STD_ORDERING_LESS;
 
-		if (!txn_runs_frame(bytes, bytes_len, place, &record, &next, error) ||
-			!txn_runs_spill_lengths(names, record, &key, error))
-		{
-			std_vec_free_Checked(result, sizeof(TxnRunsSpan), _Alignof(TxnRunsSpan));
+		if (!txn_runs_frame(where, bytes, bytes_len, place, &record, &next, error) ||
+			!txn_runs_spill_lengths(where, names, record, &frame_key, error))
 			return false;
-		}
 		if (last != NULL)
-			order = std_bytes_Ord_cmp(bytes + last->key_at, last->key_len, key.ptr, key.len);
+			order = std_bytes_Ord_cmp(bytes + last->key_at, last->key_len, frame_key.ptr, frame_key.len);
 		if (order == STD_ORDERING_GREATER)
 		{
-			std_vec_free_Checked(result, sizeof(TxnRunsSpan), _Alignof(TxnRunsSpan));
-			*error = txn_runs_corrupt();
+			*error = txn_runs_damaged_in(where, bytes + place, "a key is out of order");
 			return false;
 		}
 		if (order == STD_ORDERING_EQUAL)
 			last->to = next;
 		else
 		{
-			TxnRunsSpan span = {(size_t) (key.ptr - bytes), key.len, place, next};
+			TxnRunsSpan span = {(size_t) (frame_key.ptr - bytes), frame_key.len, place, next};
 
-			std_vec_push_Checked(result, &span, sizeof(span), _Alignof(TxnRunsSpan));
+			if (has_key && std_bytes_Ord_cmp(frame_key.ptr, frame_key.len, key, key_len) == STD_ORDERING_GREATER)
+				break;
+			std_vec_push_Checked(spans, &span, sizeof(span), _Alignof(TxnRunsSpan));
 		}
 		place = next;
 	}
+	*to = place;
 	return true;
+}
+
+/*
+ * txn_runs_spill_key_read reads a spill's file between two places raw and
+ * walks it from its first frame as far as a key, answering its bytes, the
+ * spans walked, and where the walk stopped (bugs rows 527 and 542).
+ */
+bool
+txn_runs_spill_key_read(HostIoIo *io, const HostFile *file, const StdPathBuf *path, const TxnRunsNames *names,
+						uint64 start, uint64 end, const uint8 *key, size_t key_len, StdVec *raw, StdVec *spans,
+						size_t *to, HostError *error)
+{
+	ChunksErrorWhere where;
+
+#ifdef USE_INJECTION_POINTS
+	txn_runs_strides_walked++;
+#endif
+	if (end < start || end - start > SIZE_MAX)
+	{
+		*error = txn_runs_damaged(path->bytes.ptr, path->bytes.len, start, "a stride's end isn't past its start");
+		return false;
+	}
+	if (!txn_runs_File_read(io, file, start, (size_t) (end - start), raw, error))
+		return false;
+	where = chunks_error_Where_file(path->bytes.ptr, path->bytes.len, raw->ptr, start);
+	std_vec_new(spans, sizeof(TxnRunsSpan), _Alignof(TxnRunsSpan));
+	if (!txn_runs_spill_walk(&where, names, raw->ptr, raw->len, 0, true, key, key_len, spans, to, error))
+	{
+		std_vec_free_Checked(spans, sizeof(TxnRunsSpan), _Alignof(TxnRunsSpan));
+		std_vec_free_Checked(raw, 1, 1);
+		return false;
+	}
+	return true;
+}
+
+/*
+ * txn_runs_spill_walked walks on through a chunk's bytes a read kept, from a
+ * place, as walk does, so walk stays static and inlined into the scans' stride
+ * reads (bugs rows 527 and 542).
+ */
+bool
+txn_runs_spill_walked(const ChunksErrorWhere *where, const TxnRunsNames *names, const uint8 *bytes, size_t bytes_len,
+					  size_t from, bool has_key, const uint8 *key, size_t key_len, StdVec *spans, size_t *to,
+					  HostError *error)
+{
+	return txn_runs_spill_walk(where, names, bytes, bytes_len, from, has_key, key, key_len, spans, to, error);
 }
 
 /* TXN_RUNS_FRAME_HEAD is the most bytes a frame's length takes, a varint of a u64. */
@@ -2017,11 +2175,12 @@ txn_runs_spill_window(HostIoIo *io, const HostFile *file, uint64 from, uint64 en
  * 487).
  */
 bool
-txn_runs_spill_key_at(HostIoIo *io, const HostFile *file, const TxnRunsNames *names, uint64 at, uint64 end,
-					  StdVec *raw, TxnRunsSpan *span, uint64 *next, HostError *error)
+txn_runs_spill_key_at(HostIoIo *io, const HostFile *file, const StdPathBuf *path, const TxnRunsNames *names,
+					  uint64 at, uint64 end, StdVec *raw, TxnRunsSpan *span, uint64 *next, HostError *error)
 {
 	size_t		place = 0;
 	bool		some = false;
+	ChunksErrorWhere where = chunks_error_Where_file(path->bytes.ptr, path->bytes.len, NULL, at);
 
 	std_vec_new(raw, 1, 1);
 	while (at + place < end)
@@ -2035,19 +2194,22 @@ txn_runs_spill_key_at(HostIoIo *io, const HostFile *file, const TxnRunsNames *na
 
 		if (!txn_runs_spill_window(io, file, at, end, place + TXN_RUNS_FRAME_HEAD, raw, error))
 			break;
+		where.base = raw->ptr;
 		if (!chunks_varint_read_varint(raw->ptr, raw->len, &head, &len, &failed))
 		{
-			*error = txn_runs_storage(&failed);
+			*error = txn_runs_relocated(&where, (const uint8 *) raw->ptr + place, txn_runs_storage(&failed));
 			break;
 		}
 		if (len > SIZE_MAX - head - 8)
 		{
-			*error = txn_runs_corrupt();
+			*error = txn_runs_damaged_in(&where, (const uint8 *) raw->ptr + place, "a frame's length is too large");
 			break;
 		}
-		if (!txn_runs_spill_window(io, file, at, end, head + (size_t) len + 8, raw, error) ||
-			!txn_runs_frame(raw->ptr, raw->len, place, &record, &after, error) ||
-			!txn_runs_spill_lengths(names, record, &key, error))
+		if (!txn_runs_spill_window(io, file, at, end, head + (size_t) len + 8, raw, error))
+			break;
+		where.base = raw->ptr;
+		if (!txn_runs_frame(&where, raw->ptr, raw->len, place, &record, &after, error) ||
+			!txn_runs_spill_lengths(&where, names, record, &key, error))
 			break;
 		if (some)
 		{
@@ -2056,7 +2218,7 @@ txn_runs_spill_key_at(HostIoIo *io, const HostFile *file, const TxnRunsNames *na
 
 			if (order == STD_ORDERING_GREATER)
 			{
-				*error = txn_runs_corrupt();
+				*error = txn_runs_damaged_in(&where, (const uint8 *) raw->ptr + place, "a key is out of order");
 				break;
 			}
 			if (order == STD_ORDERING_LESS)
@@ -2082,7 +2244,7 @@ txn_runs_spill_key_at(HostIoIo *io, const HostFile *file, const TxnRunsNames *na
 		return true;
 	}
 	if (!some && at + place >= end)
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged(path->bytes.ptr, path->bytes.len, at, "a stride holds no key at its place");
 	std_vec_free_Checked(raw, 1, 1);
 	return false;
 }
@@ -2095,13 +2257,15 @@ txn_runs_spill_key_at(HostIoIo *io, const HostFile *file, const TxnRunsNames *na
  * pages and a frame or record cut short (bugs row 487).
  */
 static bool
-txn_runs_spill_page(HostIoIo *io, const HostFile *file, uint64 index_at, uint64 filter_at, uint64 at, StdVec *raw,
-					StdBytes *record, size_t *cursor, size_t *level, size_t *count, HostError *error)
+txn_runs_spill_page(HostIoIo *io, const HostFile *file, const StdPathBuf *path, uint64 index_at, uint64 filter_at,
+					uint64 at, StdVec *raw, StdBytes *record, size_t *cursor, size_t *level, size_t *count,
+					HostError *error)
 {
 	size_t		head = 0;
 	uint64		len;
 	size_t		next;
 	ChunksErrorError failed;
+	ChunksErrorWhere where = chunks_error_Where_file(path->bytes.ptr, path->bytes.len, NULL, at);
 
 #ifdef USE_INJECTION_POINTS
 	txn_runs_index_pages_read++;
@@ -2109,25 +2273,28 @@ txn_runs_spill_page(HostIoIo *io, const HostFile *file, uint64 index_at, uint64 
 	std_vec_new(raw, 1, 1);
 	if (at < index_at || at >= filter_at)
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged(path->bytes.ptr, path->bytes.len, at, "an index page's place is outside the index");
 		return false;
 	}
 	if (!txn_runs_spill_window(io, file, at, filter_at, TXN_RUNS_FRAME_HEAD + TXN_RUNS_PAGE + 8, raw, error))
 		return false;
+	where.base = raw->ptr;
 	if (!chunks_varint_read_varint(raw->ptr, raw->len, &head, &len, &failed))
 	{
-		*error = txn_runs_storage(&failed);
+		*error = txn_runs_relocated(&where, raw->ptr, txn_runs_storage(&failed));
 		return false;
 	}
 	if (len > SIZE_MAX - head - 8)
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged_in(&where, raw->ptr, "a frame's length is too large");
 		return false;
 	}
 	*cursor = 0;
-	return txn_runs_spill_window(io, file, at, filter_at, head + (size_t) len + 8, raw, error) &&
-		txn_runs_frame(raw->ptr, raw->len, 0, record, &next, error) &&
-		txn_runs_varint(*record, cursor, level, error) && txn_runs_varint(*record, cursor, count, error);
+	if (!txn_runs_spill_window(io, file, at, filter_at, head + (size_t) len + 8, raw, error))
+		return false;
+	where.base = raw->ptr;
+	return txn_runs_frame(&where, raw->ptr, raw->len, 0, record, &next, error) &&
+		txn_runs_varint(&where, *record, cursor, level, error) && txn_runs_varint(&where, *record, cursor, count, error);
 }
 
 /*
@@ -2141,8 +2308,9 @@ txn_runs_spill_page(HostIoIo *io, const HostFile *file, uint64 index_at, uint64 
  * past them, and a stride that doesn't end by the index (bugs row 487).
  */
 bool
-txn_runs_spill_seek(HostIoIo *io, const HostFile *file, uint64 index_at, uint64 filter_at, TxnRunsSeek seek,
-					const uint8 *key, size_t key_len, bool *some, uint64 *start, uint64 *end, HostError *error)
+txn_runs_spill_seek(HostIoIo *io, const HostFile *file, const StdPathBuf *path, uint64 index_at, uint64 filter_at,
+					TxnRunsSeek seek, const uint8 *key, size_t key_len, bool *some, uint64 *start, uint64 *end,
+					HostError *error)
 {
 	uint64		at = index_at;
 	bool		root = true;
@@ -2165,38 +2333,41 @@ txn_runs_spill_seek(HostIoIo *io, const HostFile *file, uint64 index_at, uint64 
 		txn_TupleRefSliceU8U64_t chosen = {{NULL, 0}, 0};
 		txn_TupleRefSliceU8U64_t last = {{NULL, 0}, 0};
 		uint64		stride_end = 0;
-		bool		ok = txn_runs_spill_page(io, file, index_at, filter_at, at, &raw, &record, &cursor, &level, &count,
-											 error);
+		bool		ok = txn_runs_spill_page(io, file, path, index_at, filter_at, at, &raw, &record, &cursor, &level,
+											 &count, error);
+		ChunksErrorWhere where = chunks_error_Where_file(path->bytes.ptr, path->bytes.len, raw.ptr, at);
 
 		if (ok && ((!root && (level + 1 != above || count == 0)) || (count == 0 && level != 0)))
 		{
-			*error = txn_runs_corrupt();
+			*error = txn_runs_damaged_in(&where, raw.ptr, "an index page isn't the one its level above names");
 			ok = false;
 		}
 		if (ok && level == 0)
 		{
+			const uint8 *leaf_end_at = record.ptr + cursor;
 			ChunksErrorError failed;
 
 			ok = chunks_varint_read_varint(record.ptr, record.len, &cursor, &leaf_end, &failed);
 			if (!ok)
-				*error = txn_runs_storage(&failed);
+				*error = txn_runs_relocated(&where, leaf_end_at, txn_runs_storage(&failed));
 			else if (leaf_end > index_at)
 			{
-				*error = txn_runs_corrupt();
+				*error = txn_runs_damaged_in(&where, leaf_end_at, "a leaf's strides end past the index");
 				ok = false;
 			}
 		}
 		for (size_t k = 0; ok && k < count; k++)
 		{
 			txn_TupleRefSliceU8U64_t entry;
+			const uint8 *entry_at = record.ptr + cursor;
 			bool		pick;
 
-			ok = txn_runs_page_entry(record, &cursor, level == 0, &entry, error);
+			ok = txn_runs_page_entry(&where, record, &cursor, level == 0, &entry, error);
 			if (ok && ((k == 0 && !root && !txn_runs_bytes_eq(named, entry.f0)) ||
 					   (k > 0 && !txn_runs_bytes_lt(last.f0, entry.f0)) ||
 					   (level == 0 && (entry.f1 >= leaf_end || (k > 0 && entry.f1 <= last.f1)))))
 			{
-				*error = txn_runs_corrupt();
+				*error = txn_runs_damaged_in(&where, entry_at, "an index entry is out of order");
 				ok = false;
 			}
 			if (!ok)
@@ -2224,7 +2395,7 @@ txn_runs_spill_seek(HostIoIo *io, const HostFile *file, uint64 index_at, uint64 
 		}
 		if (ok && cursor != record.len)
 		{
-			*error = txn_runs_corrupt();
+			*error = txn_runs_damaged_in(&where, record.ptr + cursor, "bytes follow an index page's entries");
 			ok = false;
 		}
 		std_vec_free_Checked(&parent, 1, 1);
@@ -2249,24 +2420,30 @@ txn_runs_spill_seek(HostIoIo *io, const HostFile *file, uint64 index_at, uint64 
 
 /*
  * txn_runs_spill_spans reads a spill's file between two places raw, answering
- * its bytes and each key's span in them as spans_of walks them.
+ * its bytes and each key's span in them as walk walks them to their end.
  */
 bool
-txn_runs_spill_spans(HostIoIo *io, const HostFile *file, const TxnRunsNames *names, uint64 start, uint64 end,
-					 StdVec *raw, StdVec *spans, HostError *error)
+txn_runs_spill_spans(HostIoIo *io, const HostFile *file, const StdPathBuf *path, const TxnRunsNames *names,
+					 uint64 start, uint64 end, StdVec *raw, StdVec *spans, HostError *error)
 {
+	ChunksErrorWhere where;
+	size_t		to;
+
 #ifdef USE_INJECTION_POINTS
 	txn_runs_strides_walked++;
 #endif
 	if (end < start || end - start > SIZE_MAX)
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged(path->bytes.ptr, path->bytes.len, start, "a stride's end isn't past its start");
 		return false;
 	}
 	if (!txn_runs_File_read(io, file, start, (size_t) (end - start), raw, error))
 		return false;
-	if (!txn_runs_spill_spans_of(names, raw->ptr, raw->len, spans, error))
+	where = chunks_error_Where_file(path->bytes.ptr, path->bytes.len, raw->ptr, start);
+	std_vec_new(spans, sizeof(TxnRunsSpan), _Alignof(TxnRunsSpan));
+	if (!txn_runs_spill_walk(&where, names, raw->ptr, raw->len, 0, false, NULL, 0, spans, &to, error))
 	{
+		std_vec_free_Checked(spans, sizeof(TxnRunsSpan), _Alignof(TxnRunsSpan));
 		std_vec_free_Checked(raw, 1, 1);
 		return false;
 	}
@@ -2279,11 +2456,11 @@ txn_runs_spill_spans(HostIoIo *io, const HostFile *file, const TxnRunsNames *nam
  * spill_chunk reads that key.
  */
 bool
-txn_runs_spill_spanned(const TxnRunsNames *names, const uint8 *bytes, TxnRunsSpan span, StdVec *result,
-					   HostError *error)
+txn_runs_spill_spanned(const ChunksErrorWhere *where, const TxnRunsNames *names, const uint8 *bytes, TxnRunsSpan span,
+					   StdVec *result, HostError *error)
 {
 	StdVec		keys;
-	txn_runs_read_frame_0_t frame = {.names = names, .result = &keys, .error = error};
+	txn_runs_read_frame_0_t frame = {.where = where, .names = names, .result = &keys, .error = error};
 	bool		ok;
 
 	frame.bytes.ptr = (void *) (bytes + span.from);
@@ -2305,6 +2482,7 @@ txn_runs_spill_spanned(const TxnRunsNames *names, const uint8 *bytes, TxnRunsSpa
 /* txn_runs_decoded_frame_0_t is the state of decode_tuples and decode_status across their pad: the entries, the key starts, and the index's entries. */
 typedef struct txn_runs_decoded_frame_0_t
 {
+	const ChunksErrorWhere *where;
 	const uint8 *bytes;
 	size_t		bytes_len;
 	const TxnRunsNames *names;
@@ -2313,7 +2491,8 @@ typedef struct txn_runs_decoded_frame_0_t
 	size_t		result_size;
 	size_t		result_align;
 	/* entry parses a record into the entry after the last one read. */
-	bool		(*entry) (StdBytes record, const void *last, void *result, HostError *error);
+	bool		(*entry) (const ChunksErrorWhere *where, StdBytes record, const void *last, void *result,
+						  HostError *error);
 	HostError  *error;
 	bool		ok;
 	bool		result_live;
@@ -2358,33 +2537,34 @@ txn_runs_decode_tuples_record(txn_runs_decoded_frame_0_t *frame, StdBytes record
 	txn_TupleU64RefSliceU8_t entry;
 	txn_runs_Start_t start;
 
-	if (!txn_runs_varint(record, &place, &len, frame->error) || !txn_runs_part(record, &place, len, &tid, frame->error))
+	if (!txn_runs_varint(frame->where, record, &place, &len, frame->error) ||
+		!txn_runs_part(frame->where, record, &place, len, &tid, frame->error))
 		return false;
 	if (tid.len != 8)
 	{
-		*frame->error = txn_runs_corrupt();
+		*frame->error = txn_runs_damaged_in(frame->where, record.ptr, "a key isn't a tuple id");
 		return false;
 	}
 	entry.f0 = std_u64_from_be_bytes(tid.ptr);
 	if ((frame->result->len > 0 &&
 		 STD_VEC_AT(frame->result, txn_TupleU64RefSliceU8_t, frame->result->len - 1).f0 >= entry.f0))
 	{
-		*frame->error = txn_runs_corrupt();
+		*frame->error = txn_runs_damaged_in(frame->where, record.ptr, "a key is out of order");
 		return false;
 	}
-	if (!txn_runs_varint(record, &place, &count, frame->error))
+	if (!txn_runs_varint(frame->where, record, &place, &count, frame->error))
 		return false;
 	if (count != 1)
 	{
-		*frame->error = txn_runs_corrupt();
+		*frame->error = txn_runs_damaged_in(frame->where, record.ptr, "a key holds other than one value");
 		return false;
 	}
-	if (!txn_runs_varint(record, &place, &len, frame->error) ||
-		!txn_runs_part(record, &place, len, &entry.f1, frame->error))
+	if (!txn_runs_varint(frame->where, record, &place, &len, frame->error) ||
+		!txn_runs_part(frame->where, record, &place, len, &entry.f1, frame->error))
 		return false;
 	if (place != record.len)
 	{
-		*frame->error = txn_runs_corrupt();
+		*frame->error = txn_runs_damaged_in(frame->where, record.ptr + place, "bytes follow a key's value");
 		return false;
 	}
 	if (!std_vec_try_reserve(frame->result, 1, sizeof(entry), _Alignof(txn_TupleU64RefSliceU8_t)) ||
@@ -2413,8 +2593,8 @@ txn_runs_decode_tuples_body_0(void *frame_)
 	size_t		next;
 	uint64		bits;
 
-	if (!txn_runs_opened(frame->bytes, frame->bytes_len, frame->names, &opened, frame->error) ||
-		!txn_runs_spill_tail(opened.body, &index_at, &filter_at, frame->error))
+	if (!txn_runs_opened(frame->where, frame->bytes, frame->bytes_len, frame->names, &opened, frame->error) ||
+		!txn_runs_spill_tail(frame->where, opened.body, &index_at, &filter_at, frame->error))
 		return;
 	XXH3_64bits_reset(&frame->hasher);
 	XXH3_64bits_update(&frame->hasher, opened.body.ptr, opened.at);
@@ -2429,7 +2609,7 @@ txn_runs_decode_tuples_body_0(void *frame_)
 	{
 		StdBytes	record;
 
-		if (!txn_runs_frame(opened.body.ptr, opened.body.len, at, &record, &next, frame->error))
+		if (!txn_runs_frame(frame->where, opened.body.ptr, opened.body.len, at, &record, &next, frame->error))
 		{
 			txn_runs_decoded_pad_0(frame);
 			return;
@@ -2444,19 +2624,19 @@ txn_runs_decode_tuples_body_0(void *frame_)
 	}
 	if (at != index_at)
 	{
-		*frame->error = txn_runs_corrupt();
+		*frame->error = txn_runs_damaged_in(frame->where, opened.body.ptr + at, "the records don't end at the index");
 		txn_runs_decoded_pad_0(frame);
 		return;
 	}
-	if (!txn_runs_tree(opened.body.ptr + index_at, filter_at - index_at, (uint64) index_at + sizeof(TXN_RUNS_MAGIC),
-					   &frame->hasher, &frame->entries, frame->error) ||
-		!txn_runs_indexed(&frame->starts, &frame->entries, frame->error))
+	if (!txn_runs_tree(frame->where, opened.body.ptr + index_at, filter_at - index_at,
+					   (uint64) index_at + sizeof(TXN_RUNS_MAGIC), &frame->hasher, &frame->entries, frame->error) ||
+		!txn_runs_indexed(frame->where, &frame->starts, &frame->entries, frame->error))
 	{
 		txn_runs_decoded_pad_0(frame);
 		return;
 	}
-	if (!txn_runs_filtered(opened.body, filter_at, &frame->hasher, &bits, frame->error) ||
-		!txn_runs_frame(opened.body.ptr, opened.body.len,
+	if (!txn_runs_filtered(frame->where, opened.body, filter_at, &frame->hasher, &bits, frame->error) ||
+		!txn_runs_frame(frame->where, opened.body.ptr, opened.body.len,
 						STD_SUB(usize, opened.body.len, TXN_RUNS_TRAILED, 776, 36), &trailer,
 						&next, frame->error))
 	{
@@ -2465,12 +2645,13 @@ txn_runs_decode_tuples_body_0(void *frame_)
 	}
 	if (trailer.len < TXN_RUNS_TRAILER)
 	{
-		*frame->error = txn_runs_corrupt();
+		*frame->error = txn_runs_damaged_in(frame->where, trailer.ptr, "the trailer is too short");
 		txn_runs_decoded_pad_0(frame);
 		return;
 	}
 	trailer.len = TXN_RUNS_TRAILER;
-	if (!txn_runs_trailed(trailer, &frame->hasher, (uint64) frame->result->len, frame->hash, frame->error))
+	if (!txn_runs_trailed(frame->where, trailer, &frame->hasher, (uint64) frame->result->len, frame->hash,
+						  frame->error))
 	{
 		txn_runs_decoded_pad_0(frame);
 		return;
@@ -2488,10 +2669,10 @@ txn_runs_decode_tuples_body_0(void *frame_)
  * value, an index indexed refuses, and what trailed refuses.
  */
 bool
-txn_runs_decode_tuples(const uint8 *bytes, size_t bytes_len, const TxnRunsNames *names, uint64 hash, StdVec *result,
-					   HostError *error)
+txn_runs_decode_tuples(const ChunksErrorWhere *where, const uint8 *bytes, size_t bytes_len, const TxnRunsNames *names,
+					   uint64 hash, StdVec *result, HostError *error)
 {
-	txn_runs_decoded_frame_0_t frame = {.bytes = bytes, .bytes_len = bytes_len, .names = names, .hash = hash,
+	txn_runs_decoded_frame_0_t frame = {.where = where, .bytes = bytes, .bytes_len = bytes_len, .names = names, .hash = hash,
 		.result = result, .result_size = sizeof(txn_TupleU64RefSliceU8_t),
 	.result_align = _Alignof(txn_TupleU64RefSliceU8_t), .error = error};
 
@@ -2499,12 +2680,24 @@ txn_runs_decode_tuples(const uint8 *bytes, size_t bytes_len, const TxnRunsNames 
 	return frame.ok;
 }
 
-/* txn_runs_Cut_t is a storage of a repository and its cut, the tuple id counter a crash start's make takes for it (bugs row 408). */
+/*
+ * txn_runs_Cut_t is a storage of a repository and its cut, the tuple id
+ * counter a crash start's make takes for it (bugs row 408), with the end of
+ * the last VACUUM truncation the counter holds while no fold applied it, else
+ * zero (bugs row 590).
+ */
 typedef struct txn_runs_Cut_t
 {
 	uint32		tablespace;
 	uint32		relation;
 	uint64		cut;
+	HostLsn		truncated;
+
+	/*
+	 * record is a cut read from a cuts run, its record in the run's bytes,
+	 * which its damage error names.
+	 */
+	const uint8 *record;
 } txn_runs_Cut_t;
 
 /* TXN_RUNS_CUT is the size and alignment of a Cut. */
@@ -2530,7 +2723,7 @@ txn_runs_Cut_cmp(const void *a, const void *b)
  * the word.
  */
 static bool
-txn_runs_entry(StdBytes record, const void *last_, void *result_, HostError *error)
+txn_runs_entry(const ChunksErrorWhere *where, StdBytes record, const void *last_, void *result_, HostError *error)
 {
 	const txn_TupleU64OutcomeU64_t *last = last_;
 	txn_TupleU64OutcomeU64_t *result = result_;
@@ -2542,43 +2735,53 @@ txn_runs_entry(StdBytes record, const void *last_, void *result_, HostError *err
 	uint64		key;
 	HostXid		xid;
 
-	if (!txn_runs_varint(record, &at, &len, error) || !txn_runs_part(record, &at, len, &part, error))
+	if (!txn_runs_varint(where, record, &at, &len, error) || !txn_runs_part(where, record, &at, len, &part, error))
 		return false;
 	if (part.len != 8)
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged_in(where, record.ptr, "a key isn't an xid");
 		return false;
 	}
 	result->f0 = std_u64_from_be_bytes(part.ptr);
 	xid.f0 = result->f0;
-	if (!txn_status_key(xid, &key) || (last != NULL && last->f0 >= result->f0))
+	if (!txn_status_key(xid, &key))
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged_in(where, record.ptr, "a key is an xid no entry has");
 		return false;
 	}
-	if (!txn_runs_varint(record, &at, &count, error))
+	if (last != NULL && last->f0 >= result->f0)
+	{
+		*error = txn_runs_damaged_in(where, record.ptr, "a key is out of order");
+		return false;
+	}
+	if (!txn_runs_varint(where, record, &at, &count, error))
 		return false;
 	if (count != 1)
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged_in(where, record.ptr, "a key holds other than one value");
 		return false;
 	}
-	if (!txn_runs_varint(record, &at, &size, error))
+	if (!txn_runs_varint(where, record, &at, &size, error))
 		return false;
 	if (size != 16)
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged_in(where, record.ptr, "a value is of another length");
 		return false;
 	}
-	if (!txn_runs_part(record, &at, 8, &part, error))
+	if (!txn_runs_part(where, record, &at, 8, &part, error))
 		return false;
 	result->f1 = txn_status_Outcome_of(std_u64_from_le_bytes(part.ptr));
-	if (!txn_runs_part(record, &at, 8, &part, error))
+	if (!txn_runs_part(where, record, &at, 8, &part, error))
 		return false;
 	result->f2 = std_u64_from_le_bytes(part.ptr);
-	if (result->f1.tag == TXN_STATUS_OUTCOME_PENDING_IN || at != record.len)
+	if (result->f1.tag == TXN_STATUS_OUTCOME_PENDING_IN)
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged_in(where, record.ptr, "an outcome names a process");
+		return false;
+	}
+	if (at != record.len)
+	{
+		*error = txn_runs_damaged_in(where, record.ptr + at, "bytes follow a key's value");
 		return false;
 	}
 	return true;
@@ -2592,7 +2795,7 @@ txn_runs_decode_status_body_0(void *frame_)
 	TxnRunsOpened opened;
 	size_t		at;
 
-	if (!txn_runs_opened(frame->bytes, frame->bytes_len, frame->names, &opened, frame->error))
+	if (!txn_runs_opened(frame->where, frame->bytes, frame->bytes_len, frame->names, &opened, frame->error))
 		return;
 	XXH3_64bits_reset(&frame->hasher);
 	XXH3_64bits_update(&frame->hasher, opened.body.ptr, opened.at);
@@ -2606,11 +2809,12 @@ txn_runs_decode_status_body_0(void *frame_)
 		uint8	   *slot;
 		StdVec	   *entries = frame->result;
 
-		if (!txn_runs_frame(opened.body.ptr, opened.body.len, at, &record, &next, frame->error))
+		if (!txn_runs_frame(frame->where, opened.body.ptr, opened.body.len, at, &record, &next, frame->error))
 			break;
 		if (next == opened.body.len)
 		{
-			if (txn_runs_trailed(record, &frame->hasher, (uint64) entries->len, frame->hash, frame->error))
+			if (txn_runs_trailed(frame->where, record, &frame->hasher, (uint64) entries->len, frame->hash,
+								 frame->error))
 			{
 				frame->result_live = false;
 				frame->ok = true;
@@ -2624,7 +2828,8 @@ txn_runs_decode_status_body_0(void *frame_)
 			break;
 		}
 		slot = (uint8 *) entries->ptr + entries->len * frame->result_size;
-		if (!frame->entry(record, entries->len > 0 ? slot - frame->result_size : NULL, slot, frame->error))
+		if (!frame->entry(frame->where, record, entries->len > 0 ? slot - frame->result_size : NULL, slot,
+						  frame->error))
 			break;
 		entries->len++;
 		at = next;
@@ -2639,10 +2844,10 @@ txn_runs_decode_status_body_0(void *frame_)
  * and what trailed refuses.
  */
 bool
-txn_runs_decode_status(const uint8 *bytes, size_t bytes_len, const TxnRunsNames *names, uint64 hash, StdVec *result,
-					   HostError *error)
+txn_runs_decode_status(const ChunksErrorWhere *where, const uint8 *bytes, size_t bytes_len, const TxnRunsNames *names,
+					   uint64 hash, StdVec *result, HostError *error)
 {
-	txn_runs_decoded_frame_0_t frame = {.bytes = bytes, .bytes_len = bytes_len, .names = names, .hash = hash,
+	txn_runs_decoded_frame_0_t frame = {.where = where, .bytes = bytes, .bytes_len = bytes_len, .names = names, .hash = hash,
 		.result = result, .result_size = sizeof(txn_TupleU64OutcomeU64_t),
 	.result_align = _Alignof(txn_TupleU64OutcomeU64_t), .entry = txn_runs_entry, .error = error};
 
@@ -2657,7 +2862,7 @@ txn_runs_decode_status(const uint8 *bytes, size_t bytes_len, const TxnRunsNames 
  * value of another length than eight bytes, and bytes past it.
  */
 static bool
-txn_runs_cut_entry(StdBytes record, const void *last_, void *result_, HostError *error)
+txn_runs_cut_entry(const ChunksErrorWhere *where, StdBytes record, const void *last_, void *result_, HostError *error)
 {
 	const txn_runs_Cut_t *last = last_;
 	txn_runs_Cut_t *result = result_;
@@ -2667,28 +2872,35 @@ txn_runs_cut_entry(StdBytes record, const void *last_, void *result_, HostError 
 	size_t		size;
 	StdBytes	part;
 
-	if (!txn_runs_varint(record, &at, &len, error) || !txn_runs_part(record, &at, len, &part, error))
+	if (!txn_runs_varint(where, record, &at, &len, error) || !txn_runs_part(where, record, &at, len, &part, error))
 		return false;
 	if (part.len != 8)
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged_in(where, record.ptr, "a key isn't a storage's");
 		return false;
 	}
 	result->tablespace = std_u32_from_be_bytes(part.ptr);
 	result->relation = std_u32_from_be_bytes(part.ptr + 4);
-	if (!txn_runs_varint(record, &at, &count, error) || !txn_runs_varint(record, &at, &size, error))
+	if (!txn_runs_varint(where, record, &at, &count, error) || !txn_runs_varint(where, record, &at, &size, error))
 		return false;
-	if ((last != NULL && txn_runs_Cut_cmp(last, result) >= 0) || count != 1 || size != 8)
+	if (last != NULL && txn_runs_Cut_cmp(last, result) >= 0)
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged_in(where, record.ptr, "a key is out of order");
 		return false;
 	}
-	if (!txn_runs_part(record, &at, 8, &part, error))
+	if (count != 1 || size != 16)
+	{
+		*error = txn_runs_damaged_in(where, record.ptr, "a key holds other than one cut");
+		return false;
+	}
+	if (!txn_runs_part(where, record, &at, 16, &part, error))
 		return false;
 	result->cut = std_u64_from_le_bytes(part.ptr);
+	result->truncated = std_u64_from_le_bytes(part.ptr + 8);
+	result->record = record.ptr;
 	if (at != record.len)
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged_in(where, record.ptr + at, "bytes follow a key's cut");
 		return false;
 	}
 	return true;
@@ -2701,10 +2913,10 @@ txn_runs_cut_entry(StdBytes record, const void *last_, void *result_, HostError 
  * 408).
  */
 static bool
-txn_runs_decode_cuts(const uint8 *bytes, size_t bytes_len, const TxnRunsNames *names, uint64 hash, StdVec *result,
-					 HostError *error)
+txn_runs_decode_cuts(const ChunksErrorWhere *where, const uint8 *bytes, size_t bytes_len, const TxnRunsNames *names,
+					 uint64 hash, StdVec *result, HostError *error)
 {
-	txn_runs_decoded_frame_0_t frame = {.bytes = bytes, .bytes_len = bytes_len, .names = names, .hash = hash,
+	txn_runs_decoded_frame_0_t frame = {.where = where, .bytes = bytes, .bytes_len = bytes_len, .names = names, .hash = hash,
 		.result = result, .result_size = sizeof(txn_runs_Cut_t), .result_align = _Alignof(txn_runs_Cut_t),
 	.entry = txn_runs_cut_entry, .error = error};
 
@@ -2816,6 +3028,9 @@ txn_runs_directory(uint32 repository, uint32 own, HostLsn redo, StdPathBuf *resu
 void
 txn_runs_spill_directory(uint32 repository, uint32 own, StdPathBuf *result)
 {
+#ifdef USE_INJECTION_POINTS
+	txn_runs_directories_built++;
+#endif
 	*result = host_tablespace_dir(repository, own);
 	txn_runs_joined(result, CHUNKS_PACKS_DELTA, strlen(CHUNKS_PACKS_DELTA));
 	txn_runs_joined(result, TXN_RUNS_SPILL, strlen(TXN_RUNS_SPILL));
@@ -3025,9 +3240,10 @@ txn_runs_Writing_key(TxnRunsWriting *self, HostIoIoDoors io, const uint8 *key, s
 
 /*
  * txn_runs_Writing_end writes the trailer, after a spill's index and its
- * filter's words, syncs the file, and closes it, answering the manifest's
- * entry for it, or nothing for a run no key was written to, which has no
- * file. Its owner drops the writing after.
+ * filter's words, syncs a checkpoint's run, leaving a spill to the checkpoint
+ * that names it (bugs row 575), and closes the file, answering the
+ * manifest's entry for it, or nothing for a run no key was written to, which
+ * has no file. Its owner drops the writing after.
  */
 bool
 txn_runs_Writing_end(TxnRunsWriting *self, HostIoIoDoors io, const uint64 *filter, size_t filter_len, bool *some,
@@ -3043,7 +3259,7 @@ txn_runs_Writing_end(TxnRunsWriting *self, HostIoIoDoors io, const uint64 *filte
 	hash = txn_runs_Encoder_end(&self->encoder, filter, filter_len, &self->out);
 	if (!txn_runs_Writing_write(self, io, self->at, error))
 		return false;
-	if (!chunks_file_sync(io, &self->file, &failed))
+	if (!self->has_number && !chunks_file_sync(io, &self->file, &failed))
 	{
 		*error = txn_runs_storage(&failed);
 		return false;
@@ -3159,6 +3375,21 @@ txn_runs_statuses_body_0(void *frame_)
 		if (commit.tag == TXN_STATUS_COMMIT_MISSING)
 			continue;
 		word = commit.tag == TXN_STATUS_COMMIT_AT ? commit.u.at : 0;
+		if (commit.tag != TXN_STATUS_COMMIT_AT)
+		{
+			TxnStatusCommit abort;
+			TxnStatusOutcome aborted = {.tag = TXN_STATUS_OUTCOME_ABORTED};
+			uint64		aborted_word;
+
+			if (!txn_status_aborted_at(frame->io, asked, &abort, frame->error))
+			{
+				txn_runs_statuses_pad_0(frame);
+				return;
+			}
+			aborted.u.aborted = abort.u.at;
+			if (abort.tag == TXN_STATUS_COMMIT_AT && txn_status_Outcome_word(aborted, &aborted_word))
+				word = aborted_word;
+		}
 		for (size_t j = 0; j < frame->chained_len; j++)
 			if (frame->chained[j] == xid)
 				count = std_wrapping_add_u64(count, 1);
@@ -3179,8 +3410,9 @@ txn_runs_statuses_body_0(void *frame_)
  * txn_runs_statuses writes a repository's status run into a checkpoint's
  * directory: for each top-level xid its runs' versions name, in order and
  * once, that the status table holds an entry of, its outcome word, its
- * commit record's end or zero for one not yet committed, beside the number
- * of the states' saved chain entries naming the xid. It takes the xids and
+ * commit record's end, its abort record's marked aborted (bugs row 484), or
+ * zero for one not yet ended, beside the number of the states' saved chain
+ * entries naming the xid. It takes the xids and
  * answers the manifest's entry for it, or nothing for a run of no entry.
  */
 static bool
@@ -3217,6 +3449,38 @@ typedef struct txn_runs_written_frame_0_t
 	bool		entry_live;
 	uint8		block[4];
 } txn_runs_written_frame_0_t;
+
+static void txn_runs_written_gather(txn_runs_written_frame_0_t *frame, const StdVec *values, size_t values_len);
+static bool txn_runs_written_key(txn_runs_written_frame_0_t *frame, HostIoIo *io, const uint8 *key, size_t key_len,
+								 HostError *error);
+
+/* txn_runs_past_each is a free space run's step of its walk past its cut: the entries of the blocks past the counter's. */
+static bool
+txn_runs_past_each(void *captures, HostIoIo *io, const uint8 *key, size_t key_len, const StdVec *values,
+				   size_t values_len, HostError *error)
+{
+	txn_runs_written_frame_0_t *frame = captures;
+
+	if (std_bytes_Ord_cmp(key, key_len, frame->block, sizeof(frame->block)) != STD_ORDERING_GREATER)
+		return true;
+	txn_runs_written_gather(frame, values, values_len);
+	return txn_runs_written_key(frame, io, key, key_len, error);
+}
+
+/*
+ * txn_runs_past writes a free space run's keys past its counter's block while
+ * a VACUUM truncation waits for its fold, after the block's own: only the
+ * truncation's removals and what followed them sit there, so a start doesn't
+ * read the base's entries the truncation removed (bugs row 590).
+ */
+static bool
+txn_runs_past(txn_runs_written_frame_0_t *frame)
+{
+	return frame->tail.truncated == 0 ||
+		txn_memtable_table_walked(&TXN_MEMTABLE_MAP_FREE_TREE_OPS, frame->io, frame->owner, txn_runs_past_each, frame,
+								  NULL, frame->error);
+}
+
 
 /* txn_runs_written_pad_0 is the pad of written, unfolded, and cut: the cut's entry, the records, and the writing, while live. */
 static void
@@ -3389,6 +3653,7 @@ txn_runs_merged_next_drop(txn_runs_merged_frame_t *frame)
 	}
 	if (frame->hold_live)
 	{
+		host_delta_Hold_held(&frame->hold);
 		frame->hold_live = false;
 		host_delta_Hold_drop(&frame->hold);
 	}
@@ -3477,6 +3742,8 @@ txn_runs_merged_load(txn_runs_merged_frame_t *frame)
 	if (!host_delta_hold(io, &frame->hold, frame->written.error))
 		return false;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	if (!txn_spill_next(frame->home, io, &frame->hold, frame->written.owner, frame->spilled, frame->has_after,
 						frame->has_after ? frame->after.ptr : NULL, frame->has_after ? frame->after.len : 0,
 						TXN_MEMTABLE_TABLE_DIRECTION_FORWARD, NULL, &some, &frame->next, frame->written.error))
@@ -3599,6 +3866,7 @@ txn_runs_merged_body(void *frame_)
 		std_u32_to_be_bytes((uint32) (written->entry.f0 >> 16), written->block);
 		written->tail.tag = TXN_RUNS_TAIL_COUNTER;
 		written->tail.counter = written->entry.f0;
+		written->tail.truncated = txn_state_cut_pending(written->owner);
 	}
 	txn_runs_written_begin(written);
 	if (!txn_memtable_table_walked(tree, written->io, written->owner, txn_runs_merged_each, frame, NULL,
@@ -3620,9 +3888,10 @@ txn_runs_merged_body(void *frame_)
 			std_bytes_Ord_cmp(frame->next.f0.ptr, frame->next.f0.len, written->block,
 							  sizeof(written->block)) == STD_ORDERING_EQUAL;
 
-		if ((written->entry.f1.len > 0 || spilled) &&
-			!txn_runs_merged_key(frame, written->block, sizeof(written->block), written->entry.f1.ptr,
-								 written->entry.f1.len, spilled))
+		if (((written->entry.f1.len > 0 || spilled) &&
+			 !txn_runs_merged_key(frame, written->block, sizeof(written->block), written->entry.f1.ptr,
+								  written->entry.f1.len, spilled)) ||
+			!txn_runs_past(written))
 			return;
 	}
 	written->ok = txn_runs_Writing_end(written->writing, HOST_IO_IO_IO_DOORS(written->io), NULL, 0, written->some,
@@ -3756,6 +4025,7 @@ txn_runs_cut_body_0(void *frame_)
 	std_u32_to_be_bytes((uint32) (frame->entry.f0 >> 16), frame->block);
 	frame->tail.tag = TXN_RUNS_TAIL_COUNTER;
 	frame->tail.counter = frame->entry.f0;
+	frame->tail.truncated = txn_state_cut_pending(frame->owner);
 	txn_runs_written_begin(frame);
 	if (!txn_memtable_table_walked(&TXN_MEMTABLE_MAP_FREE_TREE_OPS, frame->io, frame->owner, txn_runs_cut_each, frame,
 								   NULL, frame->error))
@@ -3772,6 +4042,11 @@ txn_runs_cut_body_0(void *frame_)
 			return;
 		}
 	}
+	if (!txn_runs_past(frame))
+	{
+		txn_runs_written_pad_0(frame);
+		return;
+	}
 	txn_runs_written_end(frame);
 }
 
@@ -3779,7 +4054,8 @@ txn_runs_cut_body_0(void *frame_)
  * txn_runs_cut writes a storage's free space run, cut at the tuple id
  * counter: the counter and its block's entry as map's cut reads them
  * together, the entries of the blocks below it as a walk hands them out
- * after, and no block above, with the counter in the run's header.
+ * after, and no block above but while a truncation waits for its fold, with
+ * the counter in the run's header.
  */
 static bool
 txn_runs_cut(HostIoIo *io, StdBytes dir, TxnRunsNames names, HostSharedRecord state, StdVec *xids, bool *some,
@@ -4032,8 +4308,10 @@ txn_runs_write_state(txn_runs_write_frame_0_t *frame)
 							 &some))
 		return false;
 	{
-		txn_runs_Cut_t cut = {names.tablespace, storage.relation, txn_state_counter(record)};
+		txn_runs_Cut_t cut = {names.tablespace, storage.relation};
 
+		cut.cut = txn_state_counter(record);
+		cut.truncated = txn_state_cut_pending(record);
 		std_vec_push_Checked(&frame->stated, &cut, TXN_RUNS_CUT);
 		if (!some)
 			std_vec_push_Checked(&frame->cuts, &cut, TXN_RUNS_CUT);
@@ -4078,12 +4356,13 @@ txn_runs_write_cuts(txn_runs_write_frame_0_t *frame)
 	{
 		const txn_runs_Cut_t *cut = &STD_VEC_AT(&frame->cuts, txn_runs_Cut_t, k);
 		uint8		key[8];
-		uint8		value[8];
+		uint8		value[16];
 		StdBytes	record = {value, sizeof(value)};
 
 		std_u32_to_be_bytes(cut->tablespace, key);
 		std_u32_to_be_bytes(cut->relation, key + 4);
 		std_u64_to_le_bytes(cut->cut, value);
+		std_u64_to_le_bytes(cut->truncated, value + 8);
 		if (!txn_runs_Writing_key(writing, HOST_IO_IO_IO_DOORS(frame->io), key, sizeof(key), &record, 1, frame->error))
 		{
 			txn_runs_Writing_drop(writing);
@@ -4982,6 +5261,7 @@ txn_runs_records(HostIoIo *io, RepoRepo *repo, const HostSharedReader *reading, 
 		cut.tablespace = edit->u.base.storage.tablespace == from ? to : edit->u.base.storage.tablespace;
 		cut.relation = edit->u.base.storage.relation;
 		cut.cut = base.fresh_end;
+		cut.truncated = 0;
 		txn_base_Base_drop(&base);
 		std_vec_push_Checked(recorded, &cut, TXN_RUNS_CUT);
 	}
@@ -5176,7 +5456,8 @@ txn_runs_checkpoint_body_0(void *frame_)
 		frame->ok = true;
 		return;
 	}
-	if (!txn_runs_saved(frame->io, &frame->repositories, frame->error))
+	if (!host_pause(HOST_SHARED_IO_PAUSES(frame->io), "doltgres-runs-checkpointing", frame->error) ||
+		!txn_runs_saved(frame->io, &frame->repositories, frame->error))
 		return;
 	frame->repositories_live = true;
 	for (size_t k = 0; k < frame->repositories.len; k++)
@@ -5194,11 +5475,12 @@ txn_runs_checkpoint_body_0(void *frame_)
 }
 
 /*
- * txn_runs_checkpoint is the save a checkpoint runs at its redo point: for
- * every repository with a filled state, it writes the repository's runs at
- * that point, then saves its unsaved bases with them, writing the manifest
- * whether or not a base moved, and then removes every run directory neither
- * generation of the manifest names. A bootstrap process does nothing.
+ * txn_runs_checkpoint is the save a checkpoint runs at its redo point: after
+ * pausing at doltgres-runs-checkpointing, for every repository with a filled
+ * state, it writes the repository's runs at that point, then saves its
+ * unsaved bases with them, writing the manifest whether or not a base moved,
+ * and then removes every run directory neither generation of the manifest
+ * names. A bootstrap process does nothing.
  */
 bool
 txn_runs_checkpoint(HostIoIo *io, HostLsn redo, HostError *error)
@@ -5809,7 +6091,11 @@ typedef struct TxnRunsLoading
 	bool		spills;
 } TxnRunsLoading;
 
-/* txn_runs_ended ends a storage's load: a storage with no free space run moves its tuple id counter past every row version it pushed. */
+/*
+ * txn_runs_ended ends a storage's load: a storage with no free space run
+ * moves its tuple id counter past every row version it pushed and every take
+ * a linked free space spill holds (H3; bugs row 603).
+ */
 static bool
 txn_runs_ended(HostIoIo *io, TreesStoreNodeStore store, const TxnInsertPage *page, const TxnRunsLoading *loading,
 			   HostError *error)
@@ -5819,15 +6105,20 @@ txn_runs_ended(HostIoIo *io, TreesStoreNodeStore store, const TxnInsertPage *pag
 	return txn_insert_loaded(io, store, &loading->held, page, loading->past, error);
 }
 
-/* txn_runs_counted checks that a free space run's counter is a tuple id's form, refusing any other as data corruption. */
+/*
+ * txn_runs_counted checks that a free space run's counter, held at a byte of
+ * the bytes a where names, is a tuple id's form, refusing any other as data
+ * corruption.
+ */
 static bool
-txn_runs_counted(uint64 counter, const TxnInsertPage *page, uint64 *result, HostError *error)
+txn_runs_counted(const ChunksErrorWhere *where, const uint8 *byte, uint64 counter, const TxnInsertPage *page,
+				 uint64 *result, HostError *error)
 {
 	uint64		offset = counter & 0xffff;
 
 	if (offset < 1 || offset > (uint64) page->most + 1 || counter >> 16 > PG_UINT32_MAX)
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged_in(where, byte, "a counter isn't a tuple id's");
 		return false;
 	}
 	*result = counter;
@@ -5852,6 +6143,7 @@ txn_runs_tid(const TxnMemtableVersionOpRef *op, HostRow *result)
 		case TXN_MEMTABLE_VERSION_OP_REF_UPDATE_ROW:
 			*result = op->u.update_row.f1.tuple;
 			return true;
+		case TXN_MEMTABLE_VERSION_OP_REF_TAKE_OUT:
 		default:
 			return false;
 	}
@@ -6055,6 +6347,8 @@ typedef struct txn_runs_pushed_runs_frame_0_t
 	bool		dir_live;
 	StdPathBuf	path;
 	bool		path_live;
+	/* where is where the run's bytes came from, its path, once they're read. */
+	ChunksErrorWhere where;
 	StdString	name;
 	bool		name_live;
 	StdVec		bytes;
@@ -6145,6 +6439,25 @@ txn_runs_pushed_runs_pad_0(void *frame_)
 	}
 }
 
+/*
+ * txn_runs_unlisted returns the data corruption error of a run's entry in the
+ * repository's manifest, at its record's offset there, which a check of what
+ * against the manifest's other entries found (bugs row 541).
+ */
+static HostError
+txn_runs_unlisted(const txn_runs_pushed_runs_frame_0_t *frame, const RepoRunFile *file, const char *what)
+{
+	size_t		dir_len;
+	const char *dir = repo_Repo_dir(frame->repo, &dir_len);
+	StdPathBuf	manifest;
+	HostError	damaged;
+
+	std_path_join(dir, dir_len, CHUNKS_PACKS_MANIFEST, strlen(CHUNKS_PACKS_MANIFEST), &manifest);
+	damaged = txn_runs_damaged(manifest.bytes.ptr, manifest.bytes.len, file->at, what);
+	std_vec_free_Checked(&manifest.bytes, 1, 1);
+	return damaged;
+}
+
 /* txn_runs_read_whole reads a run's file whole into a buffer, refusing one whose length isn't its entry's as data corruption. */
 static bool
 txn_runs_read_whole(HostIoIo *io, const StdPathBuf *path, uint64 len, StdVec *result, bool *live, HostError *error)
@@ -6159,7 +6472,8 @@ txn_runs_read_whole(HostIoIo *io, const StdPathBuf *path, uint64 len, StdVec *re
 	*live = true;
 	if ((uint64) result->len != len)
 	{
-		*error = txn_runs_corrupt();
+		*error = txn_runs_damaged(path->bytes.ptr, path->bytes.len, Min((uint64) result->len, len),
+								  "the file's length isn't its manifest's");
 		return false;
 	}
 	return true;
@@ -6190,7 +6504,8 @@ txn_runs_spilled_path(txn_runs_pushed_runs_frame_0_t *frame, const TxnRunsNames 
 static bool
 txn_runs_pushed_cuts(txn_runs_pushed_runs_frame_0_t *frame, const TxnRunsNames *names, const RepoRunFile *file)
 {
-	if (!txn_runs_decode_cuts(frame->bytes.ptr, frame->bytes.len, names, file->hash, &frame->rows, frame->error))
+	if (!txn_runs_decode_cuts(&frame->where, frame->bytes.ptr, frame->bytes.len, names, file->hash, &frame->rows,
+							  frame->error))
 		return false;
 	frame->rows_size = sizeof(txn_runs_Cut_t);
 	frame->rows_align = _Alignof(txn_runs_Cut_t);
@@ -6201,9 +6516,9 @@ txn_runs_pushed_cuts(txn_runs_pushed_runs_frame_0_t *frame, const TxnRunsNames *
 		HostStorage storage = {entry->tablespace, frame->repository, entry->relation};
 		uint64		cut;
 
-		if (!txn_runs_counted(entry->cut, frame->page, &cut, frame->error))
+		if (!txn_runs_counted(&frame->where, entry->record, entry->cut, frame->page, &cut, frame->error))
 			return false;
-		txn_state_crash_cut(frame->io, &storage, cut);
+		txn_state_crash_cut(frame->io, &storage, cut, entry->truncated);
 	}
 	return true;
 }
@@ -6212,7 +6527,8 @@ txn_runs_pushed_cuts(txn_runs_pushed_runs_frame_0_t *frame, const TxnRunsNames *
 static bool
 txn_runs_pushed_status(txn_runs_pushed_runs_frame_0_t *frame, const TxnRunsNames *names, const RepoRunFile *file)
 {
-	if (!txn_runs_decode_status(frame->bytes.ptr, frame->bytes.len, names, file->hash, &frame->rows, frame->error))
+	if (!txn_runs_decode_status(&frame->where, frame->bytes.ptr, frame->bytes.len, names, file->hash, &frame->rows,
+								frame->error))
 		return false;
 	frame->rows_size = sizeof(txn_TupleU64OutcomeU64_t);
 	frame->rows_align = _Alignof(txn_TupleU64OutcomeU64_t);
@@ -6291,7 +6607,7 @@ txn_runs_pushed_branch(txn_runs_pushed_runs_frame_0_t *frame, TxnRunsKind kind, 
 			txn_spill_identity_storage(frame->repository);
 		txn_TupleU64KindU32OptionU32_t none = {0};
 
-		return txn_runs_spill_bits(frame->bytes.ptr, frame->bytes.len, &listing.bits, frame->error) &&
+		return txn_runs_spill_bits(&frame->where, frame->bytes.ptr, frame->bytes.len, &listing.bits, frame->error) &&
 			txn_spill_linked(chunks ? &TXN_SPILL_BRANCH_DELTAS_HOME_OPS : &TXN_SPILL_IDENTITY_HOME_OPS, frame->io,
 							 record, &storage, &listing, 1, false, none, frame->error);
 	}
@@ -6354,9 +6670,9 @@ txn_runs_pushed_loading(txn_runs_pushed_runs_frame_0_t *frame, const HostStorage
 /*
  * txn_runs_pushed_spill links a storage's spill file, with its tuple-id file,
  * under the names it was written with, which every listed spill of the
- * storage shares, and counts its versions at its transaction's entry; a
- * fold's residual whose point isn't its storage's newest base's read point
- * is passed over, and the startup records a free space map's spiller.
+ * storage shares, counts its versions at its transaction's entry, and keeps
+ * the tuple id past its rows' and its free space takes', and the startup
+ * records a free space map's spiller.
  */
 static bool
 txn_runs_pushed_spill(txn_runs_pushed_runs_frame_0_t *frame, TxnRunsKind kind, const TxnRunsNames *names,
@@ -6374,27 +6690,11 @@ txn_runs_pushed_spill(txn_runs_pushed_runs_frame_0_t *frame, TxnRunsKind kind, c
 		txn_state_spill_space_loaded(host_shared_Held_record(&frame->loading.held), file->space);
 	else if (txn_state_spill_space(host_shared_Held_record(&frame->loading.held)) != file->space)
 	{
-		*frame->error = txn_runs_corrupt();
+		*frame->error = txn_runs_unlisted(frame, file, "a spill's space isn't its storage's other spills'");
 		return false;
 	}
-	if (from != 0)
-	{
-		bool		some;
-		TxnBaseBase newest;
-		uint64		read = 0;
-
-		if (!txn_state_newest(frame->io, &frame->loading.held, &some, &newest, frame->error))
-			return false;
-		if (some)
-		{
-			read = newest.read;
-			txn_base_Base_drop(&newest);
-		}
-		if (from != read)
-			return true;
-	}
-
-	for (size_t k = 0; kind == TXN_RUNS_KIND_SPILLED_ROWS && k < frame->decoded.keys.len; k++)
+	for (size_t k = 0; (kind == TXN_RUNS_KIND_SPILLED_ROWS || kind == TXN_RUNS_KIND_SPILLED_FREE) &&
+		 k < frame->decoded.keys.len; k++)
 	{
 		const TxnRunsKey *key = &STD_VEC_AT(&frame->decoded.keys, TxnRunsKey, k);
 
@@ -6403,22 +6703,33 @@ txn_runs_pushed_spill(txn_runs_pushed_runs_frame_0_t *frame, TxnRunsKind kind, c
 			TxnMemtableVersionOpRef op = txn_memtable_version_Record_op(&STD_VEC_AT(&key->versions,
 																					TxnMemtableVersionRecord, v));
 			HostRow		tuple;
+			bool		held;
 
-			if (txn_runs_tid(&op, &tuple))
+			if (kind == TXN_RUNS_KIND_SPILLED_FREE)
+			{
+				tuple = txn_memtable_map_taken(op);
+				held = tuple.f0 > 0;
+			}
+			else
+				held = txn_runs_tid(&op, &tuple);
+			if (held)
 				frame->loading.past = Max(frame->loading.past, STD_ADD(u64, tuple.f0, 1, 1591, 53));
 		}
 	}
-	if (!txn_runs_spill_bits(frame->bytes.ptr, frame->bytes.len, &listing[0].bits, frame->error))
+	if (!txn_runs_spill_bits(&frame->where, frame->bytes.ptr, frame->bytes.len, &listing[0].bits, frame->error))
 		return false;
 	if (tuples != NULL)
 	{
 		TxnRunsNames tupled = *names;
+		ChunksErrorWhere where;
 
 		tupled.kind = TXN_RUNS_KIND_SPILLED_TUPLES;
 		txn_runs_spilled_path(frame, &tupled, file->spilled.number);
 		if (!txn_runs_read_whole(frame->io, &frame->path, tuples->len, &frame->tuple_bytes, &frame->tuple_bytes_live,
-								 frame->error) ||
-			!txn_runs_decode_tuples(frame->tuple_bytes.ptr, frame->tuple_bytes.len, &tupled, tuples->hash,
+								 frame->error))
+			return false;
+		where = chunks_error_Where_file(frame->path.bytes.ptr, frame->path.bytes.len, frame->tuple_bytes.ptr, 0);
+		if (!txn_runs_decode_tuples(&where, frame->tuple_bytes.ptr, frame->tuple_bytes.len, &tupled, tuples->hash,
 									&frame->rows, frame->error))
 			return false;
 		frame->rows_live = false;
@@ -6428,14 +6739,13 @@ txn_runs_pushed_spill(txn_runs_pushed_runs_frame_0_t *frame, TxnRunsKind kind, c
 		listing[1].number = file->spilled.number;
 		listing[1].len = tuples->len;
 		listing[1].hash = tuples->hash;
-		if (!txn_runs_spill_bits(frame->tuple_bytes.ptr, frame->tuple_bytes.len, &listing[1].bits, frame->error))
+		if (!txn_runs_spill_bits(&where, frame->tuple_bytes.ptr, frame->tuple_bytes.len, &listing[1].bits,
+								 frame->error))
 			return false;
 		listing_len = 2;
 	}
 	if (!txn_spill_linked(&TXN_SPILL_STATE_HOME_OPS, frame->io, host_shared_Held_record(&frame->loading.held),
 						  &frame->loading.storage, listing, listing_len, false, none, frame->error))
-		return false;
-	if (kind == TXN_RUNS_KIND_SPILLED_FREE && !txn_spill_spilled_free(frame->io, file->spilled.xid, frame->error))
 		return false;
 	if (kind == TXN_RUNS_KIND_SPILLED_ROWS || kind == TXN_RUNS_KIND_SPILLED_ENTRIES ||
 		kind == TXN_RUNS_KIND_SPILLED_VALUES || kind == TXN_RUNS_KIND_SPILLED_FREE)
@@ -6465,6 +6775,7 @@ typedef struct txn_runs_pushed_row_closure_captures_t
 static bool
 txn_runs_pushed_row_closure_0(void *captures, HostIoIo *io, TxnMemtableTablePreparedState *prepared,
 							  HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_runs_pushed_row_closure_captures_t *c = captures;
 	TxnMemtableVersionHandle handle;
@@ -6492,7 +6803,8 @@ txn_runs_pushed_row(txn_runs_pushed_runs_frame_0_t *frame, TxnRunsKind kind, Std
 	{
 		if (frame->loading.has_cut && captures.tuple.f0 >= frame->loading.cut)
 		{
-			*frame->error = txn_runs_corrupt();
+			*frame->error = txn_runs_damaged_in(&frame->where, txn_memtable_version_Record_bytes(version).ptr,
+												"a row's tuple id is past its free space run's counter");
 			return false;
 		}
 		frame->loading.past = Max(frame->loading.past, STD_ADD(u64, captures.tuple.f0, 1, 1642, 61));
@@ -6571,7 +6883,12 @@ txn_runs_pushed_versions(txn_runs_pushed_runs_frame_0_t *frame, TxnRunsKind kind
 	return true;
 }
 
-/* txn_runs_pushed_file pushes one file a manifest names into the delta. */
+/*
+ * txn_runs_pushed_file pushes one file a manifest names into the delta,
+ * passing over a fold's residual whose point isn't its storage's newest saved
+ * base's read point without reading it, so a later spill that takes its name
+ * and is torn by a crash harms no start (bugs row 580).
+ */
 static bool
 txn_runs_pushed_file(txn_runs_pushed_runs_frame_0_t *frame, const RepoRunFile *file)
 {
@@ -6582,7 +6899,7 @@ txn_runs_pushed_file(txn_runs_pushed_runs_frame_0_t *frame, const RepoRunFile *f
 
 	if (!txn_runs_Kind_of(file->kind, &kind))
 	{
-		*frame->error = txn_runs_corrupt();
+		*frame->error = txn_runs_unlisted(frame, file, "a run names no kind");
 		return false;
 	}
 	names.kind = kind;
@@ -6590,8 +6907,24 @@ txn_runs_pushed_file(txn_runs_pushed_runs_frame_0_t *frame, const RepoRunFile *f
 		names.redo = file->spilled.xid;
 	if (txn_runs_Kind_spilled(kind) != file->has_spilled)
 	{
-		*frame->error = txn_runs_corrupt();
+		*frame->error = txn_runs_unlisted(frame, file, "a run's spill doesn't match its kind");
 		return false;
+	}
+	if (file->has_spilled && file->spilled.has_from && file->spilled.from != 0)
+	{
+		bool		some;
+		TxnBaseBase newest;
+		uint64		read = 0;
+
+		if (!txn_state_stored_base(frame->io, frame->repo, frame->reading, &storage, &some, &newest, frame->error))
+			return false;
+		if (some)
+		{
+			read = newest.read;
+			txn_base_Base_drop(&newest);
+		}
+		if (file->spilled.from != read)
+			return true;
 	}
 	if (file->has_spilled)
 		txn_runs_spilled_path(frame, &names, file->spilled.number);
@@ -6605,6 +6938,7 @@ txn_runs_pushed_file(txn_runs_pushed_runs_frame_0_t *frame, const RepoRunFile *f
 	}
 	if (!txn_runs_read_whole(frame->io, &frame->path, file->len, &frame->bytes, &frame->bytes_live, frame->error))
 		return false;
+	frame->where = chunks_error_Where_file(frame->path.bytes.ptr, frame->path.bytes.len, frame->bytes.ptr, 0);
 	if (kind == TXN_RUNS_KIND_STATUS)
 		return txn_runs_pushed_status(frame, &names, file);
 	if (kind == TXN_RUNS_KIND_CUTS)
@@ -6613,10 +6947,11 @@ txn_runs_pushed_file(txn_runs_pushed_runs_frame_0_t *frame, const RepoRunFile *f
 	{
 		if (txn_runs_tupled_rows(&frame->runs->files, file) != NULL)
 			return true;
-		*frame->error = txn_runs_corrupt();
+		*frame->error = txn_runs_unlisted(frame, file, "a tuple ids spill has no rows spill");
 		return false;
 	}
-	if (!txn_runs_decode(frame->bytes.ptr, frame->bytes.len, &names, file->hash, &frame->decoded, frame->error))
+	if (!txn_runs_decode(&frame->where, frame->bytes.ptr, frame->bytes.len, &names, file->hash, &frame->decoded,
+						 frame->error))
 		return false;
 	frame->decoded_live = true;
 	if (kind == TXN_RUNS_KIND_SPILLED_CHUNKS || kind == TXN_RUNS_KIND_CHUNKS || kind == TXN_RUNS_KIND_IDENTITY ||
@@ -6626,9 +6961,10 @@ txn_runs_pushed_file(txn_runs_pushed_runs_frame_0_t *frame, const RepoRunFile *f
 	{
 		uint64		counter;
 
-		if (!txn_runs_counted(frame->decoded.tail.counter, frame->page, &counter, frame->error))
+		if (!txn_runs_counted(&frame->where, (const uint8 *) frame->bytes.ptr + sizeof(TXN_RUNS_MAGIC), frame->decoded.tail.counter,
+							  frame->page, &counter, frame->error))
 			return false;
-		txn_state_crash_cut(frame->io, &storage, counter);
+		txn_state_crash_cut(frame->io, &storage, counter, frame->decoded.tail.truncated);
 	}
 	if (!txn_runs_pushed_loading(frame, &storage))
 		return false;
@@ -6638,8 +6974,11 @@ txn_runs_pushed_file(txn_runs_pushed_runs_frame_0_t *frame, const RepoRunFile *f
 	{
 		uint64		counter;
 
-		if (!txn_runs_counted(frame->decoded.tail.counter, frame->page, &counter, frame->error) ||
-			!txn_insert_loaded(frame->io, TREES_STORE_READER_NODE_STORE(&frame->store), &frame->loading.held,
+		if (!txn_runs_counted(&frame->where, (const uint8 *) frame->bytes.ptr + sizeof(TXN_RUNS_MAGIC), frame->decoded.tail.counter,
+							  frame->page, &counter, frame->error))
+			return false;
+		txn_state_cut_loaded(host_shared_Held_record(&frame->loading.held), counter, frame->decoded.tail.truncated);
+		if (!txn_insert_loaded(frame->io, TREES_STORE_READER_NODE_STORE(&frame->store), &frame->loading.held,
 							   frame->page, counter, frame->error))
 			return false;
 		frame->loading.has_cut = true;
@@ -7046,6 +7385,9 @@ txn_runs_loaded(HostIoIo *io, const TxnInsertPage *page, HostError *error)
 #include "doltgres/txn/free_space.h"
 #include "doltgres/txn/memtable/testing.h"
 
+/* TXN_RUNS_TESTS_IN is where a test's bytes no file holds came from, base their first. */
+#define TXN_RUNS_TESTS_IN(base) CHUNKS_ERROR_IN_MEMORY("a test's run", base)
+
 /* TXN_RUNS_TESTS_NAMES is NAMES, a test's run of a storage's rows. */
 static const TxnRunsNames TXN_RUNS_TESTS_NAMES = {.kind = TXN_RUNS_KIND_ROWS, .persistence = TXN_STATE_PERSISTENCE_PERMANENT,
 .tablespace = 1663, .database = 9400, .relation = 16384, .redo = UINT64CONST(0x100000a28)};
@@ -7332,7 +7674,7 @@ test_txn_runs_tests_a_runs_file_reads_back_as_written(void)
 	StdVec		read;
 	StdVec		wanted;
 
-	if (!txn_runs_decode(bytes.ptr, bytes.len, &TXN_RUNS_TESTS_NAMES, txn_runs_tests_sum(&bytes), &decoded, &error))
+	if (!txn_runs_decode(TXN_RUNS_TESTS_IN(bytes.ptr), bytes.ptr, bytes.len, &TXN_RUNS_TESTS_NAMES, txn_runs_tests_sum(&bytes), &decoded, &error))
 		STD_RESULT_EXPECT_FAILED(1849, 14, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	std_vec_with_capacity_Checked(&read, decoded.keys.len, sizeof(txn_runs_tests_chain_t),
@@ -7417,7 +7759,7 @@ txn_runs_tests_keys_len(uint32 line, uint32 col, const StdVec *bytes, const TxnR
 	HostError	error;
 	size_t		len;
 
-	if (!txn_runs_decode(bytes->ptr, bytes->len, names, txn_runs_tests_sum(bytes), &decoded, &error))
+	if (!txn_runs_decode(TXN_RUNS_TESTS_IN(bytes->ptr), bytes->ptr, bytes->len, names, txn_runs_tests_sum(bytes), &decoded, &error))
 		STD_RESULT_EXPECT_FAILED(line, col, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	len = decoded.keys.len;
@@ -7594,7 +7936,7 @@ test_txn_runs_tests_a_runs_decoder_refuses_what_isnt_its_run(void)
 		StdBytes	sqlstate;
 		StdBytes	wanted = {(const uint8 *) "XX001", 5};
 
-		if (txn_runs_decode(cases[at].ptr, cases[at].len, cases_names[at], txn_runs_tests_sum(&cases[at]), &decoded,
+		if (txn_runs_decode(TXN_RUNS_TESTS_IN(cases[at].ptr), cases[at].ptr, cases[at].len, cases_names[at], txn_runs_tests_sum(&cases[at]), &decoded,
 							&error))
 		{
 			txn_runs_Decoded_drop(&decoded);
@@ -7617,7 +7959,7 @@ test_txn_runs_tests_a_runs_decoder_refuses_what_isnt_its_run(void)
 	}
 	len = txn_runs_tests_keys_len(1942, 54, &good, names);
 	STD_ASSERT_EQ(1942, 9, len == 1, &len, std_usize_Debug_fmt, &count_one, std_usize_Debug_fmt);
-	refused = !txn_runs_decode(good.ptr, good.len, names, txn_runs_tests_sum(&good) ^ 1, &decoded, &error);
+	refused = !txn_runs_decode(TXN_RUNS_TESTS_IN(good.ptr), good.ptr, good.len, names, txn_runs_tests_sum(&good) ^ 1, &decoded, &error);
 	if (refused)
 		host_Error_drop(&error);
 	else
@@ -7629,7 +7971,7 @@ test_txn_runs_tests_a_runs_decoder_refuses_what_isnt_its_run(void)
 		StdTupleRef left;
 		StdTupleRef right;
 
-		if (!txn_runs_decode(cut_file.ptr, cut_file.len, &free_run, txn_runs_tests_sum(&cut_file), &decoded, &error))
+		if (!txn_runs_decode(TXN_RUNS_TESTS_IN(cut_file.ptr), cut_file.ptr, cut_file.len, &free_run, txn_runs_tests_sum(&cut_file), &decoded, &error))
 			STD_RESULT_EXPECT_FAILED(1945, 51, "called `Result::unwrap()` on an `Err` value", &error,
 									 host_Error_Debug_fmt);
 		left = STD_TUPLE(2, STD_ITEM(&decoded.tail, txn_runs_tests_Tail_Debug_fmt),
@@ -7817,7 +8159,7 @@ test_txn_runs_tests_a_checkpoints_runs_hold_each_trees_versions(void)
 	}
 	names.database = 9410;
 	names.redo = redo;
-	if (!txn_runs_decode(bytes.ptr, bytes.len, &names, STD_VEC_AT(&runs.files, RepoRunFile, 0).hash, &decoded,
+	if (!txn_runs_decode(TXN_RUNS_TESTS_IN(bytes.ptr), bytes.ptr, bytes.len, &names, STD_VEC_AT(&runs.files, RepoRunFile, 0).hash, &decoded,
 						 &error))
 		STD_RESULT_EXPECT_FAILED(1991, 14, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
@@ -8070,6 +8412,7 @@ typedef struct txn_runs_tests_loaded_captures_t
 static bool
 txn_runs_tests_rowed(HostIoIo *io, TxnMemtableTablePreparedState *prepared, HostRow tid,
 					 const TxnMemtableVersionChange *change, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnStatusRoomed roomed = {0};
 	TxnMemtableVersionHandle handle;
@@ -8081,6 +8424,7 @@ txn_runs_tests_rowed(HostIoIo *io, TxnMemtableTablePreparedState *prepared, Host
 /* txn_runs_tests_first_prepared is the loader case's first prepare: the free space map's and the value map's entries, then the row. */
 static bool
 txn_runs_tests_first_prepared(void *captures, HostIoIo *io, TxnMemtableTablePreparedState *prepared, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	const txn_runs_tests_loaded_captures_t *c = captures;
 	StdBytes	values[2] = {{c->free->ptr, c->free->len}, {(const uint8 *) "value", 5}};
@@ -8104,6 +8448,7 @@ txn_runs_tests_first_prepared(void *captures, HostIoIo *io, TxnMemtableTablePrep
 static bool
 txn_runs_tests_second_prepared(void *captures, HostIoIo *io, TxnMemtableTablePreparedState *prepared,
 							   HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostRow		tid = {5};
 
@@ -8122,6 +8467,7 @@ typedef struct txn_runs_tests_chunk_captures_t
 static bool
 txn_runs_tests_chunk_prepared(void *captures, HostIoIo *io, TxnMemtableTablePreparedBranchDeltas *prepared,
 							  HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	const txn_runs_tests_chunk_captures_t *c = captures;
 	TxnMemtableVersionWriter none = TXN_MEMTABLE_VERSION_NO_TRANSACTION;
@@ -8612,6 +8958,7 @@ typedef struct txn_runs_tests_cut_captures_t
 /* txn_runs_tests_cut_prepared is the cut case's prepare: the free space map's entry, then the row. */
 static bool
 txn_runs_tests_cut_prepared(void *captures, HostIoIo *io, TxnMemtableTablePreparedState *prepared, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_runs_tests_cut_captures_t *c = captures;
 	TxnMemtableMapTaken taken;
@@ -9229,6 +9576,18 @@ txn_runs_tests_sqlstate_is(uint32 line, uint32 col, HostError *refused)
 	host_Error_drop(refused);
 }
 
+/* txn_runs_tests_damaged_is asserts at its place that a refusal is XX001 with a message, and drops the refusal. */
+static void
+txn_runs_tests_damaged_is(uint32 line, HostError *refused, const char *message)
+{
+	StdStr		got = host_Error_message(refused);
+	StdStr		wanted = {message, strlen(message)};
+
+	STD_ASSERT_EQ(line, 0, got.len == wanted.len && memcmp(got.ptr, wanted.ptr, got.len) == 0, &got,
+				  std_str_Debug_fmt, &wanted, std_str_Debug_fmt);
+	txn_runs_tests_sqlstate_is(line, 0, refused);
+}
+
 /* txn_runs_tests_reopened opens a test's repository of a database again, as the manifest case's reopened closure does. */
 static RepoRepo
 txn_runs_tests_reopened(HostIoIo *io, uint32 database)
@@ -9641,6 +10000,7 @@ typedef struct txn_runs_tests_row_captures_t
 /* txn_runs_tests_row_prepared is the counters case's prepare: the storage's row at its tuple id. */
 static bool
 txn_runs_tests_row_prepared(void *captures, HostIoIo *io, TxnMemtableTablePreparedState *prepared, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	const txn_runs_tests_row_captures_t *c = captures;
 
@@ -10189,7 +10549,7 @@ test_txn_runs_tests_a_status_run_reads_back_its_outcomes_and_refuses_what_isnt_o
 	std_u32_to_le_bytes(0x0c00, word);
 	std_slice_to_vec_Checked(&short_word, word, 4, 1, 1);
 	good = txn_runs_tests_status_file(&status, good_xids, goods, ones, 2);
-	if (!txn_runs_decode_status(good.ptr, good.len, &status, txn_runs_tests_sum(&good), &decoded, &error))
+	if (!txn_runs_decode_status(TXN_RUNS_TESTS_IN(good.ptr), good.ptr, good.len, &status, txn_runs_tests_sum(&good), &decoded, &error))
 		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	{
@@ -10209,13 +10569,13 @@ test_txn_runs_tests_a_status_run_reads_back_its_outcomes_and_refuses_what_isnt_o
 													   cases[at].versions_lens, cases[at].len);
 
 		STD_ASSERT(__LINE__, 0,
-				   !txn_runs_decode_status(bytes.ptr, bytes.len, &status, txn_runs_tests_sum(&bytes), &decoded,
+				   !txn_runs_decode_status(TXN_RUNS_TESTS_IN(bytes.ptr), bytes.ptr, bytes.len, &status, txn_runs_tests_sum(&bytes), &decoded,
 										   &error),
 				   "the status run decoder refuses a case");
 		txn_runs_tests_sqlstate_is(__LINE__, 0, &error);
 		std_vec_free_Checked(&bytes, 1, 1);
 	}
-	STD_ASSERT(__LINE__, 0, !txn_runs_decode(good.ptr, good.len, &status, txn_runs_tests_sum(&good), &runs, &error),
+	STD_ASSERT(__LINE__, 0, !txn_runs_decode(TXN_RUNS_TESTS_IN(good.ptr), good.ptr, good.len, &status, txn_runs_tests_sum(&good), &runs, &error),
 			   "decode refuses a status run as a run of versions");
 	txn_runs_tests_sqlstate_is(__LINE__, 0, &error);
 	std_vec_free_Checked(&good, 1, 1);
@@ -10406,7 +10766,7 @@ test_txn_runs_tests_an_entries_run_reads_its_entries_and_refuses_heap_bytes_tupl
 	for (size_t k = 0; k < lengthof(reads); k++)
 		read[k] = txn_runs_tests_entry_version(&reads[k]);
 	good = txn_runs_tests_entries_file(&entries, read, lengthof(read));
-	if (!txn_runs_decode(good.ptr, good.len, &entries, txn_runs_tests_sum(&good), &decoded, &error))
+	if (!txn_runs_decode(TXN_RUNS_TESTS_IN(good.ptr), good.ptr, good.len, &entries, txn_runs_tests_sum(&good), &decoded, &error))
 		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	STD_ASSERT(__LINE__, 0, decoded.keys.len == 1 && STD_VEC_AT(&decoded.keys, TxnRunsKey, 0).versions.len == 4,
@@ -10435,7 +10795,7 @@ test_txn_runs_tests_an_entries_run_reads_its_entries_and_refuses_heap_bytes_tupl
 		StdVec		bytes = txn_runs_tests_entries_file(&entries, &one, 1);
 
 		STD_ASSERT(__LINE__, 0,
-				   !txn_runs_decode(bytes.ptr, bytes.len, &entries, txn_runs_tests_sum(&bytes), &decoded, &error),
+				   !txn_runs_decode(TXN_RUNS_TESTS_IN(bytes.ptr), bytes.ptr, bytes.len, &entries, txn_runs_tests_sum(&bytes), &decoded, &error),
 				   "the entries run decoder refuses a case");
 		txn_runs_tests_sqlstate_is(__LINE__, 0, &error);
 		std_vec_free_Checked(&bytes, 1, 1);
@@ -10597,7 +10957,7 @@ test_txn_runs_tests_a_runs_decoder_takes_a_rows_ender_only_on_a_transactions_tak
 		StdVec		bytes = txn_runs_tests_file(&cases_names[at], &keyed, 1);
 
 		STD_ASSERT(__LINE__, 0,
-				   !txn_runs_decode(bytes.ptr, bytes.len, &cases_names[at], txn_runs_tests_sum(&bytes), &decoded,
+				   !txn_runs_decode(TXN_RUNS_TESTS_IN(bytes.ptr), bytes.ptr, bytes.len, &cases_names[at], txn_runs_tests_sum(&bytes), &decoded,
 									&error),
 				   "the decoder refuses an ender off a transaction's take");
 		txn_runs_tests_sqlstate_is(__LINE__, 0, &error);
@@ -10610,7 +10970,7 @@ test_txn_runs_tests_a_runs_decoder_takes_a_rows_ender_only_on_a_transactions_tak
 
 		taken = txn_runs_tests_file(&free, &keyed, 1);
 	}
-	if (!txn_runs_decode(taken.ptr, taken.len, &free, txn_runs_tests_sum(&taken), &decoded, &error))
+	if (!txn_runs_decode(TXN_RUNS_TESTS_IN(taken.ptr), taken.ptr, taken.len, &free, txn_runs_tests_sum(&taken), &decoded, &error))
 		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	STD_ASSERT(__LINE__, 0,
@@ -10634,6 +10994,7 @@ txn_runs_tests_row_one(void *captures)
 /* txn_runs_tests_ender_prepared is the ender case's prepare: the free space entry's take by xid 7 naming tuple id 1. */
 static bool
 txn_runs_tests_ender_prepared(void *captures, HostIoIo *io, TxnMemtableTablePreparedState *prepared, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableVersionWriter writer = {.xid = 7};
 	HostRow		none = {0};
@@ -10641,7 +11002,7 @@ txn_runs_tests_ender_prepared(void *captures, HostIoIo *io, TxnMemtableTablePrep
 	TxnStatusRoomed unroomed = {0};
 
 	return txn_memtable_map_took_Unit(HOST_IO_IO_TAKES_SHORT(io), prepared, 0, writer, false, unroomed, false, 0, false,
-									  none, 0, false,
+									  none, 0, 0, false,
 									  NULL, 0, NULL, txn_runs_tests_put_step, captures, NULL, txn_runs_tests_row_one, NULL,
 									  NULL, txn_runs_tests_nothing, NULL, NULL, &taken, error);
 }
@@ -10863,7 +11224,7 @@ test_txn_runs_tests_an_entries_runs_header_holds_its_table_and_index(void)
 
 		good = txn_runs_tests_file(&entries, &keyed, 1);
 	}
-	if (!txn_runs_decode(good.ptr, good.len, &entries, txn_runs_tests_sum(&good), &decoded, &error))
+	if (!txn_runs_decode(TXN_RUNS_TESTS_IN(good.ptr), good.ptr, good.len, &entries, txn_runs_tests_sum(&good), &decoded, &error))
 		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	STD_ASSERT(__LINE__, 0, decoded.tail.tag == TXN_RUNS_TAIL_INDEX && decoded.tail.table == 16385 &&
@@ -10875,7 +11236,7 @@ test_txn_runs_tests_an_entries_runs_header_holds_its_table_and_index(void)
 
 		rows = txn_runs_tests_file(&rows_names, &keyed, 1);
 	}
-	if (!txn_runs_decode(rows.ptr, rows.len, &rows_names, txn_runs_tests_sum(&rows), &decoded, &error))
+	if (!txn_runs_decode(TXN_RUNS_TESTS_IN(rows.ptr), rows.ptr, rows.len, &rows_names, txn_runs_tests_sum(&rows), &decoded, &error))
 		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	STD_ASSERT(__LINE__, 0, decoded.tail.tag == TXN_RUNS_TAIL_NONE, "decode(&rows).tail == Tail::None");
@@ -10893,7 +11254,7 @@ test_txn_runs_tests_an_entries_runs_header_holds_its_table_and_index(void)
 	for (size_t at = 0; at < lengthof(cases); at++)
 	{
 		STD_ASSERT(__LINE__, 0,
-				   !txn_runs_decode(cases[at].ptr, cases[at].len, &cases_names[at], txn_runs_tests_sum(&cases[at]),
+				   !txn_runs_decode(TXN_RUNS_TESTS_IN(cases[at].ptr), cases[at].ptr, cases[at].len, &cases_names[at], txn_runs_tests_sum(&cases[at]),
 									&decoded, &error),
 				   "the decoder refuses a header whose tail isn't its kind's");
 		txn_runs_tests_sqlstate_is(__LINE__, 0, &error);
@@ -10922,7 +11283,7 @@ txn_runs_tests_sum_spill(const StdVec *bytes)
 
 /*
  * Bugs row 74's spill: a spill's file reads back as written, its index naming
- * the first key frame and one at or past each 64 KiB step after it, each
+ * the first key frame and one at or past each stride's step after it, each
  * entry's key that frame's.
  */
 void
@@ -10956,7 +11317,7 @@ test_txn_runs_tests_a_spills_file_reads_back_with_its_index(void)
 		keyed[key].versions_len = 2;
 	}
 	bytes = txn_runs_tests_file(&TXN_RUNS_TESTS_SPILLED, keyed, lengthof(keyed));
-	if (!txn_runs_decode(bytes.ptr, bytes.len, &TXN_RUNS_TESTS_SPILLED, txn_runs_tests_sum_spill(&bytes), &decoded,
+	if (!txn_runs_decode(TXN_RUNS_TESTS_IN(bytes.ptr), bytes.ptr, bytes.len, &TXN_RUNS_TESTS_SPILLED, txn_runs_tests_sum_spill(&bytes), &decoded,
 						 &error))
 		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
@@ -10972,8 +11333,9 @@ test_txn_runs_tests_a_spills_file_reads_back_with_its_index(void)
 	std_vec_new(&entries, sizeof(txn_TupleRefSliceU8U64_t), _Alignof(txn_TupleRefSliceU8U64_t));
 	body.ptr = (const uint8 *) bytes.ptr + sizeof(TXN_RUNS_MAGIC);
 	body.len = bytes.len - sizeof(TXN_RUNS_MAGIC);
-	if (!txn_runs_spill_tail(body, &index_at, &filter_at, &error) ||
-		!txn_runs_tree(body.ptr + index_at, filter_at - index_at, (uint64) index_at + sizeof(TXN_RUNS_MAGIC), NULL,
+	if (!txn_runs_spill_tail(TXN_RUNS_TESTS_IN(bytes.ptr), body, &index_at, &filter_at, &error) ||
+		!txn_runs_tree(TXN_RUNS_TESTS_IN(bytes.ptr), body.ptr + index_at, filter_at - index_at,
+					   (uint64) index_at + sizeof(TXN_RUNS_MAGIC), NULL,
 					   &entries, &error))
 		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
@@ -10998,8 +11360,10 @@ test_txn_runs_tests_a_spills_file_reads_back_with_its_index(void)
 		size_t		cursor = 0;
 		size_t		len;
 
-		if (!txn_runs_frame(bytes.ptr, bytes.len, (size_t) entry->f1, &record, &next, &error) ||
-			!txn_runs_varint(record, &cursor, &len, &error) || !txn_runs_part(record, &cursor, len, &key, &error))
+		if (!txn_runs_frame(TXN_RUNS_TESTS_IN(bytes.ptr), bytes.ptr, bytes.len, (size_t) entry->f1, &record, &next,
+							&error) ||
+			!txn_runs_varint(TXN_RUNS_TESTS_IN(bytes.ptr), record, &cursor, &len, &error) ||
+			!txn_runs_part(TXN_RUNS_TESTS_IN(bytes.ptr), record, &cursor, len, &key, &error))
 			STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
 									 host_Error_Debug_fmt);
 		STD_ASSERT(__LINE__, 0, key.len == entry->f0.len && memcmp(key.ptr, entry->f0.ptr, key.len) == 0,
@@ -11096,7 +11460,7 @@ test_txn_runs_tests_a_spills_decoder_refuses_another_writer_and_a_wrong_index(vo
 	frames[1] = txn_runs_tests_keyed((const uint8 *) "b", 1, &versions[1], 1);
 	frames[2] = txn_runs_tests_keyed((const uint8 *) "b", 1, &versions[2], 1);
 	good = txn_runs_tests_spill_raw(&TXN_RUNS_TESTS_SPILLED, frames, 2, both, lengthof(both), 2);
-	if (!txn_runs_decode(good.ptr, good.len, &TXN_RUNS_TESTS_SPILLED, txn_runs_tests_sum_spill(&good), &decoded,
+	if (!txn_runs_decode(TXN_RUNS_TESTS_IN(good.ptr), good.ptr, good.len, &TXN_RUNS_TESTS_SPILLED, txn_runs_tests_sum_spill(&good), &decoded,
 						 &error))
 		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
@@ -11113,7 +11477,7 @@ test_txn_runs_tests_a_spills_decoder_refuses_another_writer_and_a_wrong_index(vo
 	for (size_t at = 0; at < lengthof(refused); at++)
 	{
 		STD_ASSERT(__LINE__, 0,
-				   !txn_runs_decode(refused[at].ptr, refused[at].len, &TXN_RUNS_TESTS_SPILLED,
+				   !txn_runs_decode(TXN_RUNS_TESTS_IN(refused[at].ptr), refused[at].ptr, refused[at].len, &TXN_RUNS_TESTS_SPILLED,
 									txn_runs_tests_sum_spill(&refused[at]), &decoded, &error),
 				   "the spill decoder refuses a case");
 		txn_runs_tests_sqlstate_is(__LINE__, 0, &error);
@@ -11129,98 +11493,139 @@ test_txn_runs_tests_a_spills_decoder_refuses_another_writer_and_a_wrong_index(vo
 
 /*
  * txn_runs_tests_spill_key reads a key from key frames' bytes as a point
- * fetch reads a chunk, its spans and then the key's, answering whether it
- * read, how many keys it kept, how many versions, and whether the one
- * version is the expected one.
+ * fetch reads a chunk, as far as the key and then the key's records,
+ * answering whether it read, how many keys it kept, how many versions, and
+ * whether the one version is the expected one.
  */
 static bool
 txn_runs_tests_spill_key(const StdVec *frames, const char *key, size_t *keys, size_t *versions, const StdVec *expected,
 						 bool *same, HostError *error)
 {
 	StdVec		spans;
+	size_t		to;
+	const TxnRunsSpan *span = NULL;
 	StdVec		read;
 
 	*keys = 0;
 	*versions = 0;
 	*same = false;
-	if (!txn_runs_spill_spans_of(&TXN_RUNS_TESTS_SPILLED, frames->ptr, frames->len, &spans, error))
+	std_vec_new(&spans, sizeof(TxnRunsSpan), _Alignof(TxnRunsSpan));
+	if (!txn_runs_spill_walked(TXN_RUNS_TESTS_IN(frames->ptr), &TXN_RUNS_TESTS_SPILLED, frames->ptr, frames->len, 0,
+							   true, (const uint8 *) key, strlen(key), &spans, &to, error))
+	{
+		std_vec_free_Checked(&spans, sizeof(TxnRunsSpan), _Alignof(TxnRunsSpan));
 		return false;
+	}
 	for (size_t k = 0; k < spans.len; k++)
 	{
-		const TxnRunsSpan *span = &STD_VEC_AT(&spans, TxnRunsSpan, k);
+		const TxnRunsSpan *walked = &STD_VEC_AT(&spans, TxnRunsSpan, k);
 
-		if (span->key_len != strlen(key) || memcmp((const uint8 *) frames->ptr + span->key_at, key, span->key_len) != 0)
-			continue;
-		if (!txn_runs_spill_spanned(&TXN_RUNS_TESTS_SPILLED, frames->ptr, *span, &read, error))
-		{
-			std_vec_free_Checked(&spans, sizeof(TxnRunsSpan), _Alignof(TxnRunsSpan));
-			return false;
-		}
-		*keys = 1;
-		*versions = read.len;
-		*same = read.len == 1 && STD_VEC_AT(&read, StdVec, 0).len == expected->len &&
-			memcmp(STD_VEC_AT(&read, StdVec, 0).ptr, expected->ptr, expected->len) == 0;
-		for (size_t v = 0; v < read.len; v++)
-			std_vec_free_Checked(&STD_VEC_AT(&read, StdVec, v), 1, 1);
-		std_vec_free_Checked(&read, sizeof(StdVec), _Alignof(StdVec));
+		if (walked->key_len == strlen(key) && memcmp((const uint8 *) frames->ptr + walked->key_at, key,
+													 walked->key_len) == 0)
+			span = walked;
+	}
+	if (span == NULL)
+	{
+		std_vec_free_Checked(&spans, sizeof(TxnRunsSpan), _Alignof(TxnRunsSpan));
+		return true;
+	}
+	if (!txn_runs_spill_spanned(TXN_RUNS_TESTS_IN(frames->ptr), &TXN_RUNS_TESTS_SPILLED, frames->ptr, *span, &read,
+								error))
+	{
+		std_vec_free_Checked(&spans, sizeof(TxnRunsSpan), _Alignof(TxnRunsSpan));
+		return false;
 	}
 	std_vec_free_Checked(&spans, sizeof(TxnRunsSpan), _Alignof(TxnRunsSpan));
+	*keys = 1;
+	*versions = read.len;
+	*same = read.len == 1 && STD_VEC_AT(&read, StdVec, 0).len == expected->len &&
+		memcmp(STD_VEC_AT(&read, StdVec, 0).ptr, expected->ptr, expected->len) == 0;
+	for (size_t v = 0; v < read.len; v++)
+		std_vec_free_Checked(&STD_VEC_AT(&read, StdVec, v), 1, 1);
+	std_vec_free_Checked(&read, sizeof(StdVec), _Alignof(StdVec));
 	return true;
 }
 
 /*
- * Bugs row 479's case: a point fetch's read of a spill's chunk keeps the
- * asked key's versions alone, none for a key the chunk doesn't hold, and its
- * walk of the chunk refuses as XX001 a chunk whose other key's record length
- * runs past its frame under a valid xxh3, as a read of the whole chunk does.
+ * Bugs rows 479 and 527's case: a point fetch's read of a spill's chunk keeps
+ * the asked key's versions alone, none for a key the chunk doesn't hold, and
+ * walks the chunk only as far as the first frame past its key, so a frame
+ * further on whose record length runs past it under a valid xxh3, or whose
+ * bytes its xxh3 refuses, leaves the fetch its answer, and a read that
+ * reaches that frame refuses it as XX001, naming the damaged part's offset
+ * or the frame's (bugs row 533).
  */
 void
-test_txn_runs_tests_a_spill_key_read_keeps_its_key_and_checks_every_keys_lengths(void)
+test_txn_runs_tests_a_spill_key_read_keeps_its_key_and_checks_the_frames_up_to_it(void)
 {
-	StdVec		versions[2];
-	StdVec		frames[2];
+	static const char *const named[3] = {"a", "b", "c"};
+	StdVec		versions[3];
+	StdVec		frames[3];
 	StdVec		good;
 	StdVec		bad;
 	StdVec		broken;
 	size_t		keys;
 	size_t		read;
 	bool		same;
+	size_t		c_at;
+	char		messages[2][100];
 	HostError	error;
 
-	versions[0] = txn_runs_tests_record(742, (const uint8 *) "1", 1, false, 0);
-	versions[1] = txn_runs_tests_record(742, (const uint8 *) "2", 1, false, 0);
-	frames[0] = txn_runs_tests_keyed((const uint8 *) "a", 1, &versions[0], 1);
-	frames[1] = txn_runs_tests_keyed((const uint8 *) "b", 1, &versions[1], 1);
 	std_vec_new(&good, 1, 1);
-	txn_runs_framed(&good, frames[0].ptr, frames[0].len);
-	txn_runs_framed(&good, frames[1].ptr, frames[1].len);
-	for (size_t k = 0; k < 2; k++)
+	for (size_t k = 0; k < 3; k++)
 	{
-		const char *key = k == 0 ? "a" : "b";
+		uint8		value = (uint8) ('1' + k);
 
-		STD_ASSERT(0, 0, txn_runs_tests_spill_key(&good, key, &keys, &read, &versions[k], &same, &error),
+		versions[k] = txn_runs_tests_record(742, &value, 1, false, 0);
+		frames[k] = txn_runs_tests_keyed((const uint8 *) named[k], 1, &versions[k], 1);
+		txn_runs_framed(&good, frames[k].ptr, frames[k].len);
+	}
+	for (size_t k = 0; k < 3; k++)
+	{
+		STD_ASSERT(0, 0, txn_runs_tests_spill_key(&good, named[k], &keys, &read, &versions[k], &same, &error),
 				   "a read of a key the chunk holds succeeds");
 		STD_ASSERT(0, 0, keys == 1 && read == 1 && same, "it keeps the key's one version");
 	}
-	STD_ASSERT(0, 0, txn_runs_tests_spill_key(&good, "c", &keys, &read, &versions[0], &same, &error),
+	STD_ASSERT(0, 0, txn_runs_tests_spill_key(&good, "d", &keys, &read, &versions[0], &same, &error),
 			   "a read of a key the chunk doesn't hold succeeds");
 	STD_ASSERT(0, 0, keys == 0, "it keeps no key");
 	std_vec_new(&broken, 1, 1);
 	chunks_varint_put_varint(&broken, 1);
-	std_vec_u8_push_Checked(&broken, 'b');
+	std_vec_u8_push_Checked(&broken, 'c');
 	chunks_varint_put_varint(&broken, 1);
 	chunks_varint_put_varint(&broken, 200);
 	std_vec_u8_push_Checked(&broken, 'x');
 	std_vec_new(&bad, 1, 1);
 	txn_runs_framed(&bad, frames[0].ptr, frames[0].len);
+	txn_runs_framed(&bad, frames[1].ptr, frames[1].len);
+	c_at = bad.len;
 	txn_runs_framed(&bad, broken.ptr, broken.len);
-	STD_ASSERT(0, 0, !txn_runs_tests_spill_key(&bad, "a", &keys, &read, &versions[0], &same, &error),
-			   "a read of a key refuses a chunk whose other key's length runs past its frame");
-	txn_runs_tests_sqlstate_is(__LINE__, 0, &error);
+	snprintf(messages[0], sizeof(messages[0]),
+			 "a test's run is damaged at offset %zu, a part runs past the end of its record", c_at + 6);
+	snprintf(messages[1], sizeof(messages[1]), "a test's run is damaged at offset %zu, a frame's xxh3 doesn't match",
+			 c_at);
+	for (int damage = 0; damage < 2; damage++)
+	{
+		if (damage == 1)
+		{
+			bad.len = 0;
+			std_vec_extend_from_slice_Checked(&bad, good.ptr, good.len, 1, 1);
+			((uint8 *) bad.ptr)[bad.len - 9] ^= 1;
+		}
+		STD_ASSERT(0, 0, txn_runs_tests_spill_key(&bad, "a", &keys, &read, &versions[0], &same, &error),
+				   "a read of a key two frames before a damaged frame succeeds");
+		STD_ASSERT(0, 0, keys == 1 && read == 1 && same, "it keeps the key's one version");
+		STD_ASSERT(0, 0, !txn_runs_tests_spill_key(&bad, "b", &keys, &read, &versions[1], &same, &error),
+				   "a read of the key just before a damaged frame reaches it and refuses it");
+		txn_runs_tests_damaged_is(__LINE__, &error, messages[damage]);
+		STD_ASSERT(0, 0, !txn_runs_tests_spill_key(&bad, "c", &keys, &read, &versions[2], &same, &error),
+				   "a read of the damaged frame's key refuses it");
+		txn_runs_tests_damaged_is(__LINE__, &error, messages[damage]);
+	}
 	std_vec_free_Checked(&broken, 1, 1);
 	std_vec_free_Checked(&bad, 1, 1);
 	std_vec_free_Checked(&good, 1, 1);
-	for (size_t k = 0; k < 2; k++)
+	for (size_t k = 0; k < 3; k++)
 	{
 		std_vec_free_Checked(&frames[k], 1, 1);
 		std_vec_free_Checked(&versions[k], 1, 1);
@@ -11268,7 +11673,7 @@ test_txn_runs_tests_an_identity_spill_reads_its_pairs_and_refuses_another_writer
 		read[k] = txn_runs_tests_identity_version(742, &reads[k]);
 	frame = txn_runs_tests_keyed((const uint8 *) "a", 1, read, lengthof(read));
 	good = txn_runs_tests_spill_raw(&identity, &frame, 1, first, lengthof(first), 2);
-	if (!txn_runs_decode(good.ptr, good.len, &identity, txn_runs_tests_sum_spill(&good), &decoded, &error))
+	if (!txn_runs_decode(TXN_RUNS_TESTS_IN(good.ptr), good.ptr, good.len, &identity, txn_runs_tests_sum_spill(&good), &decoded, &error))
 		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	STD_ASSERT(__LINE__, 0, decoded.keys.len == 1 && STD_VEC_AT(&decoded.keys, TxnRunsKey, 0).versions.len == 2,
@@ -11283,7 +11688,7 @@ test_txn_runs_tests_an_identity_spill_reads_its_pairs_and_refuses_another_writer
 		StdVec		bytes = txn_runs_tests_spill_raw(&identity, &keyed, 1, first, lengthof(first), 1);
 
 		STD_ASSERT(__LINE__, 0,
-				   !txn_runs_decode(bytes.ptr, bytes.len, &identity, txn_runs_tests_sum_spill(&bytes), &decoded,
+				   !txn_runs_decode(TXN_RUNS_TESTS_IN(bytes.ptr), bytes.ptr, bytes.len, &identity, txn_runs_tests_sum_spill(&bytes), &decoded,
 									&error),
 				   "the identity spill decoder refuses a case");
 		txn_runs_tests_sqlstate_is(__LINE__, 0, &error);
@@ -11466,9 +11871,6 @@ test_txn_runs_tests_a_checkpoint_names_a_running_spill_and_a_start_links_it_back
 	STD_ASSERT(__LINE__, 0, some && entry.count == 3, "status::lookup(io, mine).unwrap().map(|e| e.count) == Some(3)");
 	STD_ASSERT_EQ_U64(__LINE__, 0, txn_runs_tests_spill_files(io, 9748), 2);
 	simc_abort(mine);
-	if (!txn_spill_aborted(io, mine.f0, &storage, 1, 0, &error))
-		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
-								 host_Error_Debug_fmt);
 	for (size_t k = 0; k < lengthof(later); k++)
 	{
 		simc_checkpointed(later[k][0]);
@@ -11492,6 +11894,7 @@ test_txn_runs_tests_a_checkpoint_names_a_running_spill_and_a_start_links_it_back
 static bool
 txn_runs_tests_entry_prepared(void *captures, HostIoIo *io, TxnMemtableTablePreparedState *prepared,
 							  HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnStatusRoomed roomed = {0};
 	TxnMemtableVersionHandle handle;
@@ -11730,7 +12133,7 @@ txn_runs_tests_merge_merger(void *captures, HostIoIo *io, HostError *error)
 		return false;
 	STD_ASSERT(__LINE__, 0, spilled, "crate::spill::spilled(io, &storage, Of::Rows, mine)?");
 	simc_abort(xid);
-	return txn_spill_aborted(io, c->xid, &c->storage, 1, 0, error);
+	return true;
 }
 
 /* txn_runs_tests_merge_checkpointer runs two checkpoints. */
@@ -11864,7 +12267,7 @@ txn_runs_tests_part_holder(void *captures, HostIoIo *io, HostError *error)
 	if (ok && host_pause(HOST_SHARED_IO_PAUSES(io), "doltgres-spill-case-held", error))
 	{
 		simc_abort(xid);
-		ok = txn_written_aborted(io, 0, error);
+		ok = txn_written_aborted(io, error);
 	}
 	else
 		ok = false;
@@ -11993,7 +12396,7 @@ test_txn_runs_tests_an_identity_run_reads_its_pairs_and_refuses_heap_bytes_tuple
 	for (size_t k = 0; k < lengthof(reads); k++)
 		read[k] = txn_runs_tests_entry_version(&reads[k]);
 	good = txn_runs_tests_entries_file(&identity, read, lengthof(read));
-	if (!txn_runs_decode(good.ptr, good.len, &identity, txn_runs_tests_sum(&good), &decoded, &error))
+	if (!txn_runs_decode(TXN_RUNS_TESTS_IN(good.ptr), good.ptr, good.len, &identity, txn_runs_tests_sum(&good), &decoded, &error))
 		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	STD_ASSERT(__LINE__, 0, decoded.keys.len == 1 && STD_VEC_AT(&decoded.keys, TxnRunsKey, 0).versions.len == 2,
@@ -12006,7 +12409,7 @@ test_txn_runs_tests_an_identity_run_reads_its_pairs_and_refuses_heap_bytes_tuple
 		StdVec		bytes = txn_runs_tests_entries_file(&identity, &one, 1);
 
 		STD_ASSERT(__LINE__, 0,
-				   !txn_runs_decode(bytes.ptr, bytes.len, &identity, txn_runs_tests_sum(&bytes), &decoded, &error),
+				   !txn_runs_decode(TXN_RUNS_TESTS_IN(bytes.ptr), bytes.ptr, bytes.len, &identity, txn_runs_tests_sum(&bytes), &decoded, &error),
 				   "the identity run decoder refuses a case");
 		txn_runs_tests_sqlstate_is(__LINE__, 0, &error);
 		std_vec_free_Checked(&bytes, 1, 1);
@@ -12461,21 +12864,20 @@ test_txn_runs_tests_a_deferred_spill_named_again_waits_for_two_new_sightings(voi
 /* TXN_RUNS_TESTS_PAGED_KEY is the length of each of the paged index case's keys. */
 #define TXN_RUNS_TESTS_PAGED_KEY 1000
 
-/* txn_runs_tests_paged_opened writes a spill's bytes to a file of a name in a directory and opens it. */
+/* txn_runs_tests_paged_opened writes a spill's bytes to a file of a name in a directory and opens it, answering its path. */
 static HostFile
-txn_runs_tests_paged_opened(HostIoIo *io, const StdPathBuf *dir, const char *name, const StdVec *bytes)
+txn_runs_tests_paged_opened(HostIoIo *io, const StdPathBuf *dir, const char *name, const StdVec *bytes,
+							StdPathBuf *path)
 {
-	StdPathBuf	path;
 	HostFile	file;
 	ChunksErrorError failed;
 
-	std_path_join(dir->bytes.ptr, dir->bytes.len, name, strlen(name), &path);
-	if (!chunks_file_create(HOST_IO_IO_IO_DOORS(io), path.bytes.ptr, path.bytes.len, &file, &failed) ||
-		!chunks_file_write_at(HOST_IO_IO_IO_DOORS(io), &file, path.bytes.ptr, path.bytes.len, 0, bytes->ptr, bytes->len,
-							  &failed))
+	std_path_join(dir->bytes.ptr, dir->bytes.len, name, strlen(name), path);
+	if (!chunks_file_create(HOST_IO_IO_IO_DOORS(io), path->bytes.ptr, path->bytes.len, &file, &failed) ||
+		!chunks_file_write_at(HOST_IO_IO_IO_DOORS(io), &file, path->bytes.ptr, path->bytes.len, 0, bytes->ptr,
+							  bytes->len, &failed))
 		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &failed,
 								 chunks_error_Error_Debug_fmt);
-	std_vec_free_Checked(&path.bytes, 1, 1);
 	return file;
 }
 
@@ -12545,7 +12947,8 @@ static void
 txn_runs_tests_paged_refused(uint32 line, HostIoIo *io, const StdPathBuf *dir, const char *name, const StdVec *bytes,
 							 uint64 root, uint64 filter_at, TxnRunsSeek seek)
 {
-	HostFile	file = txn_runs_tests_paged_opened(io, dir, name, bytes);
+	StdPathBuf	path;
+	HostFile	file = txn_runs_tests_paged_opened(io, dir, name, bytes, &path);
 	StdVec		entries;
 	uint64		index_at;
 	uint64		filter;
@@ -12555,14 +12958,16 @@ txn_runs_tests_paged_refused(uint32 line, HostIoIo *io, const StdPathBuf *dir, c
 	HostError	error;
 
 	STD_ASSERT(line, 0,
-			   !(txn_runs_spill_places(io, &file, bytes->len, &index_at, &filter, &error) &&
-				 txn_runs_spill_index(io, &file, index_at, filter, &entries, &error)),
+			   !(txn_runs_spill_places(io, &file, &path, bytes->len, &index_at, &filter, &error) &&
+				 txn_runs_spill_index(io, &file, &path, index_at, filter, &entries, &error)),
 			   "the whole index read refuses the file");
 	txn_runs_tests_sqlstate_is(line, 0, &error);
-	STD_ASSERT(line, 0, !txn_runs_spill_seek(io, &file, root, filter_at, seek, NULL, 0, &some, &start, &end, &error),
+	STD_ASSERT(line, 0,
+			   !txn_runs_spill_seek(io, &file, &path, root, filter_at, seek, NULL, 0, &some, &start, &end, &error),
 			   "the seek refuses the file");
 	txn_runs_tests_sqlstate_is(line, 0, &error);
 	host_File_drop(&file);
+	std_vec_free_Checked(&path.bytes, 1, 1);
 }
 
 /* txn_runs_tests_paged_past returns how many of a whole index's entries a seek of a key takes in, the stride it names their last. */
@@ -12611,6 +13016,7 @@ test_txn_runs_tests_a_spills_paged_index_reads_whole_and_seeks_a_page_a_level(vo
 	StdVec		changed;
 	StdVec		entries;
 	StdPathBuf	dir;
+	StdPathBuf	path;
 	HostFile	file;
 	TxnRunsDecoded decoded;
 	HostError	error;
@@ -12636,7 +13042,7 @@ test_txn_runs_tests_a_spills_paged_index_reads_whole_and_seeks_a_page_a_level(vo
 		keyed[k].versions_len = 1;
 	}
 	bytes = txn_runs_tests_file(&TXN_RUNS_TESTS_SPILLED, keyed, TXN_RUNS_TESTS_PAGED_KEYS);
-	if (!txn_runs_decode(bytes.ptr, bytes.len, &TXN_RUNS_TESTS_SPILLED, txn_runs_tests_sum_spill(&bytes), &decoded,
+	if (!txn_runs_decode(TXN_RUNS_TESTS_IN(bytes.ptr), bytes.ptr, bytes.len, &TXN_RUNS_TESTS_SPILLED, txn_runs_tests_sum_spill(&bytes), &decoded,
 						 &error))
 		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
@@ -12644,9 +13050,9 @@ test_txn_runs_tests_a_spills_paged_index_reads_whole_and_seeks_a_page_a_level(vo
 	txn_runs_Decoded_drop(&decoded);
 	txn_runs_spill_directory(9833, HOST_PG_DEFAULT, &dir);
 	txn_runs_tests_made_dirs(io, &dir, 3);
-	file = txn_runs_tests_paged_opened(io, &dir, "paged", &bytes);
-	if (!txn_runs_spill_places(io, &file, bytes.len, &index_at, &filter_at, &error) ||
-		!txn_runs_spill_index(io, &file, index_at, filter_at, &entries, &error))
+	file = txn_runs_tests_paged_opened(io, &dir, "paged", &bytes, &path);
+	if (!txn_runs_spill_places(io, &file, &path, bytes.len, &index_at, &filter_at, &error) ||
+		!txn_runs_spill_index(io, &file, &path, index_at, filter_at, &entries, &error))
 		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	STD_ASSERT(__LINE__, 0, entries.len > 20, "the file holds many strides");
@@ -12667,7 +13073,8 @@ test_txn_runs_tests_a_spills_paged_index_reads_whole_and_seeks_a_page_a_level(vo
 			uint64		start = 0;
 			uint64		end = 0;
 
-			if (!txn_runs_spill_seek(io, &file, index_at, filter_at, seeks[s], key.ptr, key.len, &some, &start, &end,
+			if (!txn_runs_spill_seek(io, &file, &path, index_at, filter_at, seeks[s], key.ptr, key.len, &some, &start,
+									 &end,
 									 &error))
 				STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
 										 host_Error_Debug_fmt);
@@ -12683,6 +13090,7 @@ test_txn_runs_tests_a_spills_paged_index_reads_whole_and_seeks_a_page_a_level(vo
 		}
 	}
 	host_File_drop(&file);
+	std_vec_free_Checked(&path.bytes, 1, 1);
 	txn_runs_tests_paged_entry(&bytes, (size_t) index_at, 0, &child);
 	txn_runs_tests_paged_entry(&bytes, (size_t) child, 0, &leaf);
 
@@ -12737,6 +13145,340 @@ test_txn_runs_tests_a_spills_paged_index_reads_whole_and_seeks_a_page_a_level(vo
 	pfree(versions);
 	pfree(value);
 	pfree(keys);
+	simc_TestIo_drop(&test_io);
+}
+
+
+/*
+ * Bugs row 507's stride boundary: a key whose frames pass a stride starts no
+ * index entry within it, its frames stay in its entry's stride, and the next
+ * entry starts at the next key, as the encoder's rule says.
+ */
+void
+test_txn_runs_tests_a_spills_key_past_a_stride_ends_its_stride_at_the_next_key(void)
+{
+	static const uint8 keys[3][4] = {{0, 0, 0, 1}, {0, 0, 0, 2}, {0, 0, 0, 3}};
+	uint8	   *value = palloc((size_t) TXN_RUNS_STRIDE + 1024);
+	StdVec		versions[4];
+	txn_runs_tests_keyed_t keyed[4];
+	StdVec		bytes;
+	StdBytes	body;
+	StdVec		entries;
+	TxnRunsDecoded decoded;
+	HostError	error;
+	size_t		index_at;
+	size_t		filter_at;
+	StdBytes	record;
+	StdBytes	key;
+	size_t		next;
+	size_t		cursor = 0;
+	size_t		len;
+
+	memset(value, 'v', (size_t) TXN_RUNS_STRIDE + 1024);
+	versions[0] = txn_runs_tests_record(742, value, 10, true, 9);
+	versions[1] = txn_runs_tests_record(742, value, (size_t) TXN_RUNS_STRIDE + 1024, true, 9);
+	versions[2] = txn_runs_tests_record(742, value, (size_t) TXN_RUNS_STRIDE + 1024, true, 9);
+	versions[3] = txn_runs_tests_record(742, value, 10, true, 9);
+	for (size_t k = 0; k < lengthof(keyed); k++)
+	{
+		keyed[k].key.ptr = keys[k == 0 ? 0 : k == 3 ? 2 : 1];
+		keyed[k].key.len = 4;
+		keyed[k].versions = &versions[k];
+		keyed[k].versions_len = 1;
+	}
+	bytes = txn_runs_tests_file(&TXN_RUNS_TESTS_SPILLED, keyed, lengthof(keyed));
+	if (!txn_runs_decode(TXN_RUNS_TESTS_IN(bytes.ptr), bytes.ptr, bytes.len, &TXN_RUNS_TESTS_SPILLED, txn_runs_tests_sum_spill(&bytes), &decoded,
+						 &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	STD_ASSERT_EQ_U64(__LINE__, 0, decoded.keys.len, 3);
+	txn_runs_Decoded_drop(&decoded);
+	std_vec_new(&entries, sizeof(txn_TupleRefSliceU8U64_t), _Alignof(txn_TupleRefSliceU8U64_t));
+	body.ptr = (const uint8 *) bytes.ptr + sizeof(TXN_RUNS_MAGIC);
+	body.len = bytes.len - sizeof(TXN_RUNS_MAGIC);
+	if (!txn_runs_spill_tail(TXN_RUNS_TESTS_IN(bytes.ptr), body, &index_at, &filter_at, &error) ||
+		!txn_runs_tree(TXN_RUNS_TESTS_IN(bytes.ptr), body.ptr + index_at, filter_at - index_at,
+					   (uint64) index_at + sizeof(TXN_RUNS_MAGIC), NULL,
+					   &entries, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	STD_ASSERT_EQ_U64(__LINE__, 0, entries.len, 2);
+	STD_ASSERT(__LINE__, 0,
+			   STD_VEC_AT(&entries, txn_TupleRefSliceU8U64_t, 0).f0.len == 4 &&
+			   memcmp(STD_VEC_AT(&entries, txn_TupleRefSliceU8U64_t, 0).f0.ptr, keys[0], 4) == 0,
+			   "the first entry starts at the first key");
+	STD_ASSERT(__LINE__, 0,
+			   STD_VEC_AT(&entries, txn_TupleRefSliceU8U64_t, 1).f0.len == 4 &&
+			   memcmp(STD_VEC_AT(&entries, txn_TupleRefSliceU8U64_t, 1).f0.ptr, keys[2], 4) == 0,
+			   "the next entry starts at the key after the one whose frames pass a stride");
+	if (!txn_runs_frame(TXN_RUNS_TESTS_IN(bytes.ptr), bytes.ptr, bytes.len,
+						(size_t) STD_VEC_AT(&entries, txn_TupleRefSliceU8U64_t, 1).f1, &record,
+						&next, &error) ||
+		!txn_runs_varint(TXN_RUNS_TESTS_IN(bytes.ptr), record, &cursor, &len, &error) ||
+		!txn_runs_part(TXN_RUNS_TESTS_IN(bytes.ptr), record, &cursor, len, &key, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	STD_ASSERT(__LINE__, 0, key.len == 4 && memcmp(key.ptr, keys[2], 4) == 0, "the next entry names its key's frame");
+	STD_ASSERT(__LINE__, 0,
+			   STD_VEC_AT(&entries, txn_TupleRefSliceU8U64_t, 1).f1 - STD_VEC_AT(&entries, txn_TupleRefSliceU8U64_t, 0).f1 >
+			   2 * TXN_RUNS_STRIDE,
+			   "the first entry's stride holds the long key's every frame, past the stride");
+	std_vec_free_Checked(&entries, sizeof(txn_TupleRefSliceU8U64_t), _Alignof(txn_TupleRefSliceU8U64_t));
+	std_vec_free_Checked(&bytes, 1, 1);
+	for (size_t k = 0; k < lengthof(versions); k++)
+		std_vec_free_Checked(&versions[k], 1, 1);
+	pfree(value);
+}
+
+
+/* TXN_RUNS_TESTS_BLOCK is Doltgrust's SpillRun BLOCK, the bytes of entries a run reads at once (crates/txn/src/spill.rs). */
+#define TXN_RUNS_TESTS_BLOCK (32 << 10)
+
+/*
+ * Bugs row 507's stride: a spill of keys of about a kilobyte each has an
+ * index entry within each Doltgrust block and one key's frame of the one
+ * before, so a key fetch reads a block, not two.
+ */
+void
+test_txn_runs_tests_a_spills_stride_is_a_doltgrust_block(void)
+{
+	uint8		keys[200][4];
+	StdVec		versions[200];
+	txn_runs_tests_keyed_t keyed[200];
+	uint8		value[1000];
+	StdVec		bytes;
+	StdBytes	body;
+	StdVec		entries;
+	HostError	error;
+	size_t		index_at;
+	size_t		filter_at;
+	bool		within = true;
+
+	memset(value, 'v', sizeof(value));
+	for (uint32 key = 0; key < lengthof(keys); key++)
+	{
+		std_u32_to_be_bytes(key, keys[key]);
+		versions[key] = txn_runs_tests_record(742, value, sizeof(value), true, 9);
+		keyed[key].key.ptr = keys[key];
+		keyed[key].key.len = 4;
+		keyed[key].versions = &versions[key];
+		keyed[key].versions_len = 1;
+	}
+	bytes = txn_runs_tests_file(&TXN_RUNS_TESTS_SPILLED, keyed, lengthof(keyed));
+	std_vec_new(&entries, sizeof(txn_TupleRefSliceU8U64_t), _Alignof(txn_TupleRefSliceU8U64_t));
+	body.ptr = (const uint8 *) bytes.ptr + sizeof(TXN_RUNS_MAGIC);
+	body.len = bytes.len - sizeof(TXN_RUNS_MAGIC);
+	if (!txn_runs_spill_tail(TXN_RUNS_TESTS_IN(bytes.ptr), body, &index_at, &filter_at, &error) ||
+		!txn_runs_tree(TXN_RUNS_TESTS_IN(bytes.ptr), body.ptr + index_at, filter_at - index_at,
+					   (uint64) index_at + sizeof(TXN_RUNS_MAGIC), NULL,
+					   &entries, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	STD_ASSERT(__LINE__, 0, entries.len > 4, "the file holds several strides");
+	for (size_t k = 1; k < entries.len; k++)
+		within = within &&
+			STD_VEC_AT(&entries, txn_TupleRefSliceU8U64_t, k).f1 - STD_VEC_AT(&entries, txn_TupleRefSliceU8U64_t, k - 1).f1 <
+			TXN_RUNS_TESTS_BLOCK + 2 * sizeof(value);
+	STD_ASSERT(__LINE__, 0, within, "each stride is a Doltgrust block and one key's frame at most");
+	std_vec_free_Checked(&entries, sizeof(txn_TupleRefSliceU8U64_t), _Alignof(txn_TupleRefSliceU8U64_t));
+	std_vec_free_Checked(&bytes, 1, 1);
+	for (size_t k = 0; k < lengthof(versions); k++)
+		std_vec_free_Checked(&versions[k], 1, 1);
+}
+
+/*
+ * Bugs row 541's case: a start that finds a repository's manifest naming a
+ * run of a kind no run has warns of it, naming the manifest's file, with '/'
+ * between its parts, and the offset there of that run's entry, its kind's
+ * field, the record's first: the one byte where the manifest's encodings with
+ * kinds 98 and 99 differ.
+ */
+void
+test_txn_runs_tests_a_manifests_run_of_no_kind_names_the_manifest_and_its_offset(void)
+{
+	SimcTestIo	test_io = simc_io();
+	HostIoIo   *io = &test_io.io;
+	HostStorage storage = {.tablespace = HOST_PG_DEFAULT, .database = 9437, .relation = 16384};
+	TxnInsertPage page = {.bytes = 8160, .most = 291};
+	RepoRepo	repo;
+	HostSharedReader reading;
+	HostSharedHeld held;
+	StdArcInner *manifest;
+	RepoManifest changed;
+	StdVec		bytes;
+	StdVec		other;
+	StdPathBuf	path;
+	const char *dir;
+	size_t		dir_len;
+	size_t		at = 0;
+	StdVec		warnings;
+	char		tail[160];
+	StdStr		got = {"", 0};
+	StdStr		want;
+	bool		warned;
+	bool		same;
+	HostError	error;
+	ChunksErrorError failed;
+
+	if (!host_shared_read(io, &reading, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	if (!repo_Repo_create(io, 9437, HOST_PG_DEFAULT, &repo, &failed))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &failed,
+								 chunks_error_Error_Debug_fmt);
+	held = txn_runs_tests_stated(io, &repo, &reading, &storage, __LINE__, 0);
+	txn_runs_tests_pushed(io, host_shared_Held_record(&held), "k", __LINE__, 0);
+	host_shared_Held_drop(&held);
+	simc_checkpointed(UINT64CONST(0x100000a27));
+	if (!txn_runs_checkpoint(io, UINT64CONST(0x100000a28), &error) || !txn_state_unlinked(io, &storage, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	if (!repo_Repo_manifest(&repo, io, &manifest, &failed))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &failed,
+								 chunks_error_Error_Debug_fmt);
+	changed = *repo_Repo_newest(manifest);
+	STD_ASSERT(__LINE__, 0, changed.has_runs && changed.runs.files.len > 0, "the checkpoint's manifest names runs");
+	repo_Runs_Clone_clone(&repo_Repo_newest(manifest)->runs, &changed.runs);
+	STD_VEC_AT(&changed.runs.files, RepoRunFile, 0).kind = 98;
+	repo_Manifest_encode(&changed, &other);
+	STD_VEC_AT(&changed.runs.files, RepoRunFile, 0).kind = 99;
+	repo_Manifest_encode(&changed, &bytes);
+	repo_Runs_drop(&changed.runs);
+	STD_ASSERT(__LINE__, 0, other.len == bytes.len, "the two kinds encode to as many bytes");
+	while (at < bytes.len && ((const uint8 *) bytes.ptr)[at] == ((const uint8 *) other.ptr)[at])
+		at++;
+	std_vec_free_Checked(&other, 1, 1);
+	repo_ArcManifest_drop(manifest);
+	dir = repo_Repo_dir(&repo, &dir_len);
+	std_path_join(dir, dir_len, CHUNKS_PACKS_MANIFEST, strlen(CHUNKS_PACKS_MANIFEST), &path);
+	if (!chunks_file_write_kept(HOST_IO_IO_IO_DOORS(io), path.bytes.ptr, path.bytes.len, bytes.ptr, bytes.len, &same,
+								&failed))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &failed,
+								 chunks_error_Error_Debug_fmt);
+	std_vec_free_Checked(&path.bytes, 1, 1);
+	std_vec_free_Checked(&bytes, 1, 1);
+	warnings = simc_take_warnings();
+	txn_runs_tests_warnings_free(&warnings);
+	if (!txn_runs_loaded(io, &page, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	warnings = simc_take_warnings();
+	snprintf(tail, sizeof(tail), "/pg_versioned/9437/manifest\" is damaged at offset %zu, a run names no kind", at);
+	want.ptr = tail;
+	want.len = strlen(tail);
+	if (warnings.len == 1)
+	{
+		got.ptr = STD_VEC_AT(&warnings, simc_TupleSqlstateString_t, 0).f1.ptr;
+		got.len = STD_VEC_AT(&warnings, simc_TupleSqlstateString_t, 0).f1.len;
+	}
+	warned = warnings.len == 1 &&
+		memcmp(STD_VEC_AT(&warnings, simc_TupleSqlstateString_t, 0).f0, "XX001", 5) == 0 &&
+		txn_runs_tests_contains(&STD_VEC_AT(&warnings, simc_TupleSqlstateString_t, 0).f1, tail) &&
+		!txn_runs_tests_contains(&STD_VEC_AT(&warnings, simc_TupleSqlstateString_t, 0).f1, "\\");
+	STD_ASSERT_EQ(__LINE__, 0, warned, &got, std_str_Debug_fmt, &want, std_str_Debug_fmt);
+	txn_runs_tests_warnings_free(&warnings);
+	repo_Repo_drop(&repo);
+	simc_TestIo_drop(&test_io);
+}
+
+/*
+ * Bugs row 104 (H4): the oldest xid the versions a fold may apply name counts
+ * the ender a fold's drop stored in a free space take: a storage whose free
+ * space map holds only a take by xid 7 of tuple id 1, its stored ender xid 5,
+ * answers 5, older than the take's writer.
+ */
+void
+test_txn_runs_tests_a_takes_stored_ender_is_the_oldest_xid_its_storage_names(void)
+{
+	static const uint16 blocks[] = {2, 3};
+	SimcTestIo	test_io = simc_io();
+	HostIoIo   *io = &test_io.io;
+	HostStorage storage = {.tablespace = HOST_PG_DEFAULT, .database = 9797, .relation = 16384};
+	TxnFreeSpaceFree made = txn_free_space_Free_new(100, blocks, lengthof(blocks), 291);
+	RepoRepo	repo;
+	HostSharedReader reading;
+	HostSharedHeld held;
+	StdVec		free;
+	StdBytes	value;
+	HostError	error;
+	HostRow		one = {1};
+	bool		some;
+	uint64		oldest;
+
+	txn_runs_tests_repository(io, 9797, __LINE__, 0, __LINE__, 0, &repo, &reading);
+	txn_free_space_Free_encode(&made, &free);
+	value.ptr = free.ptr;
+	value.len = free.len;
+	held = txn_runs_tests_stated(io, &repo, &reading, &storage, __LINE__, 0);
+	{
+		TxnMemtableMapTake take = {.state = host_shared_Held_record(&held), .map = TXN_MEMTABLE_MAP_MAP_FREE,
+		.most = free.len};
+
+		if (!txn_memtable_map_prepare_Unit(io, &take, 1, txn_runs_tests_ender_prepared, &value, NULL, &error) ||
+			!txn_memtable_map_ended(io, host_shared_Held_record(&held), one, 7, 5, &error) ||
+			!txn_fold_oldest(io, &held, &some, &oldest, &error))
+			STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
+									 host_Error_Debug_fmt);
+	}
+	STD_ASSERT(__LINE__, 0, some, "the storage names an xid");
+	STD_ASSERT_EQ_U64(__LINE__, 0, oldest, 5);
+	host_shared_Held_drop(&held);
+	std_vec_free_Checked(&free, 1, 1);
+	host_shared_Reader_drop(&reading);
+	repo_Repo_drop(&repo);
+	simc_TestIo_drop(&test_io);
+}
+
+/*
+ * Bugs row 104 (H4): a free space take spilled with its stored ender still
+ * names it: the take by xid 7 of tuple id 1, its ender xid 5 stored, spilled
+ * as xid 7's free space map versions, leaves its storage answering 5, though
+ * the delta no longer holds it and its spill file is xid 7's.
+ */
+void
+test_txn_runs_tests_a_spilled_takes_stored_ender_is_the_oldest_xid_its_storage_names(void)
+{
+	static const uint16 blocks[] = {2, 3};
+	SimcTestIo	test_io = simc_io();
+	HostIoIo   *io = &test_io.io;
+	HostStorage storage = {.tablespace = HOST_PG_DEFAULT, .database = 9798, .relation = 16384};
+	TxnFreeSpaceFree made = txn_free_space_Free_new(100, blocks, lengthof(blocks), 291);
+	RepoRepo	repo;
+	HostSharedReader reading;
+	HostSharedHeld held;
+	StdVec		free;
+	StdBytes	value;
+	HostError	error;
+	HostRow		one = {1};
+	bool		spilled;
+	bool		some;
+	uint64		oldest;
+
+	txn_runs_tests_repository(io, 9798, __LINE__, 0, __LINE__, 0, &repo, &reading);
+	txn_free_space_Free_encode(&made, &free);
+	value.ptr = free.ptr;
+	value.len = free.len;
+	held = txn_runs_tests_stated(io, &repo, &reading, &storage, __LINE__, 0);
+	{
+		TxnMemtableMapTake take = {.state = host_shared_Held_record(&held), .map = TXN_MEMTABLE_MAP_MAP_FREE,
+		.most = free.len};
+
+		if (!txn_memtable_map_prepare_Unit(io, &take, 1, txn_runs_tests_ender_prepared, &value, NULL, &error) ||
+			!txn_memtable_map_ended(io, host_shared_Held_record(&held), one, 7, 5, &error) ||
+			!txn_spill_spilled(io, &storage, TXN_WRITTEN_OF_FREE, 7, &spilled, &error))
+			STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
+									 host_Error_Debug_fmt);
+	}
+	STD_ASSERT(__LINE__, 0, spilled, "xid 7's free space map versions spilled");
+	if (!txn_fold_oldest(io, &held, &some, &oldest, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	STD_ASSERT(__LINE__, 0, some, "the storage names an xid");
+	STD_ASSERT_EQ_U64(__LINE__, 0, oldest, 5);
+	host_shared_Held_drop(&held);
+	std_vec_free_Checked(&free, 1, 1);
+	host_shared_Reader_drop(&reading);
+	repo_Repo_drop(&repo);
 	simc_TestIo_drop(&test_io);
 }
 

@@ -34,7 +34,6 @@
 typedef bool (*PghostDeltaRecoveryFold) (HostIoIo *io, bool *result, HostError *error);
 
 extern size_t pghost_delta_bytes(void);
-extern size_t pghost_delta_kind_of(uint32 aged);
 extern bool pghost_delta_make(const HostSharedKind *kind, const char *name, size_t name_len, bool *result_ok,
 							  uint64 *result_0, uint64 *result_1, uint64 *result_err, HostError *error);
 extern bool pghost_delta_record(const HostSharedKind *kind, uint64 location, uint64 epoch, uint64 *result,
@@ -44,6 +43,7 @@ extern void pghost_delta_unmake(uint64 place);
 extern bool pghost_delta_hold(const HostMayRaise *raise, uint64 *result, HostError *error);
 extern void pghost_delta_release(uint64 epoch);
 extern void pghost_delta_ended(uint64 epoch);
+extern void pghost_delta_released(uint64 epoch);
 extern bool pghost_delta_open(HostDeltaPagePage name, uint64 epoch, HostDeltaDirectoryOpened *result,
 							  HostError *error);
 extern bool pghost_delta_bytes_of(const HostDeltaDirectoryOpened *opened, uint64 offset, uint64 len,
@@ -72,6 +72,7 @@ extern void pghost_delta_pass(void);
 extern uint64 pghost_delta_used(void);
 extern void pghost_delta_recovery_fold(PghostDeltaRecoveryFold fold);
 extern bool pghost_delta_wait(const HostMayRaise *raise, uint64 frees, HostError *error);
+extern bool pghost_state_wait(const HostMayRaise *raise, bool *result, HostError *error);
 extern void pghost_delta_exit(void);
 
 #endif							/* FRONTEND */

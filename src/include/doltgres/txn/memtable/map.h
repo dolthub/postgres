@@ -164,31 +164,38 @@ extern const struct TxnMemtableTableTreeOps TXN_MEMTABLE_MAP_VALUES_TREE_OPS;
 extern bool txn_memtable_map_Map_Debug_fmt(const void *value, StdFormatter *f);
 extern bool txn_memtable_map_named(HostIoTakesShort io, struct TxnMemtableTablePreparedState *prepared, size_t take,
 								   TxnMemtableVersionWriter writer, bool has_roomed, TxnStatusRoomed roomed,
-								   bool has_lsn, uint64 lsn, HostRow tuple, StdVec *values, HostError *error);
+								   bool has_lsn, uint64 lsn, HostRow tuple, StdVec *values, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern size_t txn_memtable_map_named_most(size_t count);
 extern bool txn_memtable_map_kept(HostIoTakesShort io, struct TxnMemtableTablePreparedState *prepared,
-								  const size_t *takes, size_t len, HostError *error);
+								  const size_t *takes, size_t len, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_map_kept_unmoved(struct TxnMemtableTablePreparedState *prepared, size_t take,
 										  HostSharedRecord state, bool has_base, const uint8 *base, size_t base_len,
-										  const TxnMemtableMapRead *read, bool *result, HostError *error);
+										  const TxnMemtableMapRead *read, bool *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_map_decided(struct TxnMemtableTablePreparedState *prepared, size_t take,
 									 HostSharedRecord state, bool has_base, const uint8 *base, size_t base_len,
 									 const TxnMemtableMapRead *read,
 									 TxnMemtableMapStep (*step) (void *captures, bool has_current,
 																 const uint8 *current, size_t current_len,
 																 StdVec *out),
-									 void *captures, TxnMemtableMapDecision *result, HostError *error);
+									 void *captures, TxnMemtableMapDecision *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern void txn_memtable_map_Decision_drop(TxnMemtableMapDecision *self);
 extern bool txn_memtable_map_decided_finish(HostIoTakesShort io, struct TxnMemtableTablePreparedState *prepared,
 											size_t take, TxnMemtableVersionWriter writer, bool has_roomed,
 											TxnStatusRoomed roomed, bool has_lsn, uint64 lsn,
 											const TxnMemtableMapDecision *decision, HostRow tuple,
-											void (*then) (void *captures), void *then_captures, HostError *error);
+											void (*then) (void *captures), void *then_captures, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_map_valued(const TxnMemtableVersionVersion *version, bool *some, StdBytes *result,
-									HostError *error);
+									HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_map_versions(const struct TxnMemtableTableTreeOps *tree, HostIoIo *io,
 									  const HostDeltaHold *hold, HostSharedRecord state, uint32 key, StdVec *result,
-									  HostError *error);
+									  HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_map_in_memtable(HostIoIo *io, HostSharedRecord state, TxnMemtableMapMap map, uint32 key,
 										 bool *some, TxnMemtableMapEntry *result, HostError *error);
 extern bool txn_memtable_map_newest_at(HostIoIo *io, HostSharedRecord state, TxnMemtableMapMap map, uint32 key,
@@ -197,8 +204,12 @@ extern bool txn_memtable_map_spilled_newest(HostIoIo *io, HostSharedRecord state
 											TxnMemtableMapEntry *result, HostError *error);
 extern bool txn_memtable_map_newest(HostIoIo *io, HostSharedRecord state, TxnMemtableMapMap map, uint32 key,
 									bool *some, TxnMemtableMapEntry *result, HostError *error);
+extern uint64 txn_memtable_map_widened(uint64 writer, uint32 ender);
+extern bool txn_memtable_map_pruners(HostIoIo *io, HostSharedRecord state, uint32 block, HostRow tid,
+									 StdVec *result, HostError *error);
 extern bool txn_memtable_map_taker(const TxnMemtableVersionVersion *version,
-								   txn_TupleWriterRowEntryU64TupleVecU32Bool_t *taker, HostError *error);
+								   txn_TupleWriterRowEntryU64TupleVecU32Bool_t *taker, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_map_spilled_takes(HostIoIo *io, HostSharedRecord state, uint32 block, StdVec *result,
 										   HostError *error);
 extern bool txn_memtable_map_takers(HostIoIo *io, HostSharedRecord state, TxnMemtableMapMap map, uint32 key,
@@ -220,13 +231,15 @@ extern bool txn_memtable_map_cut(HostIoIo *io, HostSharedRecord state, bool *som
 extern bool txn_memtable_map_took_core(HostIoTakesShort io, struct TxnMemtableTablePreparedState *prepared,
 									   size_t take, TxnMemtableVersionWriter writer, bool has_roomed,
 									   TxnStatusRoomed roomed, bool has_lsn, uint64 lsn,
-									   bool has_claim, HostRow claim_tid, uint64 claim_bytes, bool has_base,
+									   bool has_claim, HostRow claim_tid, uint64 claim_bytes, uint64 pruner,
+									   bool has_base,
 									   const uint8 *base, size_t base_len, const TxnMemtableMapRead *read,
 									   TxnMemtableMapStep (*step) (void *captures, bool has_current,
 																   const uint8 *current, size_t current_len,
 																   StdVec *out),
 									   HostRow (*tuple) (void *captures), void (*then) (void *captures),
-									   void *captures, TxnMemtableMapTaken *result, HostError *error);
+									   void *captures, TxnMemtableMapTaken *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_map_seek(HostIoIo *io, HostSharedRecord state, TxnMemtableMapMap map, uint32 from, bool *some,
 								  txn_TupleU32Entry_t *result, HostError *error);
 

@@ -200,6 +200,8 @@ extern bool chunks_packs_backend_Packs_over(HostIoIo *io, HostSharedHeld *held, 
 											ChunksPacksBackendPacks *result, ChunksErrorError *error);
 extern bool chunks_packs_backend_Packs_unreserve(const ChunksPacksBackendPacks *self, HostIoIo *io,
 												 const HostSharedReader *reading, ChunksErrorError *error);
+extern void chunks_packs_backend_Packs_fell_back(const ChunksPacksBackendPacks *self);
+extern bool chunks_packs_backend_Packs_falls_back(const ChunksPacksBackendPacks *self);
 extern bool chunks_packs_backend_Packs_even_manifest(const ChunksPacksBackendPacks *self, HostIoIo *io,
 													 ChunksErrorError *error);
 extern bool chunks_packs_backend_Packs_compact(const ChunksPacksBackendPacks *self, HostIoTakesShort io,

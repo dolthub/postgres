@@ -1271,7 +1271,7 @@ mod tests {
     static LISTED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
     impl Pool for Test {
-        const NAME: &'static str = "test";
+        const HINT: &'static str = "A test pool holds a fixed count of records.";
 
         fn count(_: &Limits) -> usize {
             3
@@ -1367,7 +1367,7 @@ mod tests {
     }
 
     impl Pool for Other {
-        const NAME: &'static str = "other";
+        const HINT: &'static str = "A test pool holds a fixed count of records.";
 
         fn count(_: &Limits) -> usize {
             1
@@ -1574,7 +1574,7 @@ mod tests {
         owned[0].record().atomic::<Count>(Op::Add(7));
         owned[0].record().lock::<Inner>(io).unwrap().set_entry::<KEPT>(0, b"kept").unwrap();
         let full = shared::make::<Test>(io).err().expect("a full pool refuses a make");
-        assert_eq!((full.sqlstate(), full.message()), (b"XX000", "every test record is in use"));
+        assert_eq!((full.sqlstate(), full.message()), (b"53200", "out of shared memory"));
         shared::free(owned.swap_remove(0));
         let again: Owned<Test> = shared::make(io).unwrap();
         assert_eq!(again.record().atomic::<Count>(Op::Load), 0);

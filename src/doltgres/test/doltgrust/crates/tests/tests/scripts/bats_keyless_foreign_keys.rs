@@ -13,6 +13,9 @@
 // limitations under the License.
 
 //! Dolt's integration-tests/bats/keyless-foreign-keys.bats, ported at Dolt 614771d742.
+//!
+//! The fork's replacement, without the scripts of MySQL's own features, which Postgres doesn't have, for
+//! Doltgrust's crates/tests/tests/scripts/bats_keyless_foreign_keys.rs at 1cc06b328cd9.
 
 use harness::oid::*;
 use harness::script::Cell::{Null, Text as T};
@@ -21,65 +24,6 @@ use harness::script::{A, Column, Diagnostic, Dolt, E, Expected, N, S, ScriptTest
 #[test]
 fn test_keyless_foreign_keys() {
     run_scripts(&[
-        ScriptTest {
-            name: "keyless-foreign-keys: Merge valid onto parent",
-            intent: "A forced parent update on one side merges with the other side's new parent row, the cascade keeping the children.",
-            set_up_script: &[
-                "CREATE TABLE parent (id int, v1 int, v2 int);",
-                "CREATE UNIQUE INDEX v1 ON parent (v1);",
-                "CREATE INDEX v2 ON parent (v2);",
-                "CREATE TABLE child (id int, v1 int, v2 int);",
-                "ALTER TABLE child ADD CONSTRAINT fk_name FOREIGN KEY (v1) REFERENCES parent (v1) ON DELETE CASCADE ON UPDATE CASCADE;",
-                "INSERT INTO parent VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3);",
-                "INSERT INTO child VALUES (2, 1, 1), (3, 2, 2), (4, 3, 3);",
-                "SELECT dolt_add('-A');",
-                "SELECT dolt_commit('-m', 'initial commit');",
-                "SELECT * FROM dolt_checkout('-b', 'other');",
-                "SELECT * FROM dolt_checkout('main');",
-                "INSERT INTO parent VALUES (4, 3, 3);",
-                "SELECT dolt_add('-A');",
-                "SELECT dolt_commit('-m', 'added row');",
-                "SELECT * FROM dolt_checkout('other');",
-                "SET session_replication_role = replica;",
-                "UPDATE parent SET v1 = v1 - 1;",
-                "SET session_replication_role = origin;",
-                "SELECT dolt_add('-A');",
-                "SELECT dolt_commit('--force', '-m', 'updated parent');",
-                "SELECT * FROM dolt_checkout('main');",
-                "SELECT * FROM dolt_merge('other', '-m', 'merge other');",
-            ],
-            assertions: &[
-                ScriptTestAssertion {
-                    query: "SELECT id, v1 FROM parent ORDER BY id;",
-                    expected: Expected::Rows {
-                        columns: &[Column("id", INT4), Column("v1", INT4)],
-                        rows: &[
-                            &[T("1"), T("0")],
-                            &[T("2"), T("1")],
-                            &[T("3"), T("2")],
-                            &[T("4"), T("3")],
-                        ],
-                        tag: "SELECT 4",
-                    },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "SELECT id, v1 FROM child ORDER BY id;",
-                    expected: Expected::Rows {
-                        columns: &[Column("id", INT4), Column("v1", INT4)],
-                        rows: &[
-                            &[T("2"), T("1")],
-                            &[T("3"), T("2")],
-                            &[T("4"), T("3")],
-                        ],
-                        tag: "SELECT 3",
-                    },
-                    ..A
-                },
-            ],
-            skip: Some("MySQL-only: a foreign key that references columns without a unique constraint is MySQL's"),
-            ..S
-        },
         ScriptTest {
             name: "keyless-foreign-keys: Merge invalid onto parent",
             intent: "A forced parent update that leaves a child without its parent records a violation after the merge.",
@@ -223,112 +167,6 @@ fn test_keyless_foreign_keys() {
                     ..A
                 },
             ],
-            ..S
-        },
-        ScriptTest {
-            name: "keyless-foreign-keys: Merge valid onto parent and child",
-            intent: "Forced parent and child updates on one side merge with the other side's new parent rows.",
-            set_up_script: &[
-                "CREATE TABLE parent (id int, v1 int, v2 int);",
-                "CREATE UNIQUE INDEX v1 ON parent (v1);",
-                "CREATE INDEX v2 ON parent (v2);",
-                "CREATE TABLE child (id int, v1 int, v2 int);",
-                "ALTER TABLE child ADD CONSTRAINT fk_name FOREIGN KEY (v1) REFERENCES parent (v1) ON DELETE CASCADE ON UPDATE CASCADE;",
-                "INSERT INTO parent VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3);",
-                "INSERT INTO child VALUES (2, 1, 1), (3, 2, 2), (4, 3, 3);",
-                "SELECT dolt_add('-A');",
-                "SELECT dolt_commit('-m', 'initial commit');",
-                "SELECT * FROM dolt_checkout('-b', 'other');",
-                "SELECT * FROM dolt_checkout('main');",
-                "INSERT INTO parent VALUES (4, 3, 3), (5, 4, 4);",
-                "SELECT dolt_add('-A');",
-                "SELECT dolt_commit('-m', 'added row');",
-                "SELECT * FROM dolt_checkout('other');",
-                "SET session_replication_role = replica;",
-                "UPDATE parent SET v1 = v1 - 1;",
-                "UPDATE child SET v1 = v1 + 1;",
-                "SET session_replication_role = origin;",
-                "SELECT dolt_add('-A');",
-                "SELECT dolt_commit('--force', '-m', 'updated both');",
-                "SELECT * FROM dolt_checkout('main');",
-                "SELECT * FROM dolt_merge('other', '-m', 'merge other');",
-            ],
-            assertions: &[
-                ScriptTestAssertion {
-                    query: "SELECT id, v1 FROM parent ORDER BY id;",
-                    expected: Expected::Rows {
-                        columns: &[Column("id", INT4), Column("v1", INT4)],
-                        rows: &[
-                            &[T("1"), T("0")],
-                            &[T("2"), T("1")],
-                            &[T("3"), T("2")],
-                            &[T("4"), T("3")],
-                            &[T("5"), T("4")],
-                        ],
-                        tag: "SELECT 5",
-                    },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "SELECT id, v1 FROM child ORDER BY id;",
-                    expected: Expected::Rows {
-                        columns: &[Column("id", INT4), Column("v1", INT4)],
-                        rows: &[
-                            &[T("2"), T("2")],
-                            &[T("3"), T("3")],
-                            &[T("4"), T("4")],
-                        ],
-                        tag: "SELECT 3",
-                    },
-                    ..A
-                },
-            ],
-            skip: Some("MySQL-only: a foreign key that references columns without a unique constraint is MySQL's"),
-            ..S
-        },
-        ScriptTest {
-            name: "keyless-foreign-keys: Merge invalid onto parent and child",
-            intent: "Forced parent and child updates that leave a child without its parent record a violation after the merge.",
-            set_up_script: &[
-                "CREATE TABLE parent (id int, v1 int, v2 int);",
-                "CREATE UNIQUE INDEX v1 ON parent (v1);",
-                "CREATE INDEX v2 ON parent (v2);",
-                "CREATE TABLE child (id int, v1 int, v2 int);",
-                "ALTER TABLE child ADD CONSTRAINT fk_name FOREIGN KEY (v1) REFERENCES parent (v1) ON DELETE CASCADE ON UPDATE CASCADE;",
-                "INSERT INTO parent VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3);",
-                "INSERT INTO child VALUES (2, 1, 1), (3, 2, 2), (4, 3, 3);",
-                "SELECT dolt_add('-A');",
-                "SELECT dolt_commit('-m', 'initial commit');",
-                "SELECT * FROM dolt_checkout('-b', 'other');",
-                "SELECT * FROM dolt_checkout('main');",
-                "INSERT INTO parent VALUES (4, 3, 3);",
-                "SELECT dolt_add('-A');",
-                "SELECT dolt_commit('-m', 'added row');",
-                "SELECT * FROM dolt_checkout('other');",
-                "SET session_replication_role = replica;",
-                "UPDATE parent SET v1 = v1 - 1;",
-                "UPDATE child SET v1 = v1 + 1;",
-                "SET session_replication_role = origin;",
-                "SELECT dolt_add('-A');",
-                "SELECT dolt_commit('--force', '-m', 'updated both');",
-                "SELECT * FROM dolt_checkout('main');",
-                "SELECT * FROM dolt_merge('other', '-m', 'merge other');",
-            ],
-            assertions: &[
-                ScriptTestAssertion {
-                    query: "SELECT * FROM dolt_constraint_violations;",
-                    expected: Expected::Rows {
-                        columns: &[Column("table", TEXT), Column("num_violations", INT8)],
-                        rows: &[
-                            &[T("public.child"), T("1")],
-                        ],
-                        tag: "SELECT 1",
-                    },
-                    dolt: Some(Dolt::Differs("tables are named with their schema, as Postgres names them, Appendix C \"what is versioned\"")),
-                    ..A
-                },
-            ],
-            skip: Some("MySQL-only: a foreign key that references columns without a unique constraint is MySQL's"),
             ..S
         },
         ScriptTest {

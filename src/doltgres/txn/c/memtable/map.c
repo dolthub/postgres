@@ -99,6 +99,7 @@ txn_memtable_map_named_most(size_t count)
 /* txn_memtable_map_entry reports whether a map's version is an entry's, a put or a removal, and not a values mark. */
 static bool
 txn_memtable_map_entry(const TxnMemtableVersionVersion *version)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableVersionRecord record = txn_memtable_version_Version_record(version);
 
@@ -112,6 +113,7 @@ txn_memtable_map_entry(const TxnMemtableVersionVersion *version)
  */
 static bool
 txn_memtable_map_at(const TxnMemtableVersionVersion *version, uint64 point)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableVersionRecord record = txn_memtable_version_Version_record(version);
 	uint64		lsn;
@@ -128,6 +130,7 @@ txn_memtable_map_at(const TxnMemtableVersionVersion *version, uint64 point)
 static bool
 txn_memtable_map_Entries_next(TxnMemtableVersionChain *chain, uint64 point, bool *some,
 							  TxnMemtableVersionVersion *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	for (;;)
 	{
@@ -145,6 +148,7 @@ txn_memtable_map_Entries_next(TxnMemtableVersionChain *chain, uint64 point, bool
 static bool
 txn_memtable_map_newest_of(const HostSharedGuard *guard, const HostDeltaHold *hold, TxnMemtableIndexNode node,
 						   uint64 point, bool *some, TxnMemtableVersionVersion *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableVersionChain chain;
 
@@ -156,6 +160,7 @@ txn_memtable_map_newest_of(const HostSharedGuard *guard, const HostDeltaHold *ho
 static bool
 txn_memtable_map_newest_in(const HostSharedGuard *guard, const HostDeltaHold *hold, const uint8 *key, size_t key_len,
 						   uint64 point, bool *some, TxnMemtableVersionVersion *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableIndexNode node;
 
@@ -183,6 +188,7 @@ txn_memtable_map_valued(const TxnMemtableVersionVersion *version, bool *some, St
 		case TXN_MEMTABLE_VERSION_OP_REF_DELETE:
 		case TXN_MEMTABLE_VERSION_OP_REF_EMPTIED:
 			return true;
+		case TXN_MEMTABLE_VERSION_OP_REF_TAKE_OUT:
 		default:
 			*error = txn_memtable_map_internal("a map's version neither puts nor deletes");
 			return false;
@@ -214,6 +220,7 @@ txn_memtable_map_lead(StdBytes value, uint64 *result, HostError *error)
 static bool
 txn_memtable_map_claimed(const HostSharedGuard *guard, const HostDeltaHold *hold, const uint8 *key, size_t key_len,
 						 HostRow tid, uint64 first, bool *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	bool		some;
 	TxnMemtableIndexNode node;
@@ -257,6 +264,7 @@ txn_memtable_map_claimed(const HostSharedGuard *guard, const HostDeltaHold *hold
 				break;
 			case TXN_MEMTABLE_VERSION_OP_REF_DELETE:
 				break;
+			case TXN_MEMTABLE_VERSION_OP_REF_TAKE_OUT:
 			default:
 				*error = txn_memtable_map_internal("a map's version neither puts nor deletes");
 				ok = false;
@@ -319,6 +327,7 @@ typedef struct txn_memtable_map_versions_reading_t
 static bool
 txn_memtable_map_versions_reading(void *captures, const HostDeltaHold *hold, TxnMemtableTableAt at,
 								  const HostSharedGuard *guard, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_map_versions_reading_t *reading = captures;
 	bool		some;
@@ -387,6 +396,7 @@ typedef struct txn_memtable_map_newest_reading_t
 static bool
 txn_memtable_map_newest_reading(void *captures, const HostDeltaHold *hold, TxnMemtableTableAt at,
 								const HostSharedGuard *guard, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_map_newest_reading_t *reading = captures;
 	TxnMemtableVersionVersion version;
@@ -449,18 +459,12 @@ txn_memtable_map_in_memtable(HostIoIo *io, HostSharedRecord state, TxnMemtableMa
  * whatever the memtable holds of a spilled key came after.
  */
 static bool
-txn_memtable_map_spilled(HostIoIo *io, HostSharedRecord state, const uint8 *key, uint64 *listed, StdVec *result,
-						 HostError *error)
+txn_memtable_map_spilled(HostIoIo *io, const HostDeltaHold *hold, HostSharedRecord state, const uint8 *key,
+						 uint64 *listed, StdVec *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
-	HostDeltaHold hold;
-	bool		ok;
-
-	if (!host_delta_hold(io, &hold, error))
-		return false;
-	ok = txn_spill_versions(&TXN_SPILL_STATE_HOME_OPS, io, &hold, state, TXN_RUNS_KIND_SPILLED_FREE, key,
-							TXN_MEMTABLE_MAP_KEY, listed, result, error);
-	host_delta_Hold_drop(&hold);
-	return ok;
+	return txn_spill_versions(&TXN_SPILL_STATE_HOME_OPS, io, hold, state, TXN_RUNS_KIND_SPILLED_FREE, key,
+							  TXN_MEMTABLE_MAP_KEY, listed, result, error);
 }
 
 /*
@@ -474,13 +478,19 @@ txn_memtable_map_spilled_at(HostIoIo *io, HostSharedRecord state, uint32 key, ui
 							TxnMemtableMapEntry *result, HostError *error)
 {
 	uint8		bytes[TXN_MEMTABLE_MAP_KEY];
+	HostDeltaHold hold;
 	StdVec		versions;
 	bool		ok = true;
 
 	*some = false;
 	std_u32_to_be_bytes(key, bytes);
-	if (!txn_memtable_map_spilled(io, state, bytes, NULL, &versions, error))
+	if (!host_delta_hold(io, &hold, error))
 		return false;
+	if (!txn_memtable_map_spilled(io, &hold, state, bytes, NULL, &versions, error))
+	{
+		host_delta_Hold_drop(&hold);
+		return false;
+	}
 	for (size_t k = 0; k < versions.len && !*some && ok; k++)
 	{
 		const TxnMemtableVersionVersion *version = &STD_VEC_AT(&versions, TxnMemtableVersionVersion, k);
@@ -494,6 +504,7 @@ txn_memtable_map_spilled_at(HostIoIo *io, HostSharedRecord state, uint32 key, ui
 		*some = ok;
 	}
 	txn_memtable_version_versions_drop(&versions, 0);
+	host_delta_Hold_drop(&hold);
 	return ok;
 }
 
@@ -554,6 +565,7 @@ txn_memtable_map_taken(TxnMemtableVersionOpRef op)
 			return op.u.emptied;
 		case TXN_MEMTABLE_VERSION_OP_REF_NAMED:
 			return op.u.named.f0;
+		case TXN_MEMTABLE_VERSION_OP_REF_TAKE_OUT:
 		default:
 			return none;
 	}
@@ -564,7 +576,7 @@ txn_memtable_map_taken(TxnMemtableVersionOpRef op)
  * drop stored, widened against its take's writer's full xid: both were
  * named by delta versions within 2^31 of each other.
  */
-static uint64
+uint64
 txn_memtable_map_widened(uint64 writer, uint32 ender)
 {
 	int32		apart = (int32) std_wrapping_sub_u32(ender, (uint32) writer);
@@ -581,6 +593,40 @@ txn_memtable_map_Taker_drop(void *self_)
 	if (self->f2.has_value)
 		std_vec_free_Checked(&self->f2.value, 1, 1);
 	std_vec_free_Checked(&self->f4.f0, sizeof(uint32), _Alignof(uint32));
+}
+
+/*
+ * txn_memtable_map_pruners returns the top-level xids of the prunes whose
+ * markers among a block's free space versions in the memtable name a tuple
+ * id, each its marker's carried xid (bugs row 545).
+ */
+bool
+txn_memtable_map_pruners(HostIoIo *io, HostSharedRecord state, uint32 block, HostRow tid, StdVec *result,
+						 HostError *error)
+{
+	HostDeltaHold hold;
+	StdVec		versions;
+	bool		ok;
+
+	std_vec_new(result, sizeof(uint64), _Alignof(uint64));
+	if (!host_delta_hold(io, &hold, error))
+		return false;
+	ok = txn_memtable_map_versions(&TXN_MEMTABLE_MAP_FREE_TREE_OPS, io, &hold, state, block, &versions, error);
+	for (size_t i = 0; ok && i < versions.len; i++)
+	{
+		const TxnMemtableVersionVersion *version = &STD_VEC_AT(&versions, TxnMemtableVersionVersion, i);
+		TxnMemtableVersionRecord record = txn_memtable_version_Version_record(version);
+		TxnMemtableVersionOpRef op = txn_memtable_version_Record_op(&record);
+
+		if (op.tag == TXN_MEMTABLE_VERSION_OP_REF_PUT && op.u.put.tuple.f0 == tid.f0 && op.u.put.has_carried)
+			std_vec_push_Checked(result, &op.u.put.carried, sizeof(uint64), _Alignof(uint64));
+	}
+	if (ok)
+		txn_memtable_version_versions_drop(&versions, 0);
+	host_delta_Hold_drop(&hold);
+	if (!ok)
+		std_vec_free_Checked(result, sizeof(uint64), _Alignof(uint64));
+	return ok;
 }
 
 /* txn_memtable_map_takers_drop frees takers' answer: each taker's entry's value and value ids, and the list. */
@@ -680,6 +726,7 @@ txn_memtable_map_takers_reading_pad_0(void *frame_)
 /* txn_memtable_map_takers_reading_body_0 is takers' reading's body. */
 static void
 txn_memtable_map_takers_reading_body_0(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_map_takers_reading_frame_0_t *frame = frame_;
 	txn_memtable_map_takers_reading_t *reading = frame->reading;
@@ -724,6 +771,7 @@ txn_memtable_map_takers_reading_body_0(void *frame_)
 static bool
 txn_memtable_map_takers_reading(void *captures, const HostDeltaHold *hold, TxnMemtableTableAt at,
 								const HostSharedGuard *guard, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_map_takers_reading_frame_0_t frame = {.reading = captures, .hold = hold, .guard = guard,
 	.error = error};
@@ -778,11 +826,18 @@ txn_memtable_map_takers_read(void *captures, uint64 *listed, HostError *error)
 	}
 	if (frame->map == TXN_MEMTABLE_MAP_MAP_FREE)
 	{
+		HostDeltaHold hold;
 		StdVec		spilled;
 		bool		ok;
 
-		if (!txn_memtable_map_spilled(frame->io, frame->state, frame->bytes, listed, &spilled, error))
+		if (!host_delta_hold(frame->io, &hold, error))
 		{
+			txn_memtable_map_takers_pad_0(frame);
+			return false;
+		}
+		if (!txn_memtable_map_spilled(frame->io, &hold, frame->state, frame->bytes, listed, &spilled, error))
+		{
+			host_delta_Hold_drop(&hold);
 			txn_memtable_map_takers_pad_0(frame);
 			return false;
 		}
@@ -801,6 +856,7 @@ txn_memtable_map_takers_read(void *captures, uint64 *listed, HostError *error)
 									 _Alignof(txn_TupleWriterRowEntryU64TupleVecU32Bool_t));
 		}
 		txn_memtable_version_versions_drop(&spilled, 0);
+		host_delta_Hold_drop(&hold);
 		if (!ok)
 		{
 			txn_memtable_map_takers_pad_0(frame);
@@ -857,12 +913,18 @@ bool
 txn_memtable_map_spilled_takes(HostIoIo *io, HostSharedRecord state, uint32 block, StdVec *result, HostError *error)
 {
 	uint8		bytes[TXN_MEMTABLE_MAP_KEY];
+	HostDeltaHold hold;
 	StdVec		versions;
 	bool		ok = true;
 
 	std_u32_to_be_bytes(block, bytes);
-	if (!txn_memtable_map_spilled(io, state, bytes, NULL, &versions, error))
+	if (!host_delta_hold(io, &hold, error))
 		return false;
+	if (!txn_memtable_map_spilled(io, &hold, state, bytes, NULL, &versions, error))
+	{
+		host_delta_Hold_drop(&hold);
+		return false;
+	}
 	std_vec_new(result, sizeof(HostRow), _Alignof(HostRow));
 	for (size_t k = 0; k < versions.len && ok; k++)
 	{
@@ -880,6 +942,7 @@ txn_memtable_map_spilled_takes(HostIoIo *io, HostSharedRecord state, uint32 bloc
 			*error = host_Error_out_of_memory();
 	}
 	txn_memtable_version_versions_drop(&versions, 0);
+	host_delta_Hold_drop(&hold);
 	if (!ok)
 		std_vec_free_Checked(result, sizeof(HostRow), _Alignof(HostRow));
 	return ok;
@@ -888,6 +951,7 @@ txn_memtable_map_spilled_takes(HostIoIo *io, HostSharedRecord state, uint32 bloc
 /* txn_memtable_map_marker answers the tuple id a free space entry's version holds when it carries the end of a WAL record. */
 static bool
 txn_memtable_map_marker(const TxnMemtableVersionVersion *version, uint64 lsn, HostRow *result)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableVersionRecord record = txn_memtable_version_Version_record(version);
 	TxnMemtableVersionOpRef op = txn_memtable_version_Record_op(&record);
@@ -916,6 +980,7 @@ typedef struct txn_memtable_map_rows_reading_t
 static bool
 txn_memtable_map_ended_reading(void *captures, const HostDeltaHold *hold, TxnMemtableTableAt at,
 							   const HostSharedGuard *guard, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_map_rows_reading_t *reading = captures;
 	bool		some;
@@ -973,6 +1038,7 @@ txn_memtable_map_ended(HostIoIo *io, HostSharedRecord state, HostRow tid, uint64
 static bool
 txn_memtable_map_marked_reading(void *captures, const HostDeltaHold *hold, TxnMemtableTableAt at,
 								const HostSharedGuard *guard, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_map_rows_reading_t *reading = captures;
 	bool		some;
@@ -1024,14 +1090,21 @@ txn_memtable_map_marked_read(void *captures, uint64 *listed, HostError *error)
 {
 	txn_memtable_map_marked_read_t *c = captures;
 	bool		some;
+	HostDeltaHold hold;
 	StdVec		spilled;
 	bool		ok = true;
 
 	std_vec_new(&c->reading.tids, sizeof(HostRow), _Alignof(HostRow));
 	if (!txn_memtable_table_read(&TXN_MEMTABLE_MAP_FREE_TREE_OPS, c->io, c->state, c->reading.key,
 								 TXN_MEMTABLE_MAP_KEY, txn_memtable_map_marked_reading, &c->reading, &some, error) ||
-		!txn_memtable_map_spilled(c->io, c->state, c->reading.key, listed, &spilled, error))
+		!host_delta_hold(c->io, &hold, error))
 	{
+		txn_memtable_map_marked_dropped(c);
+		return false;
+	}
+	if (!txn_memtable_map_spilled(c->io, &hold, c->state, c->reading.key, listed, &spilled, error))
+	{
+		host_delta_Hold_drop(&hold);
 		txn_memtable_map_marked_dropped(c);
 		return false;
 	}
@@ -1048,6 +1121,7 @@ txn_memtable_map_marked_read(void *captures, uint64 *listed, HostError *error)
 			*error = host_Error_out_of_memory();
 	}
 	txn_memtable_version_versions_drop(&spilled, 0);
+	host_delta_Hold_drop(&hold);
 	if (!ok)
 		txn_memtable_map_marked_dropped(c);
 	return ok;
@@ -1077,6 +1151,7 @@ txn_memtable_map_marked(HostIoIo *io, HostSharedRecord state, uint32 block, uint
 static bool
 txn_memtable_map_marks_reading(void *captures, const HostDeltaHold *hold, TxnMemtableTableAt at,
 							   const HostSharedGuard *guard, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_map_rows_reading_t *reading = captures;
 	bool		some;
@@ -1163,6 +1238,7 @@ typedef struct txn_memtable_map_cut_reading_t
 static bool
 txn_memtable_map_cut_reading(void *captures, const HostDeltaHold *hold, TxnMemtableTableAt at,
 							 const HostSharedGuard *guard, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_map_cut_reading_t *reading = captures;
 	uint8		key[TXN_MEMTABLE_MAP_KEY];
@@ -1243,6 +1319,7 @@ typedef struct txn_memtable_map_seek_reading_t
 static bool
 txn_memtable_map_seek_reading(void *captures, const HostDeltaHold *hold, const HostSharedGuard *guard, bool has_stop,
 							  const uint8 *stop, size_t stop_len, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_map_seek_reading_t *reading = captures;
 	bool		some;
@@ -1338,6 +1415,7 @@ txn_memtable_map_seek_pad_0(void *frame_)
 	}
 	if (frame->hold_live)
 	{
+		host_delta_Hold_held(&frame->hold);
 		frame->hold_live = false;
 		host_delta_Hold_drop(&frame->hold);
 	}
@@ -1448,9 +1526,11 @@ txn_memtable_map_seek(HostIoIo *io, HostSharedRecord state, TxnMemtableMapMap ma
 		return false;
 	ok = txn_spill_next(&TXN_SPILL_STATE_HOME_OPS, io, &hold, state, TXN_RUNS_KIND_SPILLED_FREE, from > 0, after,
 						sizeof(after), TXN_MEMTABLE_TABLE_DIRECTION_FORWARD, NULL, &next, &spilled, error);
-	host_delta_Hold_drop(&hold);
 	if (!ok || !next)
+	{
+		host_delta_Hold_drop(&hold);
 		return ok;
+	}
 	if (spilled.f0.len != TXN_MEMTABLE_MAP_KEY)
 	{
 		*error = txn_memtable_map_internal("a map's key isn't 4 bytes");
@@ -1478,6 +1558,7 @@ txn_memtable_map_seek(HostIoIo *io, HostSharedRecord state, TxnMemtableMapMap ma
 	}
 	std_vec_free_Checked(&spilled.f0, 1, 1);
 	txn_memtable_version_versions_drop(&spilled.f1, 0);
+	host_delta_Hold_drop(&hold);
 	return ok;
 }
 
@@ -1495,6 +1576,7 @@ typedef struct txn_memtable_map_named_t
 static bool
 txn_memtable_map_named_step(void *captures, TxnMemtableIndexKeyedOpen *open, const HostDeltaHold *hold,
 							const uint8 *key, size_t key_len, TxnMemtableTableReserve *reserve, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_map_named_t *named = captures;
 	TxnMemtableOp op = {.tag = TXN_MEMTABLE_OP_NAMED};
@@ -1541,6 +1623,7 @@ typedef struct txn_memtable_map_took_t
 	bool		has_claim;
 	HostRow		claim_tid;
 	uint64		claim_bytes;
+	uint64		pruner;
 	bool		has_base;
 	const uint8 *base;
 	size_t		base_len;
@@ -1559,6 +1642,7 @@ txn_memtable_map_took_pushed(txn_memtable_map_took_t *took, TxnMemtableIndexKeye
 							 const HostDeltaHold *hold, TxnMemtableIndexFound found, const uint8 *key, size_t key_len,
 							 TxnMemtableTableReserve *reserve, TxnMemtableMapStep answer, StdVec *value, bool has_was,
 							 uint8 was, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostRow		tuple = took->tuple(took->captures);
 	TxnMemtableOp op = {0};
@@ -1574,6 +1658,8 @@ txn_memtable_map_took_pushed(txn_memtable_map_took_t *took, TxnMemtableIndexKeye
 		std_vec_new(&op.u.put.addresses, sizeof(chunks_TupleU32Locator_t), _Alignof(chunks_TupleU32Locator_t));
 		std_vec_new(&op.u.put.values, sizeof(uint32), _Alignof(uint32));
 		op.u.put.tuple = tuple;
+		op.u.put.has_carried = took->pruner != 0;
+		op.u.put.carried = took->pruner;
 	}
 	else
 	{
@@ -1633,6 +1719,7 @@ txn_memtable_map_kept(HostIoTakesShort io, struct TxnMemtableTablePreparedState 
 static bool
 txn_memtable_map_kept_newest(struct TxnMemtableTablePreparedState *prepared, size_t take, bool *some,
 							 TxnMemtableVersionVersion *newest, bool *has_delta, StdBytes *delta, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	size_t		target = txn_memtable_table_Prepared_target(prepared, take);
 	TxnMemtableTableKept *kept = txn_memtable_table_keeps(prepared, target);
@@ -1731,6 +1818,7 @@ txn_memtable_map_Decision_drop(TxnMemtableMapDecision *self)
 static bool
 txn_memtable_map_took_step(void *captures, TxnMemtableIndexKeyedOpen *open, const HostDeltaHold *hold,
 						   const uint8 *key, size_t key_len, TxnMemtableTableReserve *reserve, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_map_took_t *took = captures;
 	TxnMemtableIndexFound found;
@@ -1826,7 +1914,8 @@ bool
 txn_memtable_map_took_core(HostIoTakesShort io, TxnMemtableTablePreparedState *prepared, size_t take,
 						   TxnMemtableVersionWriter writer, bool has_roomed, TxnStatusRoomed roomed, bool has_lsn,
 						   uint64 lsn, bool has_claim,
-						   HostRow claim_tid, uint64 claim_bytes, bool has_base, const uint8 *base, size_t base_len,
+						   HostRow claim_tid, uint64 claim_bytes, uint64 pruner, bool has_base, const uint8 *base,
+						   size_t base_len,
 						   const TxnMemtableMapRead *read,
 						   TxnMemtableMapStep (*step) (void *captures, bool has_current, const uint8 *current,
 													   size_t current_len, StdVec *out),
@@ -1837,7 +1926,8 @@ txn_memtable_map_took_core(HostIoTakesShort io, TxnMemtableTablePreparedState *p
 	HostSharedRecord state;
 	const TxnMemtableTableTreeOps *tree;
 	txn_memtable_map_took_t took = {.writer = writer, .has_lsn = has_lsn, .lsn = lsn, .has_claim = has_claim,
-		.claim_tid = claim_tid, .claim_bytes = claim_bytes, .has_base = has_base, .base = base, .base_len = base_len,
+		.claim_tid = claim_tid, .claim_bytes = claim_bytes, .pruner = pruner, .has_base = has_base, .base = base,
+		.base_len = base_len,
 	.read = read, .step = step, .tuple = tuple, .then = then, .captures = captures, .result = result};
 
 	if (!txn_memtable_table_Prepared_aimed(prepared, target, &state, &tree, error))
@@ -1907,7 +1997,7 @@ txn_memtable_map_decided_finish(HostIoTakesShort io, struct TxnMemtableTablePrep
 	TxnMemtableMapTaken taken;
 
 	Assert(decision->taken == TXN_MEMTABLE_MAP_TAKEN_TOOK);
-	return txn_memtable_map_took_core(io, prepared, take, writer, has_roomed, roomed, has_lsn, lsn, false, unclaimed, 0,
+	return txn_memtable_map_took_core(io, prepared, take, writer, has_roomed, roomed, has_lsn, lsn, false, unclaimed, 0, 0,
 									  false, NULL, 0, NULL, txn_memtable_map_finished_step,
 									  txn_memtable_map_finished_tuple, txn_memtable_map_finished_then, &c, &taken,
 									  error);
@@ -2067,6 +2157,7 @@ static bool
 txn_memtable_map_tests_taken_inside(void *captures, HostIoIo *io, TxnMemtableTablePreparedState *prepared,
 									TxnMemtableMapTaken *result_0, TxnMemtableMapEntry *result_1, uint32 *result_2,
 									HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_map_tests_taken_t *c = captures;
 	TxnMemtableVersionHandle handle;
@@ -2719,6 +2810,7 @@ static bool
 txn_memtable_map_tests_map_only_inside(void *captures, HostIoIo *io, TxnMemtableTablePreparedState *prepared,
 									   TxnMemtableMapTaken *result_0, bool *result_1, StdVec *result_2,
 									   HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	const TxnMemtableVersionChange *change = captures;
 	TxnMemtableVersionHandle handle;
@@ -2873,6 +2965,7 @@ txn_memtable_map_tests_put_value(void *captures, bool has_current, const uint8 *
 static bool
 txn_memtable_map_tests_read_inside(void *captures, HostIoIo *io, TxnMemtableTablePreparedState *prepared,
 								   TxnMemtableMapTaken *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	const txn_memtable_map_tests_read_t *c = captures;
 	TxnStatusRoomed roomed = {0};
@@ -2948,6 +3041,7 @@ txn_memtable_map_tests_written(void *captures, bool has_current, const uint8 *cu
 static bool
 txn_memtable_map_tests_window_inside(void *captures, HostIoIo *io, TxnMemtableTablePreparedState *prepared,
 									 HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	static const char *const values[3] = {"free", "v100", "v101"};
 	const TxnMemtableVersionChange *change = captures;
@@ -3224,6 +3318,7 @@ test_txn_memtable_map_tests_a_seek_reads_on_after_a_writer_follows_its_read_of_a
 static bool
 txn_memtable_map_tests_chunked(void *captures, HostIoIo *io, TxnMemtableTablePreparedBranchDeltas *prepared,
 							   HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	StdVec	   *chunk = captures;
 	TxnMemtableVersionHandle handle;
@@ -3249,6 +3344,7 @@ txn_memtable_map_tests_canceled(void *captures, HostIoIo *io, TxnMemtableTablePr
 static bool
 txn_memtable_map_tests_holds_k(void *captures, const HostDeltaHold *hold, TxnMemtableTableAt at,
 							   const HostSharedGuard *guard, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	bool	   *held = captures;
 	TxnMemtableIndexNode node;

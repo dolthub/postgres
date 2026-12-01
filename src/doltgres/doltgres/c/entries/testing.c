@@ -55,6 +55,7 @@
 #include "doltgres/host/shared.h"
 #include "doltgres/host/shared/word.h"
 #include "doltgres/pg/word.h"
+#include "doltgres/pghost/delta.h"
 #include "doltgres/pghost/lib.h"
 #include "doltgres/pghost/shared.h"
 #include "doltgres/repo/lib.h"
@@ -1715,7 +1716,7 @@ const HostSharedPoolOps DOLTGRES_ENTRIES_TESTED_POOL_OPS = {
 		.blobs = DOLTGRES_ENTRIES_TESTING_TESTED_BLOBS, .blobs_len = lengthof(DOLTGRES_ENTRIES_TESTING_TESTED_BLOBS),
 		.arrays = DOLTGRES_ENTRIES_TESTING_TESTED_ARRAYS,
 	.arrays_len = lengthof(DOLTGRES_ENTRIES_TESTING_TESTED_ARRAYS)},
-	.name = {"test", 4},
+	.hint = {"You might need to increase \"max_connections\".", 45},
 	.count = doltgres_entries_testing_Tested_Pool_count,
 	.reclaim = doltgres_entries_testing_Tested_Pool_reclaim,
 };
@@ -1738,7 +1739,7 @@ doltgres_entries_testing_Other_Pool_reclaim(HostIoIo *io, bool *result, HostErro
 /* DOLTGRES_ENTRIES_OTHER_POOL_OPS is Other's Shape and Pool: a second pool, of two records with a key, whose doors refuse Tested's locations. */
 const HostSharedPoolOps DOLTGRES_ENTRIES_OTHER_POOL_OPS = {
 	.shape = {.id = UINT64CONST(0x7e570002), .atomics = 1},
-	.name = {"other test", 10},
+	.hint = {"A test pool holds a fixed count of records.", 43},
 	.count = doltgres_entries_testing_Other_Pool_count,
 	.reclaim = doltgres_entries_testing_Other_Pool_reclaim,
 };
@@ -4300,6 +4301,7 @@ doltgres_entries_testing_paged(const HostSharedHeld *held)
 /* doltgres_entries_testing_word_of returns eight bytes of a page at an offset as a number. */
 static bool
 doltgres_entries_testing_word_of(const HostDeltaPageRef *page, uint64 offset, int64 *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostDeltaLent lent;
 	StdBytes	bytes;
@@ -4457,6 +4459,8 @@ doltgres_entries_testing_chain_body_0(void *frame_)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	std_vec_new(frame->result, sizeof(HostDeltaPagePage), _Alignof(HostDeltaPagePage));
 	frame->result_live = true;
 	next = host_delta_page_Page_value(doltgres_entries_testing_paged(frame->held));
@@ -4485,7 +4489,10 @@ doltgres_entries_testing_chain_pad_0(void *frame_)
 	if (frame->result_live)
 		std_vec_free_Checked(frame->result, sizeof(HostDeltaPagePage), _Alignof(HostDeltaPagePage));
 	if (frame->hold_live)
+	{
+		host_delta_Hold_held(&frame->hold);
 		host_delta_Hold_drop(&frame->hold);
+	}
 	frame->result_live = frame->hold_live = false;
 }
 
@@ -4528,23 +4535,21 @@ doltgres_entries_testing_linked_by(HostIoIo *io, HostSharedRecord owner, const H
 
 /*
  * doltgres_entries_testing_under appends eight bytes to a page under a
- * record's lock of a shape and returns their offset, or seals the page and
- * returns zero.
+ * guard of a record's lock of a shape, which it drops, and returns their
+ * offset, or seals the page and returns zero.
  */
 static bool
-doltgres_entries_testing_under(HostIoIo *io, HostSharedRecord owner, const HostSharedShapeOps *shape, size_t lock,
+doltgres_entries_testing_under(HostSharedGuard *guard, const HostSharedShapeOps *shape, size_t lock,
 							   const HostDeltaPageRef *page, bool seal, int64 *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	static const uint8 sevens[8] = {7, 7, 7, 7, 7, 7, 7, 7};
-	HostSharedGuard guard;
 	uint32		offset = 0;
 	bool		ok;
 
-	if (!host_shared_Record_lock(owner, HOST_IO_IO_TAKES_SHORT(io), lock, &guard, error))
-		return false;
-	ok = seal ? host_delta_PageRef_seal(page, shape, lock, &guard, error) :
-		host_delta_PageRef_append(page, shape, lock, &guard, sevens, sizeof(sevens), &offset, error);
-	host_shared_Guard_drop(&guard);
+	ok = seal ? host_delta_PageRef_seal(page, shape, lock, guard, error) :
+		host_delta_PageRef_append(page, shape, lock, guard, sevens, sizeof(sevens), &offset, error);
+	host_shared_Guard_drop(guard);
 	*result = (int64) offset;
 	return ok;
 }
@@ -4726,15 +4731,15 @@ static bool
 doltgres_entries_testing_inner_page(HostIoIo *io, uint64 location, HostDeltaPagePage *result, HostError *error)
 {
 	HostDeltaHold hold;
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	bool		ok;
 
 	if (!host_delta_hold(io, &hold, error))
 		return false;
 	ok = host_delta_Hold_record(&hold, &DOLTGRES_ENTRIES_INNER_AGED_OPS, location, &record, error);
 	if (ok)
-		*result = host_delta_page_Page_named(host_shared_Record_atomic(record, DOLTGRES_ENTRIES_TESTING_INNER_PAGE,
-																	   DOLTGRES_ENTRIES_TESTING_LOAD));
+		*result = host_delta_page_Page_named(host_delta_Record_atomic(record, DOLTGRES_ENTRIES_TESTING_INNER_PAGE,
+																	  DOLTGRES_ENTRIES_TESTING_LOAD));
 	host_delta_Hold_drop(&hold);
 	return ok;
 }
@@ -4974,6 +4979,8 @@ doltgres_entries_testing_held_page(doltgres_entries_testing_delta_frame_0_t *fra
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return false;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	return host_delta_Hold_page(&frame->hold, doltgres_entries_testing_paged(&frame->held), result, frame->error);
 }
 
@@ -5019,11 +5026,13 @@ doltgres_entries_testing_aged_slots(doltgres_entries_testing_delta_frame_0_t *fr
 
 /* doltgres_entries_testing_outer_at opens the Outer record at the frame's location a under the frame's hold, which it begins. */
 static bool
-doltgres_entries_testing_outer_at(doltgres_entries_testing_delta_frame_0_t *frame, HostSharedRecord *result)
+doltgres_entries_testing_outer_at(doltgres_entries_testing_delta_frame_0_t *frame, HostDeltaRecord *result)
 {
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return false;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	return host_delta_Hold_record(&frame->hold, &DOLTGRES_ENTRIES_OUTER_AGED_OPS, frame->a, result, frame->error);
 }
 
@@ -5032,14 +5041,15 @@ doltgres_entries_testing_outer_at(doltgres_entries_testing_delta_frame_0_t *fram
  * list under its shared lock, as a Vec<u64> it sets live with a flag.
  */
 static bool
-doltgres_entries_testing_entries(doltgres_entries_testing_delta_frame_0_t *frame, HostSharedRecord record,
+doltgres_entries_testing_entries(doltgres_entries_testing_delta_frame_0_t *frame, HostDeltaRecord record,
 								 StdVec *result, bool *live)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostDeltaListListView list;
 	uint64		len;
 
-	if (!host_shared_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(frame->io), DOLTGRES_ENTRIES_TESTING_OUTER_LOCK,
-										&frame->guard, frame->error))
+	if (!host_delta_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(frame->io), DOLTGRES_ENTRIES_TESTING_OUTER_LOCK,
+									   &frame->guard, frame->error))
 		return false;
 	frame->guard_live = true;
 	list = host_delta_list_Guard_list(&frame->guard, &DOLTGRES_ENTRIES_OUTER_AGED_OPS.shape, 0);
@@ -5059,7 +5069,11 @@ doltgres_entries_testing_entries(doltgres_entries_testing_delta_frame_0_t *frame
 	return true;
 }
 
-/* doltgres_entries_testing_delta_first runs delta_step's steps 0 to 29. */
+/*
+ * doltgres_entries_testing_delta_first runs delta_step's steps 0 to 29; step
+ * 23 runs a free pass and answers the delta's used bytes when it left no
+ * retirement unfreed, else -1 (bugs row 567).
+ */
 static void
 doltgres_entries_testing_delta_first(doltgres_entries_testing_delta_frame_0_t *frame)
 {
@@ -5094,9 +5108,10 @@ doltgres_entries_testing_delta_first(doltgres_entries_testing_delta_frame_0_t *f
 				!doltgres_entries_testing_tested(io, step == 2 ? a : b, &frame->owner, frame->error))
 				return;
 			frame->owner_live = true;
-			if (!doltgres_entries_testing_held_page(frame, &page) ||
-				!host_shared_Record_lock(host_shared_Held_record(&frame->owner), HOST_IO_IO_TAKES_SHORT(io),
-										 DOLTGRES_ENTRIES_TESTING_TESTED_LOCK, &frame->guard, frame->error))
+			if (!doltgres_entries_testing_held_page(frame, &page))
+				return;
+			host_delta_Hold_held(&frame->hold);
+			if (!host_shared_Record_lock(host_shared_Held_record(&frame->owner), HOST_IO_IO_TAKES_SHORT(io), DOLTGRES_ENTRIES_TESTING_TESTED_LOCK, &frame->guard, frame->error))
 				return;
 			frame->guard_live = true;
 			doltgres_entries_testing_le_bytes(b, bytes);
@@ -5111,6 +5126,8 @@ doltgres_entries_testing_delta_first(doltgres_entries_testing_delta_frame_0_t *f
 			if (!doltgres_entries_testing_tested_at(frame) || !host_delta_hold(io, &frame->hold, frame->error))
 				return;
 			frame->hold_live = true;
+			host_delta_Hold_keep(&frame->hold);
+			host_delta_Hold_held(&frame->hold);
 			if (step == 5 && !host_pause(HOST_SHARED_IO_PAUSES(io), "doltgres-test-delta-held", frame->error))
 				return;
 			if (!host_delta_Hold_page(&frame->hold, doltgres_entries_testing_paged(&frame->held), &page, frame->error) ||
@@ -5136,8 +5153,10 @@ doltgres_entries_testing_delta_first(doltgres_entries_testing_delta_frame_0_t *f
 		case 7:
 		case 8:
 		case 9:
-			if (!doltgres_entries_testing_tested_at(frame) || !doltgres_entries_testing_held_page(frame, &page) ||
-				!host_delta_PageRef_word(&page, step == 7 ? b : 0, &word, frame->error))
+			if (!doltgres_entries_testing_tested_at(frame) || !doltgres_entries_testing_held_page(frame, &page))
+				return;
+			host_delta_Hold_held(&frame->hold);
+			if (!host_delta_PageRef_word(&page, step == 7 ? b : 0, &word, frame->error))
 				return;
 			switch (step)
 			{
@@ -5170,8 +5189,10 @@ doltgres_entries_testing_delta_first(doltgres_entries_testing_delta_frame_0_t *f
 				StdBytes	lent;
 				int64		number[2] = {0};
 
-				if (!doltgres_entries_testing_tested_at(frame) || !doltgres_entries_testing_held_page(frame, &page) ||
-					!host_delta_PageRef_bytes(&page, b, 16, &frame->lent, frame->error))
+				if (!doltgres_entries_testing_tested_at(frame) || !doltgres_entries_testing_held_page(frame, &page))
+					return;
+				host_delta_Hold_held(&frame->hold);
+				if (!host_delta_PageRef_bytes(&page, b, 16, &frame->lent, frame->error))
 					return;
 				frame->lent_live = true;
 				lent = host_delta_Lent_Deref_deref(&frame->lent);
@@ -5185,10 +5206,10 @@ doltgres_entries_testing_delta_first(doltgres_entries_testing_delta_frame_0_t *f
 				return;
 			}
 		case 13:
-			if (!doltgres_entries_testing_tested_at(frame) || !doltgres_entries_testing_held_page(frame, &page) ||
-				!doltgres_entries_testing_tested_guard(frame) ||
-				!host_delta_PageRef_seal(&page, &DOLTGRES_ENTRIES_TESTED_POOL_OPS.shape,
-										 DOLTGRES_ENTRIES_TESTING_TESTED_LOCK, &frame->guard, frame->error))
+			if (!doltgres_entries_testing_tested_at(frame) || !doltgres_entries_testing_held_page(frame, &page))
+				return;
+			host_delta_Hold_held(&frame->hold);
+			if (!doltgres_entries_testing_tested_guard(frame) || !host_delta_PageRef_seal(&page, &DOLTGRES_ENTRIES_TESTED_POOL_OPS.shape, DOLTGRES_ENTRIES_TESTING_TESTED_LOCK, &frame->guard, frame->error))
 				return;
 			doltgres_entries_testing_delta_done(frame, 0);
 			return;
@@ -5239,12 +5260,17 @@ doltgres_entries_testing_delta_first(doltgres_entries_testing_delta_frame_0_t *f
 			}
 		case 17:
 			{
-				int64		frees = 0;
+				int64		count = 0;
+				int64		first = -1;
 
 				for (uint32 slot = 0; slot < shmem_delta_slots(); slot++)
-					if (host_delta_page_state(shmem_delta_word(slot)) == HOST_DELTA_PAGE_STATE_FREE)
-						frees++;
-				doltgres_entries_testing_delta_done(frame, frees);
+					if (host_delta_page_state(shmem_delta_word(slot)) == (HostDeltaPageState) a)
+					{
+						if (count == 0)
+							first = slot;
+						count++;
+					}
+				doltgres_entries_testing_delta_done(frame, b == 0 ? count : first);
 				return;
 			}
 		case 18:
@@ -5253,6 +5279,8 @@ doltgres_entries_testing_delta_first(doltgres_entries_testing_delta_frame_0_t *f
 				if (!host_delta_hold(io, &frame->hold, frame->error))
 					return;
 				frame->hold_live = true;
+				host_delta_Hold_keep(&frame->hold);
+				host_delta_Hold_held(&frame->hold);
 			}
 			else
 			{
@@ -5314,7 +5342,8 @@ doltgres_entries_testing_delta_first(doltgres_entries_testing_delta_frame_0_t *f
 			doltgres_entries_testing_no_names(frame);
 			if (!doltgres_entries_testing_retire_names(frame, NULL, 0, false))
 				return;
-			doltgres_entries_testing_delta_done(frame, 0);
+			answer = (int64) host_delta_used();
+			doltgres_entries_testing_delta_done(frame, shmem_delta_left() == 0 ? answer : -1);
 			return;
 		case 25:
 			{
@@ -5366,6 +5395,8 @@ doltgres_entries_testing_delta_first(doltgres_entries_testing_delta_frame_0_t *f
 			if (!host_delta_hold(io, &frame->hold, frame->error))
 				return;
 			frame->hold_live = true;
+			host_delta_Hold_keep(&frame->hold);
+			host_delta_Hold_held(&frame->hold);
 			if (!host_delta_Hold_page(&frame->hold, host_delta_page_Page_named(b), &page, frame->error) ||
 				!doltgres_entries_testing_word_of(&page, 0, &answer, frame->error))
 				return;
@@ -5387,6 +5418,7 @@ doltgres_entries_testing_delta_second(doltgres_entries_testing_delta_frame_0_t *
 	int32		step = frame->step;
 	HostDeltaPageRef page;
 	HostSharedRecord record;
+	HostDeltaRecord aged;
 	HostSharedRunWord word;
 	HostDeltaNames names;
 	HostDeltaFull full;
@@ -5456,9 +5488,11 @@ doltgres_entries_testing_delta_second(doltgres_entries_testing_delta_frame_0_t *
 			{
 				const HostSharedShapeOps *shape = &DOLTGRES_ENTRIES_TESTED_POOL_OPS.shape;
 				size_t		lock = DOLTGRES_ENTRIES_TESTING_TESTED_LOCK;
+				HostSharedGuard guard;
 
 				if (!doltgres_entries_testing_tested_at(frame) || !doltgres_entries_testing_held_page(frame, &page))
 					return;
+				host_delta_Hold_held(&frame->hold);
 				if (b == 0 || b == 1)
 				{
 					const HostSharedSingleOps *single = b == 0 ? &DOLTGRES_ENTRIES_TABLE_SINGLE_OPS :
@@ -5471,7 +5505,8 @@ doltgres_entries_testing_delta_second(doltgres_entries_testing_delta_frame_0_t *
 				}
 				else
 					record = host_shared_Held_record(&frame->held);
-				if (!doltgres_entries_testing_under(io, record, shape, lock, &page, step == 34, &answer, frame->error))
+				if (!host_shared_Record_lock(record, HOST_IO_IO_TAKES_SHORT(io), lock, &guard, frame->error) ||
+					!doltgres_entries_testing_under(&guard, shape, lock, &page, step == 34, &answer, frame->error))
 					return;
 				doltgres_entries_testing_delta_done(frame, answer);
 				return;
@@ -5528,12 +5563,14 @@ doltgres_entries_testing_delta_second(doltgres_entries_testing_delta_frame_0_t *
 			if (!host_delta_hold(io, &frame->hold, frame->error))
 				return;
 			frame->hold_live = true;
+			host_delta_Hold_keep(&frame->hold);
+			host_delta_Hold_held(&frame->hold);
 			if ((b == 1 && !host_pause(HOST_SHARED_IO_PAUSES(io), "doltgres-test-delta-held", frame->error)) ||
-				!host_delta_Hold_record(&frame->hold, &DOLTGRES_ENTRIES_INNER_AGED_OPS, a, &record, frame->error) ||
+				!host_delta_Hold_record(&frame->hold, &DOLTGRES_ENTRIES_INNER_AGED_OPS, a, &aged, frame->error) ||
 				!host_delta_Hold_page(&frame->hold,
-									  host_delta_page_Page_named(host_shared_Record_atomic(record,
-																						   DOLTGRES_ENTRIES_TESTING_INNER_PAGE,
-																						   DOLTGRES_ENTRIES_TESTING_LOAD)),
+									  host_delta_page_Page_named(host_delta_Record_atomic(aged,
+																						  DOLTGRES_ENTRIES_TESTING_INNER_PAGE,
+																						  DOLTGRES_ENTRIES_TESTING_LOAD)),
 									  &page, frame->error) ||
 				!doltgres_entries_testing_word_of(&page, 0, &answer, frame->error))
 				return;
@@ -5567,7 +5604,9 @@ doltgres_entries_testing_delta_second(doltgres_entries_testing_delta_frame_0_t *
 					if (!host_delta_hold(io, &frame->hold, frame->error))
 						return;
 					frame->hold_live = true;
-					if (!host_delta_Hold_record(&frame->hold, &DOLTGRES_ENTRIES_INNER_AGED_OPS, a, &record,
+					host_delta_Hold_keep(&frame->hold);
+					host_delta_Hold_held(&frame->hold);
+					if (!host_delta_Hold_record(&frame->hold, &DOLTGRES_ENTRIES_INNER_AGED_OPS, a, &aged,
 												frame->error) ||
 						!host_delta_Hold_page(&frame->hold, first, &page, frame->error) ||
 						!host_delta_PageRef_word(&page, 0, &named, frame->error))
@@ -5580,8 +5619,8 @@ doltgres_entries_testing_delta_second(doltgres_entries_testing_delta_frame_0_t *
 
 						frame->page = ((HostDeltaOwned *) frame->pages.ptr)[frame->taken++];
 						frame->page_live = true;
-						if (!host_shared_Record_lock(record, HOST_IO_IO_TAKES_SHORT(io),
-													 DOLTGRES_ENTRIES_TESTING_INNER_LOCK, &frame->guard, frame->error))
+						if (!host_delta_Record_lock(aged, HOST_IO_IO_TAKES_SHORT(io),
+													DOLTGRES_ENTRIES_TESTING_INNER_LOCK, &frame->guard, frame->error))
 							return;
 						frame->guard_live = true;
 						frame->page_live = false;
@@ -5695,36 +5734,35 @@ doltgres_entries_testing_delta_second(doltgres_entries_testing_delta_frame_0_t *
 			}
 		case 43:
 			{
-				HostSharedRecord inner;
+				HostDeltaRecord inner;
+				HostSharedGuard guard;
 
-				if (!doltgres_entries_testing_outer_at(frame, &record) ||
-					!host_delta_Hold_record(&frame->hold, &DOLTGRES_ENTRIES_INNER_AGED_OPS,
-											host_shared_Record_atomic(record, DOLTGRES_ENTRIES_TESTING_OUTER_NAMES,
-																	  DOLTGRES_ENTRIES_TESTING_LOAD),
-											&inner, frame->error) ||
-					!host_delta_Hold_page(&frame->hold,
-										  host_delta_page_Page_named(host_shared_Record_atomic(inner,
-																							   DOLTGRES_ENTRIES_TESTING_INNER_PAGE,
-																							   DOLTGRES_ENTRIES_TESTING_LOAD)),
-										  &page, frame->error))
+				if (!doltgres_entries_testing_outer_at(frame, &aged))
+					return;
+				host_delta_Hold_held(&frame->hold);
+				if (!host_delta_Hold_record(&frame->hold, &DOLTGRES_ENTRIES_INNER_AGED_OPS, host_delta_Record_atomic(aged, DOLTGRES_ENTRIES_TESTING_OUTER_NAMES, DOLTGRES_ENTRIES_TESTING_LOAD), &inner, frame->error) || !host_delta_Hold_page(&frame->hold, host_delta_page_Page_named(host_delta_Record_atomic(inner, DOLTGRES_ENTRIES_TESTING_INNER_PAGE, DOLTGRES_ENTRIES_TESTING_LOAD)), &page, frame->error))
 					return;
 				switch (b)
 				{
 					case 0:
-						ok = doltgres_entries_testing_under(io, inner, &DOLTGRES_ENTRIES_INNER_AGED_OPS.shape,
-															DOLTGRES_ENTRIES_TESTING_INNER_LOCK, &page, false, &answer,
-															frame->error);
+						ok = host_delta_Record_lock(inner, HOST_IO_IO_TAKES_SHORT(io), DOLTGRES_ENTRIES_TESTING_INNER_LOCK,
+													&guard, frame->error) &&
+							doltgres_entries_testing_under(&guard, &DOLTGRES_ENTRIES_INNER_AGED_OPS.shape,
+														   DOLTGRES_ENTRIES_TESTING_INNER_LOCK, &page, false, &answer,
+														   frame->error);
 						break;
 					case 1:
 					case 2:
-						ok = doltgres_entries_testing_under(io, record, &DOLTGRES_ENTRIES_OUTER_AGED_OPS.shape,
-															DOLTGRES_ENTRIES_TESTING_OUTER_LOCK, &page, b == 2,
-															&answer, frame->error);
+						ok = host_delta_Record_lock(aged, HOST_IO_IO_TAKES_SHORT(io), DOLTGRES_ENTRIES_TESTING_OUTER_LOCK,
+													&guard, frame->error) &&
+							doltgres_entries_testing_under(&guard, &DOLTGRES_ENTRIES_OUTER_AGED_OPS.shape,
+														   DOLTGRES_ENTRIES_TESTING_OUTER_LOCK, &page, b == 2,
+														   &answer, frame->error);
 						break;
 					default:
 						ok = true;
-						answer = a == host_shared_Record_atomic(record, DOLTGRES_ENTRIES_TESTING_OUTER_NAMES,
-																DOLTGRES_ENTRIES_TESTING_LOAD) ? 1 : 0;
+						answer = a == host_delta_Record_atomic(aged, DOLTGRES_ENTRIES_TESTING_OUTER_NAMES,
+															   DOLTGRES_ENTRIES_TESTING_LOAD) ? 1 : 0;
 						break;
 				}
 				if (ok)
@@ -5735,16 +5773,21 @@ doltgres_entries_testing_delta_second(doltgres_entries_testing_delta_frame_0_t *
 			{
 				std_TupleU32U32_t pool;
 				uint32		end;
-				int64		frees = 0;
+				int64		count = 0;
+				int64		first = -1;
 
-				if (!doltgres_entries_testing_aged_slots(frame, a == 0 ? DOLTGRES_ENTRIES_OUTER_AGED_OPS.shape.id :
+				if (!doltgres_entries_testing_aged_slots(frame, (a & 1) == 0 ? DOLTGRES_ENTRIES_OUTER_AGED_OPS.shape.id :
 														 DOLTGRES_ENTRIES_INNER_AGED_OPS.shape.id, &pool))
 					return;
 				end = STD_ADD(u32, pool.f0, pool.f1, 1958, 25);
 				for (uint32 slot = pool.f0; slot < end; slot++)
-					if (host_delta_page_state(shmem_records_word(slot)) == HOST_DELTA_PAGE_STATE_FREE)
-						frees++;
-				doltgres_entries_testing_delta_done(frame, frees);
+					if (host_delta_page_state(shmem_records_word(slot)) == (HostDeltaPageState) b)
+					{
+						if (count == 0)
+							first = slot - pool.f0;
+						count++;
+					}
+				doltgres_entries_testing_delta_done(frame, (a & 2) == 0 ? count : first);
 				return;
 			}
 		default:
@@ -5753,7 +5796,11 @@ doltgres_entries_testing_delta_second(doltgres_entries_testing_delta_frame_0_t *
 	}
 }
 
-/* doltgres_entries_testing_delta_body_0 runs delta_step's steps 45 to 61, and the rest through its other parts. */
+/*
+ * doltgres_entries_testing_delta_body_0 runs delta_step's steps 45 to 61 and
+ * 90 to 95, and the rest through its other parts; step 95 wakes the budget's
+ * waiters as the end of a hold begun at epoch a does (bugs row 326).
+ */
 static void
 doltgres_entries_testing_delta_body_0(void *frame_)
 {
@@ -5762,7 +5809,7 @@ doltgres_entries_testing_delta_body_0(void *frame_)
 	uint64		a = frame->a;
 	uint64		b = frame->b;
 	int32		step = frame->step;
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	HostSharedRunWord word;
 	HostDeltaNames names;
 	HostDeltaFull full;
@@ -5875,14 +5922,16 @@ doltgres_entries_testing_delta_body_0(void *frame_)
 				if (!host_delta_hold(io, &frame->hold, frame->error))
 					return;
 				frame->hold_live = true;
+				host_delta_Hold_keep(&frame->hold);
+				host_delta_Hold_held(&frame->hold);
 				for (uint64 index = a; index < end; index++)
 				{
 					if (!doltgres_entries_testing_spare_word(index, &word, frame->error) ||
 						!host_delta_Hold_record(&frame->hold, &DOLTGRES_ENTRIES_INNER_AGED_OPS,
 												host_shared_RunWord_load(&word), &record, frame->error))
 						return;
-					sum = STD_ADD(u64, sum, host_shared_Record_atomic(record, DOLTGRES_ENTRIES_TESTING_INNER_PAGE,
-																	  DOLTGRES_ENTRIES_TESTING_LOAD), 2015, 17);
+					sum = STD_ADD(u64, sum, host_delta_Record_atomic(record, DOLTGRES_ENTRIES_TESTING_INNER_PAGE,
+																	 DOLTGRES_ENTRIES_TESTING_LOAD), 2015, 17);
 				}
 				doltgres_entries_testing_delta_done(frame, (int64) sum);
 				return;
@@ -5895,9 +5944,10 @@ doltgres_entries_testing_delta_body_0(void *frame_)
 				uint64		length;
 				size_t		wants;
 
-				if (!doltgres_entries_testing_outer_at(frame, &record) ||
-					!host_shared_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io),
-													DOLTGRES_ENTRIES_TESTING_OUTER_LOCK, &frame->guard, frame->error))
+				if (!doltgres_entries_testing_outer_at(frame, &record))
+					return;
+				host_delta_Hold_held(&frame->hold);
+				if (!host_delta_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), DOLTGRES_ENTRIES_TESTING_OUTER_LOCK, &frame->guard, frame->error))
 					return;
 				frame->guard_live = true;
 				list = host_delta_list_Guard_list(&frame->guard, &DOLTGRES_ENTRIES_OUTER_AGED_OPS.shape, 0);
@@ -5920,8 +5970,8 @@ doltgres_entries_testing_delta_body_0(void *frame_)
 				}
 				frame->more_live = true;
 				doltgres_entries_testing_sizes_free(frame);
-				if (!host_shared_Record_lock(record, HOST_IO_IO_TAKES_SHORT(io), DOLTGRES_ENTRIES_TESTING_OUTER_LOCK,
-											 &frame->guard, frame->error))
+				if (!host_delta_Record_lock(record, HOST_IO_IO_TAKES_SHORT(io), DOLTGRES_ENTRIES_TESTING_OUTER_LOCK,
+											&frame->guard, frame->error))
 					return;
 				frame->guard_live = true;
 				entries = host_delta_list_GuardExclusive_list_mut(&frame->guard, &DOLTGRES_ENTRIES_OUTER_AGED_OPS.shape,
@@ -5940,9 +5990,10 @@ doltgres_entries_testing_delta_body_0(void *frame_)
 			{
 				HostDeltaListListView list;
 
-				if (!doltgres_entries_testing_outer_at(frame, &record) ||
-					!host_shared_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io),
-													DOLTGRES_ENTRIES_TESTING_OUTER_LOCK, &frame->guard, frame->error))
+				if (!doltgres_entries_testing_outer_at(frame, &record))
+					return;
+				host_delta_Hold_held(&frame->hold);
+				if (!host_delta_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), DOLTGRES_ENTRIES_TESTING_OUTER_LOCK, &frame->guard, frame->error))
 					return;
 				frame->guard_live = true;
 				list = host_delta_list_Guard_list(&frame->guard, &DOLTGRES_ENTRIES_OUTER_AGED_OPS.shape, 0);
@@ -5955,10 +6006,10 @@ doltgres_entries_testing_delta_body_0(void *frame_)
 			{
 				size_t		before;
 
-				if (!doltgres_entries_testing_outer_at(frame, &record) ||
-					!doltgres_entries_testing_entries(frame, record, &frame->before, &frame->before_live) ||
-					!host_pause(HOST_SHARED_IO_PAUSES(io), "doltgres-test-delta-held", frame->error) ||
-					!doltgres_entries_testing_entries(frame, record, &frame->after, &frame->after_live))
+				if (!doltgres_entries_testing_outer_at(frame, &record))
+					return;
+				host_delta_Hold_held(&frame->hold);
+				if (!doltgres_entries_testing_entries(frame, record, &frame->before, &frame->before_live) || !host_pause(HOST_SHARED_IO_PAUSES(io), "doltgres-test-delta-held", frame->error) || !doltgres_entries_testing_entries(frame, record, &frame->after, &frame->after_live))
 					return;
 				before = frame->before.len;
 				doltgres_entries_testing_delta_done(frame, frame->after.len > before &&
@@ -5971,9 +6022,10 @@ doltgres_entries_testing_delta_body_0(void *frame_)
 			{
 				HostDeltaListListMut entries;
 
-				if (!doltgres_entries_testing_outer_at(frame, &record) ||
-					!host_shared_Record_lock(record, HOST_IO_IO_TAKES_SHORT(io), DOLTGRES_ENTRIES_TESTING_OUTER_LOCK,
-											 &frame->guard, frame->error))
+				if (!doltgres_entries_testing_outer_at(frame, &record))
+					return;
+				host_delta_Hold_held(&frame->hold);
+				if (!host_delta_Record_lock(record, HOST_IO_IO_TAKES_SHORT(io), DOLTGRES_ENTRIES_TESTING_OUTER_LOCK, &frame->guard, frame->error))
 					return;
 				frame->guard_live = true;
 				entries = host_delta_list_GuardExclusive_list_mut(&frame->guard, &DOLTGRES_ENTRIES_OUTER_AGED_OPS.shape,
@@ -5992,8 +6044,9 @@ doltgres_entries_testing_delta_body_0(void *frame_)
 
 				if (!doltgres_entries_testing_outer_at(frame, &record))
 					return;
-				value = host_shared_Record_atomic(record, DOLTGRES_ENTRIES_TESTING_OUTER_NAMES,
-												  DOLTGRES_ENTRIES_TESTING_LOAD);
+				host_delta_Hold_held(&frame->hold);
+				value = host_delta_Record_atomic(record, DOLTGRES_ENTRIES_TESTING_OUTER_NAMES,
+												 DOLTGRES_ENTRIES_TESTING_LOAD);
 				frame->hold_live = false;
 				host_delta_Hold_drop(&frame->hold);
 				leaving = host_delta_Leaving_of(&DOLTGRES_ENTRIES_INNER_AGED_OPS, value);
@@ -6155,6 +6208,37 @@ doltgres_entries_testing_delta_body_0(void *frame_)
 				doltgres_entries_testing_delta_done(frame, answer);
 				return;
 			}
+		case 94:
+			{
+				uint32		aged = shmem_records_aged_count();
+				size_t		kind;
+				uint32		number;
+				std_TupleU32U32_t slots;
+
+				for (uint32 n = 0; n < aged; n++)
+				{
+					kind = shmem_records_aged_kind(n);
+					if (!shmem_records_aged(kind, &slots) || !shmem_records_aged_number(kind, &number) || number != n)
+					{
+						doltgres_entries_testing_delta_failed(frame, "an aged kind's number doesn't name it");
+						return;
+					}
+				}
+				if (!shmem_records_kind(DOLTGRES_ENTRIES_OUTER_AGED_OPS.shape.id, &kind) ||
+					!shmem_records_aged_number(kind, &number) || shmem_records_aged_kind(number) != kind ||
+					!shmem_records_kind(DOLTGRES_ENTRIES_TESTED_POOL_OPS.shape.id, &kind) ||
+					shmem_records_aged_number(kind, &number) || shmem_records_kind(0, &kind))
+				{
+					doltgres_entries_testing_delta_failed(frame, "a shape's kind or aged number is wrong");
+					return;
+				}
+				doltgres_entries_testing_delta_done(frame, (int64) aged);
+				return;
+			}
+		case 95:
+			pghost_delta_released(a);
+			doltgres_entries_testing_delta_done(frame, 0);
+			return;
 		default:
 			doltgres_entries_testing_delta_second(frame);
 			return;
@@ -6194,7 +6278,10 @@ doltgres_entries_testing_delta_pad_0(void *frame_)
 	if (frame->lent_live)
 		host_delta_Lent_drop(&frame->lent);
 	if (frame->hold_live)
+	{
+		host_delta_Hold_held(&frame->hold);
 		host_delta_Hold_drop(&frame->hold);
+	}
 	if (frame->owner_live)
 		host_shared_Held_drop(&frame->owner);
 	if (frame->held_live)
@@ -7591,6 +7678,8 @@ doltgres_entries_testing_identity_versions_body_0(void *frame_)
 			return;
 		}
 		frame->hold_live = true;
+		host_delta_Hold_keep(&frame->hold);
+		host_delta_Hold_held(&frame->hold);
 		txn_identity_by_oid(frame->kind == 1 ? TXN_IDENTITY_KIND_SCHEMA : TXN_IDENTITY_KIND_RELATION, frame->number,
 							&frame->key);
 		frame->key_live = true;
@@ -7635,7 +7724,10 @@ doltgres_entries_testing_identity_versions_pad_0(void *frame_)
 	if (frame->key_live)
 		std_vec_free_Checked(&frame->key, 1, 1);
 	if (frame->hold_live)
+	{
+		host_delta_Hold_held(&frame->hold);
 		host_delta_Hold_drop(&frame->hold);
+	}
 	if (frame->deltas_live)
 		host_shared_Held_drop(&frame->deltas);
 	frame->spilled_live = frame->versions_live = frame->key_live = frame->hold_live = frame->deltas_live = false;
@@ -8001,7 +8093,10 @@ doltgres_entries_testing_held_pad_0(void *frame_)
 		std_vec_free_Checked(&frame->next.f1, sizeof(TxnMemtableVersionVersion), _Alignof(TxnMemtableVersionVersion));
 	}
 	if (frame->hold_live)
+	{
+		host_delta_Hold_held(&frame->hold);
 		host_delta_Hold_drop(&frame->hold);
+	}
 	if (frame->warned_live)
 	{
 		while (frame->warned_at < frame->warned.len)
@@ -8528,6 +8623,7 @@ doltgres_entries_testing_op_name(TxnMemtableVersionOpRefTag op)
 static bool
 doltgres_entries_testing_doltgres_test_changes_closure_0_0(void *captures, HostIoIo *io, const uint8 *key, size_t key_len,
 														   bool has_place, size_t place, StdVec *versions, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	doltgres_entries_testing_held_frame_0_t *frame = captures;
 	StdString	ops;
@@ -9194,6 +9290,7 @@ doltgres_entries_testing_address_order(const void *a, const void *b)
 static bool
 doltgres_entries_testing_unrooted_versions(const StdVec *versions, TxnRunsKind kind, const StdVec *rooted,
 										   int32 *count, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	for (size_t k = 0; k < versions->len; k++)
 	{
@@ -9470,6 +9567,7 @@ doltgres_entries_testing_doltgres_test_tuples_moved(const PgCatalogCaps *caps, c
 /* doltgres_entries_testing_version_shown returns how doltgres_test_index_entries shows a version. */
 static void
 doltgres_entries_testing_version_shown(const TxnMemtableVersionVersion *version, StdString *result)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableVersionRecord record = txn_memtable_version_Version_record(version);
 	TxnMemtableVersionOpRef op = txn_memtable_version_Record_op(&record);
@@ -9490,10 +9588,13 @@ doltgres_entries_testing_version_shown(const TxnMemtableVersionVersion *version,
 			break;
 		case TXN_MEMTABLE_VERSION_OP_REF_ADD:
 		case TXN_MEMTABLE_VERSION_OP_REF_REMOVE:
-			name.ptr = op.tag == TXN_MEMTABLE_VERSION_OP_REF_ADD ? "add" : "remove";
+		case TXN_MEMTABLE_VERSION_OP_REF_TAKE_OUT:
+			name.ptr = op.tag == TXN_MEMTABLE_VERSION_OP_REF_ADD ? "add" :
+				op.tag == TXN_MEMTABLE_VERSION_OP_REF_REMOVE ? "remove" : "take out";
 			name.len = strlen(name.ptr);
 			doltgres_entries_testing_ctid(op.tag == TXN_MEMTABLE_VERSION_OP_REF_ADD ? op.u.add.tuple.f0 :
-										  op.u.remove.f0.f0, &ctid);
+										  op.tag == TXN_MEMTABLE_VERSION_OP_REF_REMOVE ? op.u.remove.f0.f0 :
+										  op.u.take_out.f0, &ctid);
 			std_fmt_format_Checked(result, &arguments);
 			std_String_drop(&ctid);
 			return;
@@ -9520,6 +9621,8 @@ doltgres_entries_testing_doltgres_test_index_entries_closure_0(void *captures, H
 	if (!host_delta_hold(io, &frame->hold, error))
 		return false;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	std_vec_new(result, sizeof(StdString), _Alignof(StdString));
 	frame->strings_live = true;
 	for (;;)
@@ -9673,11 +9776,11 @@ doltgres_entries_testing_doltgres_test_index_fold_closure_0(void *captures, Host
 	doltgres_entries_testing_held_frame_0_t *frame = captures;
 	TxnInsertPage page = doltgres_entries_page();
 	bool		has_point;
-	HostLsn		point;
+	TxnFoldPoint point;
 	bool		installed;
 
 	if (!txn_fold_point(io, &has_point, &point, error) ||
-		!txn_fold_fold_now(io, repo, &frame->reading, held, &frame->order, frame->keyless, has_point, point,
+		!txn_fold_fold_now(io, repo, &frame->reading, held, &frame->order, frame->keyless, has_point, &point,
 						   frame->folding, &frame->warned, &page, NULL, false, &installed, error))
 		return false;
 	return doltgres_entries_testing_held_lines(frame, io, repo, held, DOLTGRES_ENTRIES_TESTING_LINES_ENTRIES, result,
@@ -11452,8 +11555,9 @@ doltgres_entries_testing_doltgres_test_bases_decoded(const PgCaps *caps, int64 *
  * spilled versions it checked as decode checks them, 1 for the spill files'
  * names it built, 2 for the spills' chunks it walked whole, 3 for the spill
  * files' indexes it read whole, 4 for their index pages it read alone,
- * seeking (bugs row 487), 5 for the spill files its reads opened, and 6 for
- * their filters' pages it read from their files (bugs row 506).
+ * seeking (bugs row 487), 5 for the spill files its reads opened, 6 for
+ * their filters' pages it read from their files (bugs row 506), and 7 for the
+ * paths of spills' directories it built (bugs row 513).
  */
 bool
 doltgres_entries_testing_doltgres_test_spill_reads(const PgCaps *caps, int32 which, int64 *result, PgPgError *error)
@@ -11461,7 +11565,19 @@ doltgres_entries_testing_doltgres_test_spill_reads(const PgCaps *caps, int32 whi
 	*result = (int64) (which == 0 ? txn_runs_versions_checked : which == 1 ? txn_runs_names_built :
 					   which == 2 ? txn_runs_strides_walked : which == 3 ? txn_runs_indexes_read :
 					   which == 4 ? txn_runs_index_pages_read : which == 5 ? txn_spill_reads_opened :
-					   txn_spill_filter_pages_read);
+					   which == 6 ? txn_spill_filter_pages_read : txn_runs_directories_built);
+	return true;
+}
+
+/*
+ * doltgres_entries_testing_doltgres_test_owned_entered returns how many calls
+ * the backend has lent an owned record, which tests count per row a scan
+ * reads (bugs row 508).
+ */
+bool
+doltgres_entries_testing_doltgres_test_owned_entered(const PgCaps *caps, int64 *result, PgPgError *error)
+{
+	*result = (int64) host_owned_entered;
 	return true;
 }
 

@@ -1,0 +1,15 @@
+error[E0308]: mismatched types
+  --> tests/ui/hold_memory_root.rs:19:21
+   |
+19 |     holder.hold(io, root)
+   |            ----     ^^^^ expected `Fresh<Id<'_>>`, found `Fresh<Loose>`
+   |            |
+   |            arguments to this method are incorrect
+   |
+   = note: expected struct `Fresh<Id<'_>>`
+              found struct `Fresh<Loose>`
+note: method defined here
+  --> src/store.rs
+   |
+   |     pub fn hold(&self, held: &mut chunks::thread::Held, root: Fresh<Id<'id>>) -> Held<'id> {
+   |            ^^^^

@@ -898,7 +898,7 @@ mod tests {
     }
 
     impl Pool for Ranged {
-        const NAME: &'static str = "ranged";
+        const HINT: &'static str = "A test pool holds a fixed count of records.";
 
         fn count(_: &Limits) -> usize {
             8

@@ -71,6 +71,7 @@ extern void test_store_fsck_tests_a_node_whose_parent_says_another_count_is_foun
 extern void test_store_fsck_tests_a_newest_whose_root_reads_settles_its_ranges_gap_though_a_deeper_chunk_is_missing(void);
 extern void test_store_fsck_tests_a_tablespace_whose_location_is_missing_is_noted(void);
 extern void test_store_fsck_tests_a_newest_identity_root_that_cant_be_read_is_found_with_its_range(void);
+extern void test_store_fsck_tests_a_behind_records_range_is_kept_and_one_not_whole_is_found(void);
 #endif
 
 #endif							/* DOLTGRES_STORE_FSCK_H */

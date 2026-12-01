@@ -377,3 +377,6 @@ AS 'MODULE_PATHNAME', 'dg_spill_reads' LANGUAGE C STRICT;
 
 CREATE FUNCTION doltgres_test_rolling(target regclass) RETURNS bool
 AS 'MODULE_PATHNAME', 'dg_rolling' LANGUAGE C STRICT;
+
+CREATE FUNCTION doltgres_test_owned_entered() RETURNS int8
+AS 'MODULE_PATHNAME', 'dg_owned_entered' LANGUAGE C STRICT;

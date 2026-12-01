@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! The fork's replacement, without the assertions of Doltgrust's own plans, which Postgres' EXPLAIN doesn't show,
+//! for Doltgrust's crates/tests/tests/scripts/pgcatalog.rs at 1cc06b328cd9.
+
 use harness::oid::*;
 use harness::pgx::Time;
 use harness::plan::PlanFact;
@@ -5407,52 +5410,6 @@ ORDER BY 1;"#,
                     },
                     ..A
                 },
-                ScriptTestAssertion {
-                    query: r#"EXPLAIN SELECT c.oid
-FROM pg_catalog.pg_class c 
-WHERE c.relname = 't2' and c.relnamespace = 2200
-ORDER BY 1;"#,
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::IndexScan { table: "pg_class", columns: &["relname", "relnamespace"], ranges: "[{[t2, t2], [2200, 2200]}]" }]),
-                    skip: Some("the plan facts describe go-mysql-server's index lookups, which Postgres' plans for system catalogs don't show"),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: r#"EXPLAIN SELECT c.relname
-FROM pg_catalog.pg_class c 
-WHERE c.relname > 't' AND c.relname < 't2' AND c.relnamespace = 2200 -- public
-AND relkind = 'r'
-ORDER BY 1;"#,
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::IndexScan { table: "pg_class", columns: &["relname", "relnamespace"], ranges: "[{(t, t2), [2200, 2200]}]" }]),
-                    skip: Some("the plan facts describe go-mysql-server's index lookups, which Postgres' plans for system catalogs don't show"),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: r#"EXPLAIN SELECT c.relname
-FROM pg_catalog.pg_class c 
-WHERE c.oid = 1496157034
-ORDER BY 1;"#,
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::IndexScan { table: "pg_class", columns: &["oid"], ranges: "[{[1496157034, 1496157034]}]" }]),
-                    skip: Some("the plan facts describe go-mysql-server's index lookups, which Postgres' plans for system catalogs don't show"),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: r#"EXPLAIN SELECT c.relname
-FROM pg_catalog.pg_class c 
-WHERE c.oid > 1496157033 AND c.oid < 1496157035
-ORDER BY 1;"#,
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::IndexScan { table: "pg_class", columns: &["oid"], ranges: "[{(1496157033, 1496157035)}]" }]),
-                    skip: Some("the plan facts describe go-mysql-server's index lookups, which Postgres' plans for system catalogs don't show"),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: r#"EXPLAIN SELECT c.relname
-FROM pg_catalog.pg_class c 
-WHERE c.oid IN (1496157034, 1496157035) 
-ORDER BY 1;"#,
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::IndexScan { table: "pg_class", columns: &["oid"], ranges: "[{[1496157034, 1496157034]}, {[1496157035, 1496157035]}]" }]),
-                    skip: Some("the plan facts describe go-mysql-server's index lookups, which Postgres' plans for system catalogs don't show"),
-                    ..A
-                },
             ],
             ..S
         },
@@ -5481,19 +5438,6 @@ ORDER BY 1,2;"#,
                         ],
                         tag: "SELECT 2",
                     },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: r#"EXPLAIN SELECT c.relname, a.attname
-FROM pg_catalog.pg_class c
-    JOIN pg_catalog.pg_attribute a
-        ON c.oid = a.attrelid
-WHERE c.relkind = 'r' AND a.attnum > 0
-  AND NOT a.attisdropped
-  AND c.relname = 't2'
-ORDER BY 1,2;"#,
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::Join { kind: "LookupJoin", left: "pg_class", right: "pg_attribute" }, PlanFact::IndexScan { table: "pg_class", columns: &["relname", "relnamespace"], ranges: "[{[t2, t2], [NULL, ∞)}]" }, PlanFact::IndexScan { table: "pg_attribute", columns: &["attrelid", "attnum"], ranges: "" }]),
-                    skip: Some("system catalog relations lack the parameterized index paths that Postgres' planner gives its catalog indexes"),
                     ..A
                 },
             ],
@@ -5574,22 +5518,6 @@ order by 1,2"#,
                         ],
                         tag: "SELECT 3",
                     },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: r#"explain select relname, nspname FROM pg_catalog.pg_class c 
-join pg_catalog.pg_namespace n on c.relnamespace = n.oid
-where c.relname = 't' and c.relkind = 'r'
-order by 1,2"#,
-                    expected: Expected::Plan(&[PlanFact::Join { kind: "MergeJoin", left: "pg_class", right: "pg_namespace" }, PlanFact::IndexScan { table: "pg_namespace", columns: &["oid"], ranges: "" }]),
-                    skip: Some("system catalog relations lack the parameterized index paths that Postgres' planner gives its catalog indexes"),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: r#"explain select relname, relnamespace FROM pg_catalog.pg_class c 
-where c.relname = 't' and c.relkind = 'r'
-order by 1,2"#,
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::IndexScan { table: "pg_class", columns: &["relname", "relnamespace"], ranges: "[{[t, t], [NULL, ∞)}]" }]),
                     ..A
                 },
             ],
@@ -6036,11 +5964,6 @@ fn test_pg_constraint_indexes() {
                     ..A
                 },
                 ScriptTestAssertion {
-                    query: "explain SELECT oid, conname FROM pg_catalog.pg_constraint WHERE oid = 2068729390 order by 1",
-                    expected: Expected::Plan(&[PlanFact::NoSort, PlanFact::IndexScan { table: "pg_constraint", columns: &["oid"], ranges: "[{[2068729390, 2068729390]}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
                     query: "SELECT oid, conname FROM pg_catalog.pg_constraint WHERE conrelid = 2694106299 ORDER BY conname;",
                     expected: Expected::Rows {
                         columns: &[Column("oid", OID), Column("conname", NAME)],
@@ -6127,11 +6050,6 @@ fn test_pg_constraint_indexes() {
                     ..A
                 },
                 ScriptTestAssertion {
-                    query: "explain SELECT conname, connamespace FROM pg_catalog.pg_constraint WHERE conname = 'test_table1_pkey' AND connamespace = 2200 order by 1",
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::IndexScan { table: "pg_constraint", columns: &["conname", "connamespace"], ranges: "[{[test_table1_pkey, test_table1_pkey], [2200, 2200]}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
                     query: "SELECT conname FROM pg_catalog.pg_constraint WHERE conname IN ('test_table1_pkey', 'test_table2_pkey', 'name_check') AND connamespace = 2200 ORDER BY conname;",
                     expected: Expected::Rows {
                         columns: &[Column("conname", NAME)],
@@ -6162,11 +6080,6 @@ fn test_pg_constraint_indexes() {
                         rows: &[],
                         tag: "SELECT 0",
                     },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "explain SELECT conname FROM pg_catalog.pg_constraint WHERE conrelid = 3645786842 AND contypid = 0 ORDER BY conname;",
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::IndexScan { table: "pg_constraint", columns: &["conrelid", "contypid", "conname"], ranges: "[{[3645786842, 3645786842], [0, 0], [NULL, ∞)}]" }]),
                     ..A
                 },
                 ScriptTestAssertion {
@@ -6234,11 +6147,6 @@ fn test_pg_constraint_indexes() {
                     ..A
                 },
                 ScriptTestAssertion {
-                    query: "explain SELECT conname FROM pg_catalog.pg_constraint WHERE contypid = 1309307140 ORDER BY conname;",
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::IndexScan { table: "pg_constraint", columns: &["contypid"], ranges: "[{[1309307140, 1309307140]}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
                     query: "SELECT conname FROM pg_catalog.pg_constraint WHERE contypid IN (SELECT oid FROM pg_catalog.pg_type WHERE typname LIKE 'test_domain%') ORDER BY conname;",
                     expected: Expected::Rows {
                         columns: &[Column("conname", NAME)],
@@ -6287,11 +6195,6 @@ fn test_pg_constraint_indexes() {
                     ..A
                 },
                 ScriptTestAssertion {
-                    query: "explain SELECT conname FROM pg_catalog.pg_constraint WHERE conrelid >= (SELECT MIN(oid) FROM pg_catalog.pg_class WHERE relname LIKE 'test_%') AND conrelid <= (SELECT MAX(oid) FROM pg_catalog.pg_class WHERE relname LIKE 'test_%') AND contypid = 0 ORDER BY conname;",
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::FullScan { table: "pg_class" }, PlanFact::IndexScan { table: "pg_constraint", columns: &["contypid"], ranges: "[{[0, 0]}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
                     query: "SELECT conname FROM pg_catalog.pg_constraint WHERE conrelid = (SELECT oid FROM pg_catalog.pg_class WHERE relname = 'test_table1') ORDER BY conname;",
                     expected: Expected::Rows {
                         columns: &[Column("conname", NAME)],
@@ -6315,11 +6218,6 @@ fn test_pg_constraint_indexes() {
                     ..A
                 },
                 ScriptTestAssertion {
-                    query: "explain SELECT conname FROM pg_catalog.pg_constraint WHERE conrelid = 3645786842 ORDER BY conname;",
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::IndexScan { table: "pg_constraint", columns: &["conrelid", "contypid", "conname"], ranges: "[{[3645786842, 3645786842], [NULL, ∞), [NULL, ∞)}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
                     query: "SELECT conname FROM pg_catalog.pg_constraint WHERE (conname LIKE '%_pkey' OR conname LIKE '%_key') AND connamespace = 2200 ORDER BY conname;",
                     expected: Expected::Rows {
                         columns: &[Column("conname", NAME)],
@@ -6333,16 +6231,6 @@ fn test_pg_constraint_indexes() {
                         ],
                         tag: "SELECT 6",
                     },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT conname FROM pg_catalog.pg_constraint WHERE conname = 'test_table1_pkey' AND connamespace = 2200;",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "pg_constraint", columns: &["conname", "connamespace"], ranges: "[{[test_table1_pkey, test_table1_pkey], [2200, 2200]}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT conname FROM pg_catalog.pg_constraint WHERE conrelid = 3645786842 AND contypid > 0 order by 1;",
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::IndexScan { table: "pg_constraint", columns: &["conrelid", "contypid", "conname"], ranges: "[{[3645786842, 3645786842], (0, ∞), [NULL, ∞)}]" }]),
                     ..A
                 },
             ],
@@ -20488,25 +20376,6 @@ WHERE i.indrelid IN (1496157033, 1496157034)"#,
                     },
                     ..A
                 },
-                ScriptTestAssertion {
-                    query: r#"EXPLAIN SELECT i.indrelid FROM pg_catalog.pg_index i 
-WHERE i.indexrelid = (SELECT c.oid FROM pg_catalog.pg_class c WHERE c.relname = 't1_pkey')
-ORDER BY 1;"#,
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::IndexScan { table: "pg_class", columns: &["relname", "relnamespace"], ranges: "[{[t1_pkey, t1_pkey], [NULL, ∞)}]" }, PlanFact::FullScan { table: "pg_index" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: r#"EXPLAIN SELECT COUNT(*) FROM pg_catalog.pg_index i 
-WHERE i.indrelid = 1496157034 ORDER BY 1"#,
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::IndexScan { table: "pg_index", columns: &["indrelid"], ranges: "[{[1496157034, 1496157034]}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: r#"EXPLAIN SELECT COUNT(*) FROM pg_catalog.pg_index i 
-WHERE i.indrelid IN (1496157033, 1496157034) ORDER BY 1"#,
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::IndexScan { table: "pg_index", columns: &["indrelid"], ranges: "[{[1496157033, 1496157033]}, {[1496157034, 1496157034]}]" }]),
-                    ..A
-                },
             ],
             ..S
         },
@@ -21585,11 +21454,6 @@ fn test_pg_namespace_index_lookups() {
                     ..A
                 },
                 ScriptTestAssertion {
-                    query: "Explain SELECT nspname FROM pg_namespace WHERE oid = 2200 order by 1",
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::IndexScan { table: "pg_namespace", columns: &["oid"], ranges: "[{[2200, 2200]}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
                     query: r#"SELECT oid, nspname FROM "pg_catalog"."pg_namespace" WHERE oid >= 11 AND oid < 2200 ORDER BY oid;"#,
                     expected: Expected::Rows {
                         columns: &[Column("oid", OID), Column("nspname", NAME)],
@@ -21611,11 +21475,6 @@ fn test_pg_namespace_index_lookups() {
                         ],
                         tag: "SELECT 2",
                     },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: r#"explain SELECT oid, nspname FROM "pg_catalog"."pg_namespace" WHERE oid > 11 AND oid <= 2200 ORDER BY oid;"#,
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::IndexScan { table: "pg_namespace", columns: &["oid"], ranges: "[{(11, 2200]}]" }]),
                     ..A
                 },
                 ScriptTestAssertion {
@@ -21708,11 +21567,6 @@ fn test_pg_namespace_index_lookups() {
                         ],
                         tag: "SELECT 1",
                     },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: r#"explain SELECT oid FROM "pg_catalog"."pg_namespace" WHERE nspname = 'pg_catalog' order by 1;"#,
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::IndexScan { table: "pg_namespace", columns: &["nspname"], ranges: "[{[pg_catalog, pg_catalog]}]" }]),
                     ..A
                 },
                 ScriptTestAssertion {
@@ -43968,21 +43822,6 @@ fn test_pg_type_indexes() {
                     },
                     ..A
                 },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT typname FROM pg_catalog.pg_type WHERE oid = 23 ORDER BY 1;",
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::IndexScan { table: "pg_type", columns: &["oid"], ranges: "[{[23, 23]}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT typname FROM pg_catalog.pg_type WHERE oid > 22 AND oid < 25 ORDER BY 1;",
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::IndexScan { table: "pg_type", columns: &["oid"], ranges: "[{(22, 25)}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT typname FROM pg_catalog.pg_type WHERE oid IN (23, 25) ORDER BY typname;",
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::IndexScan { table: "pg_type", columns: &["oid"], ranges: "[{[23, 23]}, {[25, 25]}]" }]),
-                    ..A
-                },
             ],
             ..S
         },
@@ -44050,16 +43889,6 @@ fn test_pg_type_indexes() {
                     },
                     ..A
                 },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT oid FROM pg_catalog.pg_type WHERE typname = 'int4' AND typnamespace = 11 ORDER BY 1;",
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::IndexScan { table: "pg_type", columns: &["typname", "typnamespace"], ranges: "[{[int4, int4], [11, 11]}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT typname FROM pg_catalog.pg_type WHERE typname > 'int2' AND typname < 'int8' AND typnamespace = 11 ORDER BY 1;",
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::IndexScan { table: "pg_type", columns: &["typname", "typnamespace"], ranges: "[{(int2, int8), [11, 11]}]" }]),
-                    ..A
-                },
             ],
             ..S
         },
@@ -44080,16 +43909,6 @@ fn test_pg_type_indexes() {
                         ],
                         tag: "SELECT 1",
                     },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: r#"EXPLAIN SELECT t.typname, n.nspname
-								FROM pg_catalog.pg_type t
-								JOIN pg_catalog.pg_namespace n ON t.typnamespace = n.oid
-					   			WHERE t.typname = 'int4'
-								ORDER BY 1;"#,
-                    expected: Expected::Plan(&[PlanFact::NoSort, PlanFact::Join { kind: "LookupJoin", left: "pg_type", right: "pg_namespace" }, PlanFact::IndexScan { table: "pg_type", columns: &["typname", "typnamespace"], ranges: "[{[int4, int4], [NULL, ∞)}]" }, PlanFact::IndexScan { table: "pg_namespace", columns: &["oid"], ranges: "" }]),
-                    skip: Some("system catalog relations lack the parameterized index paths that Postgres' planner gives its catalog indexes"),
                     ..A
                 },
             ],

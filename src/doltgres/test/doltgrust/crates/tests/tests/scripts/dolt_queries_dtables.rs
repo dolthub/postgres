@@ -13,6 +13,9 @@
 // limitations under the License.
 
 //! Dolt's go/libraries/doltcore/sqle/enginetest/dolt_queries_dtables.go, ported at Dolt 614771d742.
+//!
+//! The fork's replacement, without the scripts of MySQL's own features, which Postgres doesn't have, for
+//! Doltgrust's crates/tests/tests/scripts/dolt_queries_dtables.rs at 1cc06b328cd9.
 
 use harness::oid::*;
 use harness::script::Cell::{Any, Null, Text as T};
@@ -1220,54 +1223,6 @@ fn test_history_system_table_script_tests() {
                     ..A
                 },
             ],
-            ..S
-        },
-        ScriptTest {
-            name: "dolt_history_dolt_schemas committer column when unset reflects --author",
-            intent: "dolt_history_dolt_schemas shows --author as the committer.",
-            set_up_script: &[
-                "CREATE VIEW v1 AS SELECT 1;",
-                "SELECT dolt_commit('-Am', 'create view', '--author', 'Test Author <test@example.com>');",
-            ],
-            assertions: &[
-                ScriptTestAssertion {
-                    query: "SELECT dolt_committer FROM dolt_history_dolt_schemas WHERE name = 'v1';",
-                    expected: Expected::Rows {
-                        columns: &[Column("?column?", TEXT)],
-                        rows: &[
-                            &[T("Test Author <test@example.com>")],
-                        ],
-                        tag: "SELECT 1",
-                    },
-                    dolt: Some(Dolt::Differs("Dolt's own columns of its per-table system tables and dolt_diff() carry the dolt_ prefix, by the owner's decision 2026-10-26 (Appendix C)")),
-                    ..A
-                },
-            ],
-            skip: Some("MySQL-only: Dolt runs this script only for its MySQL dialect"),
-            ..S
-        },
-        ScriptTest {
-            name: "dolt_history_dolt_procedures committer column when unset reflects --author",
-            intent: "dolt_history_dolt_procedures shows --author as the committer.",
-            set_up_script: &[
-                "CREATE PROCEDURE p1() SELECT 1;",
-                "SELECT dolt_commit('-Am', 'create procedure', '--author', 'Test Author <test@example.com>');",
-            ],
-            assertions: &[
-                ScriptTestAssertion {
-                    query: "SELECT dolt_committer FROM dolt_history_dolt_procedures WHERE name = 'p1';",
-                    expected: Expected::Rows {
-                        columns: &[Column("?column?", TEXT)],
-                        rows: &[
-                            &[T("Test Author <test@example.com>")],
-                        ],
-                        tag: "SELECT 1",
-                    },
-                    dolt: Some(Dolt::Differs("Dolt's own columns of its per-table system tables and dolt_diff() carry the dolt_ prefix, by the owner's decision 2026-10-26 (Appendix C)")),
-                    ..A
-                },
-            ],
-            skip: Some("MySQL-only: Dolt runs this script only for its MySQL dialect"),
             ..S
         },
         ScriptTest {

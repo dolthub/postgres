@@ -137,9 +137,11 @@ extern bool txn_memtable_branch_every_nodes_taken(HostIoIo *io,
 extern bool txn_memtable_branch_identity_finish(HostIoTakesShort io, TxnMemtableTablePreparedBranchDeltas *prepared,
 												size_t key, const TxnMemtableVersionChange *change, bool has_roomed,
 												TxnStatusRoomed roomed, TxnMemtableVersionHandle *result,
-												HostError *error);
+												HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_branch_identity_versions(HostIoIo *io, const HostDeltaHold *hold, HostSharedRecord deltas,
-												  const uint8 *key, size_t key_len, StdVec *result, HostError *error);
+												  const uint8 *key, size_t key_len, StdVec *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_branch_first_piece(const uint8 *key, size_t key_len, uint8 *result);
 extern uint32 txn_memtable_branch_own(HostSharedRecord record);
 extern bool txn_memtable_branch_rehomed(HostIoIo *io, uint32 repository, uint32 from, uint32 to,
@@ -154,7 +156,8 @@ extern bool txn_memtable_branch_prepare(HostIoIo *io, HostSharedRecord deltas, c
 										HostError *error);
 extern bool txn_memtable_branch_finish(HostIoIo *io, TxnMemtableTablePreparedBranchDeltas *prepared,
 									   TxnMemtableVersionWriter writer, StdVec *chunk, bool has_lsn, uint64 lsn,
-									   TxnMemtableVersionHandle *result, HostError *error);
+									   TxnMemtableVersionHandle *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_branch_holds(HostIoIo *io, HostSharedRecord deltas, const uint8 *key, size_t key_len,
 									  uint64 lsn, bool *result, HostError *error);
 extern bool txn_memtable_branch_dropped(HostIoIo *io, uint32 repository, HostError *error);

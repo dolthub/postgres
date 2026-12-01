@@ -13,6 +13,9 @@
 // limitations under the License.
 
 //! Dolt's go/libraries/doltcore/sqle/enginetest/dolt_queries_rebase.go, ported at Dolt 614771d742.
+//!
+//! The fork's replacement, without the scripts of MySQL's own features, which Postgres doesn't have, for
+//! Doltgrust's crates/tests/tests/scripts/dolt_queries_rebase.rs at 1cc06b328cd9.
 
 use harness::oid::*;
 use harness::script::Cell::{Any, Null, Text as T};
@@ -94,35 +97,6 @@ fn test_dolt_rebase_script_tests() {
                     ..A
                 },
             ],
-            ..S
-        },
-        ScriptTest {
-            name: "dolt_rebase errors: no database selected",
-            intent: "dolt_rebase refuses to run without a current database.",
-            set_up_script: &[
-                "CREATE database temp;",
-                "use temp;",
-                "DROP database temp;",
-            ],
-            assertions: &[
-                ScriptTestAssertion {
-                    query: "SELECT CURRENT_SCHEMA();",
-                    expected: Expected::Rows {
-                        columns: &[Column("current_schema", NAME)],
-                        rows: &[
-                            &[Null],
-                        ],
-                        tag: "SELECT 1",
-                    },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "SELECT * FROM dolt_rebase('-i', 'main');",
-                    expected: Expected::Error(Diagnostic { code: "22023", message: "no database selected", ..E }),
-                    ..A
-                },
-            ],
-            skip: Some("MySQL-only: a Postgres session always has a current database, so dolt_rebase never runs without one"),
             ..S
         },
         ScriptTest {

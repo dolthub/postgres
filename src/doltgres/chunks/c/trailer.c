@@ -2264,7 +2264,9 @@ test_chunks_trailer_tests_entries_with_many_stamps_store_maximal_runs(void)
 		static const uint8 *const literals[] = {flags, run_0, run_1, run_2, checksum};
 		static const size_t literal_lens[] = {sizeof(flags), sizeof(run_0), sizeof(run_1), sizeof(run_2),
 		sizeof(checksum)};
+#ifdef USE_ASSERT_CHECKING
 		static const uint32 literal_lines[] = {698, 699, 700, 701, 702};
+#endif
 		StdVec	   *v = (StdVec *) vecs;
 		ChunksTrailerStamps *stamps_v = (ChunksTrailerStamps *) &stamps;
 		StdVec	   *stored_v = (StdVec *) &stored;

@@ -450,17 +450,6 @@ std_global_panic_count_fetch_add(size_t n)
 #endif
 }
 
-/* std_global_panic_count_load is GLOBAL_PANIC_COUNT.load(Relaxed). */
-static size_t
-std_global_panic_count_load(void)
-{
-#ifndef FRONTEND
-	return (size_t) pg_atomic_read_u64(&std_global_panic_count);
-#else
-	return atomic_load_explicit(&std_global_panic_count, memory_order_relaxed);
-#endif
-}
-
 /*
  * std_panic_count_increase is panic_count::increase: the panic counted, the
  * thread's hook marked running when it will run, or why it must abort.
@@ -497,15 +486,6 @@ std_panic_count_decrease(void)
 #endif
 	std_panic_count -= 1;
 	std_local_in_panic_hook = false;
-}
-
-/* std_thread_panicking is thread::panicking: panic_count::count_is_zero's fast path, then the thread's count. */
-bool
-std_thread_panicking(void)
-{
-	if ((std_global_panic_count_load() & ~STD_ALWAYS_ABORT_FLAG) == 0)
-		return false;
-	return std_panic_count != 0;
 }
 
 /*

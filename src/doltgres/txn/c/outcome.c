@@ -87,7 +87,8 @@ static const StdHashMapType TXN_OUTCOME_ANSWERS = {
  * at a time: its mode, its point, its answer to each xid it asked while
  * recording, and
  * the writers it answered aborted and the committed writers whose killed
- * versions it answered aborted, each a Vec<u64>, ascending once decided.
+ * versions it answered aborted, each a Vec<u64>, ascending once decided,
+ * then the same of prunes' pruners (bugs row 545).
  */
 typedef struct TxnOutcomeScope
 {
@@ -103,6 +104,8 @@ typedef struct TxnOutcomeScope
 	StdHashMap	answers;
 	StdVec		aborted;
 	StdVec		killed;
+	StdHashMap	pruners;
+	StdVec		pruned;
 } TxnOutcomeScope;
 
 /* txn_outcome_scope is this process's fold's scope, shut while no fold runs. */
@@ -133,6 +136,7 @@ txn_outcome_held(const StdVec *xids, uint64 xid)
 /* txn_outcome_top returns a writer's top-level xid: its version's top when the version names one, else the xid itself. */
 static uint64
 txn_outcome_top(uint64 xid, TxnMemtableVersionVersion *version)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableVersionRecord record;
 	TxnMemtableVersionWriter writer;
@@ -172,7 +176,7 @@ txn_outcome_by_point(HostIoIo *io, uint64 top, HostStatus *result, HostError *er
  * committed writer is answered aborted and its writer logged.
  */
 static bool
-txn_outcome_recorded(HostIoIo *io, uint64 xid, TxnMemtableVersionVersion *version, bool killed,
+txn_outcome_recorded(HostIoIo *io, uint64 xid, TxnMemtableVersionHint hint, uint64 top, bool killed,
 					 HostStatus *result, HostError *error)
 {
 	TxnOutcomeScope *scope = &txn_outcome_scope;
@@ -186,8 +190,6 @@ txn_outcome_recorded(HostIoIo *io, uint64 xid, TxnMemtableVersionVersion *versio
 	else
 	{
 		HostXid		asked = {xid};
-		TxnMemtableVersionHint hint = version == NULL ? TXN_MEMTABLE_VERSION_HINT_UNKNOWN :
-			txn_memtable_version_Version_hint(version);
 
 		if (hint == TXN_MEMTABLE_VERSION_HINT_COMMITTED)
 			status = HOST_STATUS_COMMITTED;
@@ -195,7 +197,7 @@ txn_outcome_recorded(HostIoIo *io, uint64 xid, TxnMemtableVersionVersion *versio
 			status = HOST_STATUS_ABORTED;
 		else if (!host_status(HOST_IO_IO_IO_DOORS(io), asked, &status, error))
 			return false;
-		if (status == HOST_STATUS_COMMITTED && !txn_outcome_by_point(io, txn_outcome_top(xid, version), &status, error))
+		if (status == HOST_STATUS_COMMITTED && !txn_outcome_by_point(io, top, &status, error))
 			return false;
 		if (status == HOST_STATUS_ABORTED)
 			std_vec_push_Checked(&scope->aborted, &xid, sizeof(uint64), _Alignof(uint64));
@@ -226,7 +228,7 @@ txn_outcome_recorded(HostIoIo *io, uint64 xid, TxnMemtableVersionVersion *versio
  * fold leaves alike.
  */
 static bool
-txn_outcome_settle(HostIoIo *io, uint64 xid, TxnMemtableVersionVersion *version, bool killed, HostStatus *result,
+txn_outcome_settle(HostIoIo *io, uint64 xid, TxnMemtableVersionHint hint, uint64 top, bool killed, HostStatus *result,
 				   HostError *error)
 {
 	const TxnOutcomeScope *scope = &txn_outcome_scope;
@@ -237,14 +239,14 @@ txn_outcome_settle(HostIoIo *io, uint64 xid, TxnMemtableVersionVersion *version,
 		*result = HOST_STATUS_ABORTED;
 	else if (killed)
 		*result = txn_outcome_held(&scope->killed, xid) ? HOST_STATUS_ABORTED : HOST_STATUS_IN_PROGRESS;
-	else if (version != NULL && txn_memtable_version_Version_hint(version) == TXN_MEMTABLE_VERSION_HINT_COMMITTED)
-		return txn_outcome_by_point(io, txn_outcome_top(xid, version), result, error);
+	else if (hint == TXN_MEMTABLE_VERSION_HINT_COMMITTED)
+		return txn_outcome_by_point(io, top, result, error);
 	else
 	{
 		if (!host_status(HOST_IO_IO_IO_DOORS(io), asked, &status, error))
 			return false;
 		if (status == HOST_STATUS_COMMITTED)
-			return txn_outcome_by_point(io, txn_outcome_top(xid, version), result, error);
+			return txn_outcome_by_point(io, top, result, error);
 		*result = HOST_STATUS_IN_PROGRESS;
 	}
 	return true;
@@ -252,12 +254,12 @@ txn_outcome_settle(HostIoIo *io, uint64 xid, TxnMemtableVersionVersion *version,
 
 /* txn_outcome_scoped answers a writer in the running fold's scope: recorded while it records, settled once decided. */
 static bool
-txn_outcome_scoped(HostIoIo *io, uint64 xid, TxnMemtableVersionVersion *version, bool killed, HostStatus *result,
-				   HostError *error)
+txn_outcome_scoped(HostIoIo *io, uint64 xid, TxnMemtableVersionHint hint, uint64 top, bool killed,
+				   HostStatus *result, HostError *error)
 {
 	if (txn_outcome_scope.mode == TXN_OUTCOME_MODE_RECORDING)
-		return txn_outcome_recorded(io, xid, version, killed, result, error);
-	return txn_outcome_settle(io, xid, version, killed, result, error);
+		return txn_outcome_recorded(io, xid, hint, top, killed, result, error);
+	return txn_outcome_settle(io, xid, hint, top, killed, result, error);
 }
 
 /*
@@ -276,15 +278,17 @@ txn_outcome_recording(uint64 point, bool rolled_back)
 	std_HashMap_Default_default(&scope->answers, &TXN_OUTCOME_ANSWERS);
 	std_vec_new(&scope->aborted, sizeof(uint64), _Alignof(uint64));
 	std_vec_new(&scope->killed, sizeof(uint64), _Alignof(uint64));
+	std_HashMap_Default_default(&scope->pruners, &TXN_OUTCOME_ANSWERS);
+	std_vec_new(&scope->pruned, sizeof(uint64), _Alignof(uint64));
 }
 
 /*
  * txn_outcome_decided opens a decided fold's scope at a recorded point, with
- * the writers its record logged aborted, or none; each list is cloned, since
- * the scope may outlive what holds the record.
+ * the writers and pruners its record logged, or none; each list is cloned,
+ * since the scope may outlive what holds the record.
  */
 void
-txn_outcome_decided(uint64 point, const StdVec *aborted, const StdVec *killed)
+txn_outcome_decided(uint64 point, const StdVec *aborted, const StdVec *killed, const StdVec *pruned)
 {
 	TxnOutcomeScope *scope = &txn_outcome_scope;
 
@@ -293,6 +297,11 @@ txn_outcome_decided(uint64 point, const StdVec *aborted, const StdVec *killed)
 	std_HashMap_Default_default(&scope->answers, &TXN_OUTCOME_ANSWERS);
 	std_vec_new(&scope->aborted, sizeof(uint64), _Alignof(uint64));
 	std_vec_new(&scope->killed, sizeof(uint64), _Alignof(uint64));
+	std_HashMap_Default_default(&scope->pruners, &TXN_OUTCOME_ANSWERS);
+	std_vec_new(&scope->pruned, sizeof(uint64), _Alignof(uint64));
+	if (pruned != NULL)
+		std_vec_extend_from_slice_Checked(&scope->pruned, pruned->ptr, pruned->len, sizeof(uint64),
+										  _Alignof(uint64));
 	if (aborted != NULL)
 		std_vec_extend_from_slice_Checked(&scope->aborted, aborted->ptr, aborted->len, sizeof(uint64),
 										  _Alignof(uint64));
@@ -301,11 +310,15 @@ txn_outcome_decided(uint64 point, const StdVec *aborted, const StdVec *killed)
 										  _Alignof(uint64));
 }
 
-/* txn_outcome_aborting reports whether the running fold logged a writer aborted, so its install drops one. */
+/*
+ * txn_outcome_aborting reports whether the running fold logged a writer
+ * aborted, so its install drops one, or a pruner ended, so it applies a
+ * marker.
+ */
 bool
 txn_outcome_aborting(void)
 {
-	return txn_outcome_scope.aborted.len + txn_outcome_scope.killed.len > 0;
+	return txn_outcome_scope.aborted.len + txn_outcome_scope.killed.len + txn_outcome_scope.pruned.len > 0;
 }
 
 /* txn_outcome_order is u64's Ord, for qsort. */
@@ -320,20 +333,22 @@ txn_outcome_order(const void *a, const void *b)
 
 /*
  * txn_outcome_settled decides a recording fold as its record is logged: its
- * lists, sorted, are lent through aborted and killed for the record while
- * the scope stays open, and from then on it answers as every server decides
- * the record's point.
+ * lists, sorted, are lent through aborted, killed, and pruned for the record
+ * while the scope stays open, and from then on it answers as every server
+ * decides the record's point.
  */
 void
-txn_outcome_settled(StdVec *aborted, StdVec *killed)
+txn_outcome_settled(StdVec *aborted, StdVec *killed, StdVec *pruned)
 {
 	TxnOutcomeScope *scope = &txn_outcome_scope;
 
 	qsort(scope->aborted.ptr, scope->aborted.len, sizeof(uint64), txn_outcome_order);
 	qsort(scope->killed.ptr, scope->killed.len, sizeof(uint64), txn_outcome_order);
+	qsort(scope->pruned.ptr, scope->pruned.len, sizeof(uint64), txn_outcome_order);
 	scope->mode = TXN_OUTCOME_MODE_DECIDED;
 	*aborted = scope->aborted;
 	*killed = scope->killed;
+	*pruned = scope->pruned;
 }
 
 /* txn_outcome_shut closes the running fold's scope, if any, freeing what it holds. */
@@ -347,6 +362,8 @@ txn_outcome_shut(void)
 	std_HashMap_drop(&scope->answers, &TXN_OUTCOME_ANSWERS);
 	std_vec_free_Checked(&scope->aborted, sizeof(uint64), _Alignof(uint64));
 	std_vec_free_Checked(&scope->killed, sizeof(uint64), _Alignof(uint64));
+	std_HashMap_drop(&scope->pruners, &TXN_OUTCOME_ANSWERS);
+	std_vec_free_Checked(&scope->pruned, sizeof(uint64), _Alignof(uint64));
 	scope->mode = TXN_OUTCOME_MODE_SHUT;
 }
 
@@ -367,9 +384,60 @@ txn_outcome_stamped(HostIoIo *io, uint64 xid, HostStatus *result, HostError *err
 	else if (xid < TXN_STATUS_FIRST_NORMAL)
 		*result = HOST_STATUS_COMMITTED;
 	else if (txn_outcome_scope.mode != TXN_OUTCOME_MODE_SHUT)
-		return txn_outcome_scoped(io, xid, NULL, false, result, error);
+		return txn_outcome_scoped(io, xid, TXN_MEMTABLE_VERSION_HINT_UNKNOWN, xid, false, result, error);
 	else
 		return host_status(HOST_IO_IO_IO_DOORS(io), asked, result, error);
+	return true;
+}
+
+/*
+ * txn_outcome_pruned answers whether a prune's pruner, a top-level xid, has
+ * ended, so its marker applies (bugs row 545): with no fold running, once
+ * seam 1 says it no longer runs; a recording fold, once per pruner, when it
+ * aborted, as a writer's abort drops its versions, or committed with its
+ * commit record ending at or before the point or its status entry gone, and
+ * logs it; a decided fold, when its record logged it. A marker counts at no
+ * status entry, so each server drops a finished pruner's entry when its own
+ * table grows, and only the log answers every server alike.
+ */
+bool
+txn_outcome_pruned(HostIoIo *io, uint64 pruner, bool *result, HostError *error)
+{
+	TxnOutcomeScope *scope = &txn_outcome_scope;
+	txn_outcome_Answer_t answer = {.f0 = pruner};
+	HostXid		asked = {pruner};
+	HostStatus	status;
+	TxnStatusCommit commit;
+	const uint8 *known;
+	uint8		old;
+
+	if (scope->mode == TXN_OUTCOME_MODE_DECIDED)
+	{
+		*result = txn_outcome_held(&scope->pruned, pruner);
+		return true;
+	}
+	if (scope->mode == TXN_OUTCOME_MODE_RECORDING &&
+		(known = std_HashMap_get(&scope->pruners, &TXN_OUTCOME_ANSWERS, &pruner)) != NULL)
+	{
+		*result = *(known + offsetof(txn_outcome_Answer_t, f1)) != 0;
+		return true;
+	}
+	if (!host_status(HOST_IO_IO_IO_DOORS(io), asked, &status, error))
+		return false;
+	*result = status != HOST_STATUS_IN_PROGRESS;
+	if (scope->mode == TXN_OUTCOME_MODE_SHUT)
+		return true;
+	if (status == HOST_STATUS_COMMITTED)
+	{
+		if (!txn_status_committed(io, asked, &commit, error))
+			return false;
+		*result = commit.tag == TXN_STATUS_COMMIT_MISSING ||
+			(commit.tag == TXN_STATUS_COMMIT_AT && commit.u.at <= scope->point);
+	}
+	if (*result)
+		std_vec_push_Checked(&scope->pruned, &pruner, sizeof(uint64), _Alignof(uint64));
+	answer.f1 = (uint8) *result;
+	(void) std_HashMap_insert(&scope->pruners, &TXN_OUTCOME_ANSWERS, &answer.f0, &answer.f1, &old);
 	return true;
 }
 
@@ -424,12 +492,13 @@ txn_outcome_outcome(HostIoIo *io, TxnMemtableVersionVersion *version, HostStatus
 			(version->record.tag == TXN_MEMTABLE_VERSION_BODY_SPILLED ||
 			 (txn_outcome_scope.mode == TXN_OUTCOME_MODE_RECORDING && !txn_outcome_scope.rolled_back)))
 		{
-			if (!txn_outcome_scoped(io, named.top, NULL, false, result, error))
+			if (!txn_outcome_scoped(io, named.top, TXN_MEMTABLE_VERSION_HINT_UNKNOWN, named.top, false, result, error))
 				return false;
 			if (*result == HOST_STATUS_IN_PROGRESS)
 				return true;
 		}
-		return txn_outcome_scoped(io, writer, version, txn_memtable_version_Version_killed(version), result,
+		return txn_outcome_scoped(io, writer, txn_memtable_version_Version_hint(version), txn_outcome_top(writer, version),
+								  txn_memtable_version_Version_killed(version), result,
 								  error);
 	}
 	if (txn_memtable_version_Version_killed(version))
@@ -482,6 +551,7 @@ txn_outcome_tests_written(HostIoIo *io, HostSharedRecord state, const char *key,
 /* txn_outcome_tests_outcome returns a version's outcome. */
 static HostStatus
 txn_outcome_tests_outcome(HostIoIo *io, TxnMemtableVersionVersion *version)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostStatus	status;
 	HostError	error;
@@ -516,8 +586,10 @@ test_txn_outcome_tests_a_writers_outcome_answers_frozen_with_no_door_and_caches_
 
 	txn_outcome_tests_written(io, record, "f", 2);
 	txn_outcome_tests_written(io, record, "r", running.f0);
-	if (!host_delta_hold(io, &hold, &error) ||
-		!txn_memtable_table_versions(io, &hold, record, (const uint8 *) "f", 1, &frozen, &error) ||
+	if (!host_delta_hold(io, &hold, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	if (!txn_memtable_table_versions(io, &hold, record, (const uint8 *) "f", 1, &frozen, &error) ||
 		!txn_memtable_table_versions(io, &hold, record, (const uint8 *) "r", 1, &ran, &error))
 		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);

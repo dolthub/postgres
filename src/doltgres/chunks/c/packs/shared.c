@@ -584,9 +584,9 @@ static const size_t CHUNKS_PACKS_SHARED_PACK_STATE_BLOBS[] = {CHUNKS_PACKS_SHARE
 
 /* CHUNKS_PACKS_SHARED_PACK_STATE_POOL_OPS is PackState's Pool: a repository's pack record. */
 const HostSharedPoolOps CHUNKS_PACKS_SHARED_PACK_STATE_POOL_OPS = {
-	.shape = {.id = UINT64CONST(0x6368756e6b730001), .locks = 4, .flags = 2, .atomics = 7,
+	.shape = {.id = UINT64CONST(0x6368756e6b730001), .locks = 4, .flags = 2, .atomics = 8,
 	.blobs = CHUNKS_PACKS_SHARED_PACK_STATE_BLOBS, .blobs_len = lengthof(CHUNKS_PACKS_SHARED_PACK_STATE_BLOBS)},
-	.name = {"pack", 4},
+	.hint = {"You might need to increase \"max_connections\".", 45},
 	.count = chunks_packs_shared_PackState_count,
 	.reclaim = chunks_packs_shared_PackState_reclaim,
 };
@@ -598,6 +598,7 @@ const HostSharedPoolOps CHUNKS_PACKS_SHARED_PACK_STATE_POOL_OPS = {
 typedef struct chunks_packs_shared_even_manifests_frame_0_t
 {
 	HostIoIo   *io;
+	StdVec	   *uneven;
 	ChunksErrorError *error;
 	bool		ok;
 	StdVec		named;
@@ -687,6 +688,7 @@ chunks_packs_shared_even_manifests_body_0(void *frame_)
 					 repository);
 			if (!host_warn(HOST_IO_IO_IO_DOORS(frame->io), &raised, context, &host))
 				goto failed;
+			std_vec_push_Checked(frame->uneven, &repository, sizeof(uint64), _Alignof(uint64));
 		}
 	}
 	frame->ok = true;
@@ -703,12 +705,12 @@ failed:
  * for each repository whose pack record says its generations may differ,
  * reporting at WARNING, by its database, one whose manifest it can't write,
  * and leaving it marked, so one repository's damage never stops the
- * checkpoint.
+ * checkpoint, and adding its database to uneven (bugs row 549).
  */
 bool
-chunks_packs_shared_even_manifests(HostIoIo *io, ChunksErrorError *error)
+chunks_packs_shared_even_manifests(HostIoIo *io, StdVec *uneven, ChunksErrorError *error)
 {
-	chunks_packs_shared_even_manifests_frame_0_t frame = {.io = io, .error = error};
+	chunks_packs_shared_even_manifests_frame_0_t frame = {.io = io, .uneven = uneven, .error = error};
 
 	std_landing(&frame, chunks_packs_shared_even_manifests_body_0, chunks_packs_shared_even_manifests_pad_0);
 	return frame.ok;

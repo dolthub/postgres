@@ -1,0 +1,5 @@
+error[E0614]: type `Published` cannot be dereferenced
+  --> tests/ui/published_deref.rs:19:5
+   |
+19 |     *published
+   |     ^^^^^^^^^^ can't be dereferenced

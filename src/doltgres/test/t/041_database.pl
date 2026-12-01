@@ -243,8 +243,9 @@ sub crash
 
 crash('doltgres-store-move-copied', 'crashed');
 ok( -f "$versioned/$moving/table"
-	  && -d "$version{crashed}/pg_versioned/$moving.moving",
-	'a crash after the copy leaves the old directory and the copy');
+	  && !-e "$version{crashed}/pg_versioned/$moving.moving",
+	'a crash after the copy leaves the old directory, and the start removes the copy (bugs row 560)'
+);
 is($node->safe_psql('moving', 'SELECT doltgres_test_session(false)'),
 	'5', 'after a crash before the commit the old directory serves');
 $node->safe_psql('postgres', 'ALTER DATABASE moving SET TABLESPACE next');

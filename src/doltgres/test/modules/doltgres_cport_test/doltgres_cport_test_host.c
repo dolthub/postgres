@@ -159,6 +159,8 @@ static const CportTest CPORT_TESTS[] = {
 	test_host_delta_directory_tests_a_packing_skips_a_live_slot_with_no_body},
 	{"cport::host::delta::directory::tests::a_packing_leaves_a_block_a_take_holds_unemptied",
 	test_host_delta_directory_tests_a_packing_leaves_a_block_a_take_holds_unemptied},
+	{"cport::std::sync::tests::a_guard_poisons_its_lock_only_when_dropped_by_a_panic_it_was_taken_before",
+	test_std_sync_tests_a_guard_poisons_its_lock_only_when_dropped_by_a_panic_it_was_taken_before},
 };
 
 

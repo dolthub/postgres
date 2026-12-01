@@ -40,14 +40,18 @@ PG_MODULE_MAGIC;
 
 /* CPORT_TESTS are the doltgres crate's tests, in the order the Rust harness runs them, sorted by name. */
 static const CportTest CPORT_TESTS[] = {
+#if defined(USE_INJECTION_POINTS) || defined(DOLTGRES_PG_OUTSIDE_POSTGRES)
 	{"cport::doltgres::layouts::tests::a_failed_allocation_in_a_kept_transform_keeps_the_earlier_ones",
 	test_doltgres_layouts_tests_a_failed_allocation_in_a_kept_transform_keeps_the_earlier_ones},
+#endif
 	{"cport::doltgres::scan::tests::a_scan_with_no_sample_or_range_leaves_its_answers_as_they_were",
 	test_doltgres_scan_tests_a_scan_with_no_sample_or_range_leaves_its_answers_as_they_were},
+#if defined(USE_INJECTION_POINTS) || defined(DOLTGRES_PG_OUTSIDE_POSTGRES)
 	{"cport::doltgres::settle::tests::a_failed_allocation_in_a_close_keeps_the_outer_level",
 	test_doltgres_settle_tests_a_failed_allocation_in_a_close_keeps_the_outer_level},
 	{"cport::doltgres::settle::tests::a_failed_allocation_in_a_copy_of_old_key_columns_keeps_them",
 	test_doltgres_settle_tests_a_failed_allocation_in_a_copy_of_old_key_columns_keeps_them},
+#endif
 	{"deletes::tests::a_bottom_up_deletion_visits_heaps_blocks_in_heaps_order",
 	test_doltgres_deletes_tests_a_bottom_up_deletion_visits_heaps_blocks_in_heaps_order},
 	{"deletes::tests::a_simple_deletion_marks_the_rows_no_snapshot_keeps",

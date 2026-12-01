@@ -30,6 +30,7 @@
 #include "doltgres/pghost/lib.h"
 #include "doltgres/pghost/shared.h"
 #include "doltgres/shmem/delta.h"
+#include "doltgres/shmem/keys.h"
 #include "doltgres/shmem/records.h"
 #include "doltgres/std/atomic.h"
 #include "doltgres/std/num.h"
@@ -152,58 +153,6 @@ pghost_delta_name(HostDeltaDirectoryPoint point)
 	pg_unreachable();
 }
 
-/* pghost_delta_aged_kinds_iter is aged_kinds' iterator: the region's kinds from a number, filtered to the aged ones. */
-typedef struct pghost_delta_aged_kinds_iter
-{
-	size_t		start;
-	size_t		end;
-} pghost_delta_aged_kinds_iter;
-
-/* pghost_delta_aged_kinds returns the region's aged kinds, in the table's order. */
-static pghost_delta_aged_kinds_iter
-pghost_delta_aged_kinds(void)
-{
-	return (pghost_delta_aged_kinds_iter)
-	{
-		0, shmem_records_kinds()
-	};
-}
-
-/* pghost_delta_aged_kinds_iter_next is the iterator's next: the next kind whose records are aged, false past the last. */
-static bool
-pghost_delta_aged_kinds_iter_next(pghost_delta_aged_kinds_iter *self, size_t *result)
-{
-	while (self->start < self->end)
-	{
-		size_t		kind = self->start;
-		std_TupleU32U32_t aged;
-
-		self->start = std_forward_unchecked_usize_Checked(self->start, 1);
-		if (shmem_records_aged(kind, &aged))
-		{
-			*result = kind;
-			return true;
-		}
-	}
-	return false;
-}
-
-/* pghost_delta_kind_of returns the region's kind at a number among the aged kinds, which the region holds. */
-size_t
-pghost_delta_kind_of(uint32 aged)
-{
-	pghost_delta_aged_kinds_iter kinds = pghost_delta_aged_kinds();
-	size_t		kind;
-
-	for (size_t n = (size_t) aged;; n--)
-	{
-		if (!pghost_delta_aged_kinds_iter_next(&kinds, &kind))
-			STD_OPTION_EXPECT_FAILED(107, 37, "an aged kind's number is one of the region's aged kinds");
-		if (n == 0)
-			return kind;
-	}
-}
-
 /* pghost_delta_slot_of returns the directory's slot of a record at an index among an aged kind's records. */
 static uint32
 pghost_delta_slot_of(uint32 aged, uint32 index)
@@ -211,7 +160,7 @@ pghost_delta_slot_of(uint32 aged, uint32 index)
 	std_TupleU32U32_t first;
 	uint32		at = 0;
 
-	if (shmem_records_aged(pghost_delta_kind_of(aged), &first))
+	if (shmem_records_aged(shmem_records_aged_kind(aged), &first))
 		at = first.f0;
 	return STD_ADD(u32, at, index, 112, 5);
 }
@@ -638,14 +587,8 @@ pghost_delta_Pages_Directory_stop(void *self, HostDeltaDirectoryPoint point)
 static uint32
 pghost_delta_Pages_Directory_aged(void *self)
 {
-	pghost_delta_aged_kinds_iter kinds = pghost_delta_aged_kinds();
-	size_t		kind;
-	size_t		count = 0;
-
 	(void) self;
-	while (pghost_delta_aged_kinds_iter_next(&kinds, &kind))
-		count = std_add_usize(count, 1, STD_ACCUM_FILE, 206, 1);
-	return (uint32) count;
+	return shmem_records_aged_count();
 }
 
 /* pghost_delta_Pages_Directory_aged_kind returns the number among the aged kinds of a shape's kind. */
@@ -653,24 +596,9 @@ static bool
 pghost_delta_Pages_Directory_aged_kind(void *self, uint64 id, uint32 *result)
 {
 	size_t		kind;
-	pghost_delta_aged_kinds_iter kinds;
-	size_t		aged;
-	size_t		at = 0;
 
 	(void) self;
-	if (!shmem_records_kind(id, &kind))
-		return false;
-	kinds = pghost_delta_aged_kinds();
-	while (pghost_delta_aged_kinds_iter_next(&kinds, &aged))
-	{
-		if (aged == kind)
-		{
-			*result = (uint32) at;
-			return true;
-		}
-		at = std_Iterator_position_step(at);
-	}
-	return false;
+	return shmem_records_kind(id, &kind) && shmem_records_aged_number(kind, result);
 }
 
 /* pghost_delta_Pages_Directory_records is the count of an aged kind's records. */
@@ -678,7 +606,7 @@ static uint32
 pghost_delta_Pages_Directory_records(void *self, uint32 kind)
 {
 	(void) self;
-	return shmem_records_count(pghost_delta_kind_of(kind));
+	return shmem_records_count(shmem_records_aged_kind(kind));
 }
 
 /* pghost_delta_Pages_Directory_record_word loads an aged record's directory word. */
@@ -701,7 +629,7 @@ pghost_delta_Pages_Directory_record_swap(void *self, uint32 kind, uint32 index, 
 static uint64
 pghost_delta_Pages_Directory_stamp(void *self, uint32 kind, uint32 index)
 {
-	size_t		region_kind = pghost_delta_kind_of(kind);
+	size_t		region_kind = shmem_records_aged_kind(kind);
 	ShmemRecordsOp load = {SHMEM_RECORDS_OP_LOAD};
 
 	(void) self;
@@ -712,7 +640,7 @@ pghost_delta_Pages_Directory_stamp(void *self, uint32 kind, uint32 index)
 static void
 pghost_delta_Pages_Directory_set_stamp(void *self, uint32 kind, uint32 index, uint64 stamp)
 {
-	size_t		region_kind = pghost_delta_kind_of(kind);
+	size_t		region_kind = shmem_records_aged_kind(kind);
 	ShmemRecordsOp load = {SHMEM_RECORDS_OP_LOAD};
 	uint64		held = shmem_records_atomic(region_kind, index, pghost_delta_stamp_of(region_kind), load);
 
@@ -733,7 +661,7 @@ static uint32
 pghost_delta_Pages_Directory_record_hand(void *self, uint32 kind)
 {
 	(void) self;
-	return shmem_records_hand(pghost_delta_kind_of(kind));
+	return shmem_records_hand(shmem_records_aged_kind(kind));
 }
 
 /* pghost_delta_Pages_Directory_clear clears an aged record's flags. */
@@ -741,7 +669,7 @@ static void
 pghost_delta_Pages_Directory_clear(void *self, uint32 kind, uint32 index)
 {
 	(void) self;
-	shmem_records_clear(pghost_delta_kind_of(kind), index);
+	shmem_records_clear(shmem_records_aged_kind(kind), index);
 }
 
 /* pghost_delta_Pages_Directory_made_frame_0_t is made's state across its pad: the record it lists and the list's guard. */
@@ -845,7 +773,7 @@ static uint64
 pghost_delta_Pages_Directory_record_retired_head(void *self, uint32 kind)
 {
 	(void) self;
-	return shmem_records_retired(pghost_delta_kind_of(kind));
+	return shmem_records_retired(shmem_records_aged_kind(kind));
 }
 
 /* pghost_delta_Pages_Directory_record_retired_swap stores an aged kind's retired list's head over the one loaded. */
@@ -853,14 +781,14 @@ static bool
 pghost_delta_Pages_Directory_record_retired_swap(void *self, uint32 kind, uint64 loaded, uint64 word)
 {
 	(void) self;
-	return shmem_records_retired_swap(pghost_delta_kind_of(kind), loaded, word);
+	return shmem_records_retired_swap(shmem_records_aged_kind(kind), loaded, word);
 }
 
 /* pghost_delta_Pages_Directory_record_link loads an aged record's link in its kind's retired list. */
 static uint64
 pghost_delta_Pages_Directory_record_link(void *self, uint32 kind, uint32 index)
 {
-	size_t		region_kind = pghost_delta_kind_of(kind);
+	size_t		region_kind = shmem_records_aged_kind(kind);
 	ShmemRecordsOp load = {SHMEM_RECORDS_OP_LOAD};
 
 	(void) self;
@@ -871,7 +799,7 @@ pghost_delta_Pages_Directory_record_link(void *self, uint32 kind, uint32 index)
 static void
 pghost_delta_Pages_Directory_set_record_link(void *self, uint32 kind, uint32 index, uint64 value)
 {
-	size_t		region_kind = pghost_delta_kind_of(kind);
+	size_t		region_kind = shmem_records_aged_kind(kind);
 	ShmemRecordsOp load = {SHMEM_RECORDS_OP_LOAD};
 	uint64		held = shmem_records_atomic(region_kind, index, pghost_delta_link_of(region_kind), load);
 
@@ -1039,24 +967,10 @@ static void
 pghost_delta_made_at(uint64 place, uint32 *result_0, uint32 *result_1)
 {
 	size_t		kind;
-	uint32		index;
-	pghost_delta_aged_kinds_iter kinds = pghost_delta_aged_kinds();
-	size_t		aged;
-	size_t		at = SIZE_MAX;
-	size_t		count = 0;
 
-	pghost_shared_placed(place, &kind, &index);
-	while (pghost_delta_aged_kinds_iter_next(&kinds, &aged))
-	{
-		if (aged == kind)
-		{
-			at = count;
-			break;
-		}
-		count = std_Iterator_position_step(count);
-	}
-	*result_0 = (uint32) at;
-	*result_1 = index;
+	pghost_shared_placed(place, &kind, result_1);
+	if (!shmem_records_aged_number(kind, result_0))
+		*result_0 = UINT32_MAX;
 }
 
 /* pghost_delta_publish publishes a record this process made. */
@@ -1116,7 +1030,7 @@ pghost_delta_release(uint64 epoch)
 {
 	shmem_records_epochs_end(epoch);
 	(void) std_AtomicU64_fetch_sub_relaxed(&PGHOST_DELTA_HOLDS, 1);
-	host_delta_directory_released(PGHOST_DELTA_DIRECTORY, epoch);
+	pghost_delta_released(epoch);
 }
 
 /* pghost_delta_ended ends a reader at an epoch that is no hold. */
@@ -1124,6 +1038,17 @@ void
 pghost_delta_ended(uint64 epoch)
 {
 	shmem_records_epochs_end(epoch);
+	pghost_delta_released(epoch);
+}
+
+/*
+ * pghost_delta_released wakes the budget's waiters at the end of a hold or a
+ * reader begun at an epoch, as host_delta_directory_released does, once its
+ * epoch is ended.
+ */
+void
+pghost_delta_released(uint64 epoch)
+{
 	host_delta_directory_released(PGHOST_DELTA_DIRECTORY, epoch);
 }
 
@@ -1440,6 +1365,55 @@ pghost_delta_wait(const HostMayRaise *raise, uint64 frees, HostError *error)
 	host_delta_directory_woken(PGHOST_DELTA_DIRECTORY);
 	shmem_records_epochs_resumed(paused);
 	return waited;
+}
+
+/* PGHOST_STATE_NAP is a make's nap, in ms, between its looks at the asks the fold launcher served (bugs row 582). */
+#define PGHOST_STATE_NAP 10
+
+/*
+ * pghost_state_wait waits one round of folds for a make whose pool has
+ * nothing to free while a dirty state holds versions a fold would apply. A
+ * backend pghost_delta_wait refuses, one with a hold on the delta's pages or
+ * owning a page or an unlinked record, isn't made to wait, nor is one holding
+ * any fork lock (an LWLock or a critical section, which hold its interrupts
+ * off, a record's flag, or a key's hold-back) that the asked fold could need,
+ * nor one with no fold launcher, nor a background worker, since a fold worker
+ * waiting on its own launcher's round would wait on itself: it answers false.
+ * Otherwise it asks the launcher and naps, its interrupts checked, until the
+ * launcher has served the ask and its workers for it ended (bugs row 582).
+ */
+bool
+pghost_state_wait(const HostMayRaise *raise, bool *result, HostError *error)
+{
+	StdRwLockWriteGuard list;
+	bool		owned;
+	bool		made;
+	uint64		asked;
+	PgPgError	error_;
+
+	*result = false;
+	if (std_AtomicU64_load_relaxed(&PGHOST_DELTA_HOLDS) != 0 || !shmem_delta_launcher_running() ||
+		pg_calls_am_background_worker() || !pg_calls_interrupts_processable() || shmem_records_flags_held() ||
+		shmem_keys_holding())
+		return true;
+	list = pghost_shared_own(&PGHOST_DELTA_OWNED_LOCK, &PGHOST_DELTA_OWNED);
+	owned = ((StdVec *) list.data)->len != 0;
+	std_RwLockWriteGuard_drop(&list);
+	list = pghost_shared_own(&PGHOST_DELTA_MADE_LOCK, &PGHOST_DELTA_MADE);
+	made = ((StdVec *) list.data)->len != 0;
+	std_RwLockWriteGuard_drop(&list);
+	if (owned || made)
+		return true;
+	shmem_delta_ask_fold();
+	asked = shmem_delta_fold_asked();
+	while (shmem_delta_fold_served() < asked)
+		if (!pg_calls_latch_sleep(pghost_pg_raise(raise), PGHOST_STATE_NAP, &error_))
+		{
+			*error = pghost_held(&error_);
+			return false;
+		}
+	*result = true;
+	return true;
 }
 
 /* pghost_delta_exit_frame_0_t is exit's state across its pad: the for loop's IntoIter, while it is live. */

@@ -2061,4 +2061,32 @@ is( $guarded->safe_psql('postgres',
 	't', 'and gives no tuple id twice');
 $guarded->stop;
 
+# A primary key added by the session that made a table and rolled back an
+# insert into it, while another backend's write begun before the table runs,
+# re-keys the committed row and leaves the aborted one out, as heap's rewrite
+# drops a dead tuple (bugs row 523). Before, the re-key asked the aborted
+# writer's commit and failed with XX001.
+my $aborted = PostgreSQL::Test::Cluster->new('rekey_aborted');
+$aborted->init;
+$aborted->append_conf('postgresql.conf', "fold_threshold = 1GB\nfold_timeout = 3600s");
+$aborted->start;
+$aborted->safe_psql('postgres', 'CREATE TABLE held (a int4)');
+my $writing = $aborted->background_psql('postgres');
+$writing->query_safe('BEGIN; INSERT INTO held VALUES (1)');
+is( $aborted->safe_psql(
+		'postgres', q{
+CREATE TABLE rk (a int4, b text);
+INSERT INTO rk VALUES (1, 'one');
+BEGIN;
+INSERT INTO rk VALUES (2, 'two');
+ROLLBACK;
+ALTER TABLE rk ADD PRIMARY KEY (a);
+SELECT a || ':' || b FROM rk ORDER BY a;
+}),
+	'1:one',
+	"a primary key added over an aborted writer's row keeps the committed rows");
+$writing->query_safe('COMMIT');
+$writing->quit;
+$aborted->stop;
+
 done_testing();

@@ -1550,13 +1550,19 @@ store_collect_captured_body_0(void *frame_)
 	HostIoIoDoors doors = HOST_IO_IO_IO_DOORS(frame->io);
 	HostLsn		redo;
 	HostLsn		again;
+	HostLsn		behind;
+	bool		has_behind;
 
 	if (!host_last_redo(doors, &redo, frame->error) || !store_collect_capture_redo(redo, frame->error))
 		return;
 	frame->holding = true;
-	if (!host_last_redo(doors, &again, frame->error))
+	if (!host_last_redo(doors, &again, frame->error) ||
+		!store_behind_of(frame->io, frame->database, &has_behind, &behind, frame->error))
 		return;
-	frame->ok = txn_roots_roots(frame->io, frame->database, Max(redo, again), frame->result, frame->error);
+	again = Max(redo, again);
+	if (has_behind)
+		again = Min(again, behind);
+	frame->ok = txn_roots_roots(frame->io, frame->database, again, frame->result, frame->error);
 }
 
 /* store_collect_captured_pad_0 is captured's pad: it stops keeping the WAL. */
@@ -1578,7 +1584,8 @@ store_collect_captured_pad_0(void *frame_)
  * hold of the WAL does: it stores the redo point for KeepLogSeg, reads it
  * again, and reads the WAL from the newer, since a checkpoint that moved it
  * before the store recycled only what recovery no longer reads (bugs row
- * 406).
+ * 406), or from the repository's behind record's position when that is
+ * older, since the start that loads it replays from there (bugs row 549).
  */
 static bool
 store_collect_captured(HostIoIo *io, uint32 database, TxnRootsCaptured *result, HostError *error)

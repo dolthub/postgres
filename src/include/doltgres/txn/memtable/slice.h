@@ -44,7 +44,8 @@ typedef struct TxnMemtableSliceSlice
 
 extern bool txn_memtable_slice_row_versions(HostIoIo *io, const HostDeltaHold *hold, HostSharedRecord state,
 											const uint8 *key, size_t key_len, HostRow tid, uint64 folded,
-											TxnMemtableSliceSlice *result, HostError *error);
+											TxnMemtableSliceSlice *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern void txn_memtable_slice_Slice_drop(TxnMemtableSliceSlice *self);
 
 #endif							/* DOLTGRES_TXN_MEMTABLE_SLICE_H */

@@ -281,7 +281,9 @@ ok( $node->log_contains(qr/LOG:  fold could not find fold_probe/, $offset)
 # the startup folds a byte-ordered table's reached point itself when the next
 # fold's record arrives, so of the primary's three folds it folds the first
 # two, and the launcher's worker folds the newest once it runs, each fold's
-# roots the record's.
+# roots the record's. A fold's record isn't flushed when its fold returns, so
+# the standby replays to the primary's insert position, past the third fold's
+# record (bugs row 524).
 $node->safe_psql('postgres', 'CREATE EXTENSION injection_points');
 $node->backup('hot');
 my $hot = PostgreSQL::Test::Cluster->new('hot');
@@ -305,7 +307,7 @@ for my $fold (1 .. 3)
 	);
 	$node->safe_psql('postgres', "SELECT doltgres_test_fold('several')");
 }
-$node->wait_for_replay_catchup($hot);
+$node->wait_for_catchup($hot, 'replay', $node->lsn('insert'));
 is( rows($hot, 'several'),
 	'10',
 	"while its launcher is held, the standby's startup folds a byte-ordered table's reached points in order as the next record arrives"
@@ -499,7 +501,7 @@ ok($held_launcher->($ordered), "the ordered standby's launcher is held");
 $node->safe_psql('postgres',
 	'CREATE TABLE ordered_keys (k ranged PRIMARY KEY, v text)');
 $folds->('ordered_keys', 3);
-$node->wait_for_replay_catchup($ordered);
+$node->wait_for_catchup($ordered, 'replay', $node->lsn('insert'));
 is( rows($ordered, 'ordered_keys'),
 	'0',
 	"while its launcher is held, a standby's slot keeps a comparator-keyed table's first reached point unfolded"
@@ -559,7 +561,7 @@ for my $batch (0 .. 29)
 	);
 	$node->safe_psql('postgres', "SELECT doltgres_test_fold('past_budget')");
 }
-$node->wait_for_replay_catchup($ordered);
+$node->wait_for_catchup($ordered, 'replay', $node->lsn('insert'));
 pass(
 	"replay goes on past delta_memory while a comparator table's unfolded slot holds the restartpoint"
 );
@@ -618,7 +620,7 @@ CREATE TABLE walheld_keys (k walheld PRIMARY KEY, v text);
 SELECT doltgres_test_write('walheld_keys', true, 'INSERT INTO walheld_keys SELECT walheld(n, n + 1), ''w'' FROM generate_series(1, 10) n');
 SELECT doltgres_test_fold('walheld_keys');
 });
-$node->wait_for_replay_catchup($walheld);
+$node->wait_for_catchup($walheld, 'replay', $node->lsn('insert'));
 my $redo = "SELECT redo_lsn FROM pg_control_checkpoint()";
 my $held_redo = $walheld->safe_psql('postgres', $redo);
 my $relation =
@@ -750,8 +752,9 @@ $paused->safe_psql('postgres',
 $paused->poll_query_until('postgres',
 	"SELECT count(*) > 0 FROM pg_stat_activity WHERE backend_type = 'fold worker' AND wait_event = 'CheckpointDelayStart'"
 ) or die "no fold worker waited at its fold point";
-my $before =
-  (split ' ', $paused->safe_psql('postgres', 'SELECT doltgres_test_epochs()'))[1];
+my $before = (
+	split ' ', $paused->safe_psql('postgres', 'SELECT doltgres_test_epochs()')
+)[1];
 $paused->safe_psql('postgres',
 	"SELECT doltgres_test_write('moving', true, 'INSERT INTO moving SELECT n, repeat(''m'', 100) FROM generate_series(1, 2000) n')"
 );
@@ -793,7 +796,8 @@ for my $batch (0 .. 49)
 	$refused++ if $code;
 }
 is($refused, 0,
-	"fifty committed writes past a 1 MB delta_memory finish with neither of the fold's thresholds met");
+	"fifty committed writes past a 1 MB delta_memory finish with neither of the fold's thresholds met"
+);
 $budget->safe_psql('postgres',
 	"SELECT injection_points_attach('doltgres-fold-launch', 'wait')");
 $budget->poll_query_until('postgres',
@@ -802,6 +806,20 @@ $budget->poll_query_until('postgres',
 $budget->poll_query_until('postgres',
 	q{SELECT count(*) = 0 FROM pg_stat_activity WHERE backend_type = 'fold worker'}
 ) or die 'a fold worker kept running';
+
+# The folds the writes asked for may have taken every row before the launcher
+# was held, so one more write spills its versions before its commit, and the
+# count reads committed rows from spill files whatever those folds took (bugs
+# row 529).
+my $spilled = $budget->safe_psql('postgres',
+	"BEGIN; INSERT INTO committed SELECT n, repeat('c', 100) FROM generate_series(50001, 51000) n; SELECT count(*) FROM generate_series(1, 100) WHERE doltgres_test_delta(61, 0, 0) = 1; COMMIT"
+);
+cmp_ok($spilled, '>', 0,
+	'the last write spills its versions before its commit, so the count lists a spill file'
+);
+cmp_ok(rows($budget, 'committed'),
+	'<', 51000,
+	'the count starts with committed rows in spill files, past the base');
 my $counter = $budget->background_psql('postgres');
 $counter->query_safe(
 	"SELECT injection_points_set_local(); SELECT injection_points_attach('doltgres-spill-slots-read', 'wait')"
@@ -820,11 +838,11 @@ $budget->safe_psql('postgres',
 );
 my $counted = $counter->query_safe('SELECT 1');
 $counter->quit;
-like($counted, qr/^50000$/m,
+like($counted, qr/^51000$/m,
 	'a count right after the last commit, held across a fold that applied its spilled rows, counts every row'
 );
 is($budget->safe_psql('postgres', 'SELECT count(*) FROM committed'),
-	'50000', 'and every row reads back');
+	'51000', 'and every row reads back');
 $budget->stop;
 
 # Bugs row 306: a fold worker held inside its fold, its snapshot taken, keeps
@@ -955,7 +973,7 @@ $node->safe_psql('postgres',
 $node->safe_psql('postgres', "SELECT doltgres_test_fold('retaken_keys')");
 $node->safe_psql('postgres',
 	"SELECT doltgres_test_vacuum('retaken_keys', 'auto')");
-$node->wait_for_replay_catchup($retaken);
+$node->wait_for_catchup($retaken, 'replay', $node->lsn('insert'));
 $offset = -s $retaken->logfile;
 $run_launcher->($retaken);
 ok( $same_base->($retaken, 'retaken_keys'),

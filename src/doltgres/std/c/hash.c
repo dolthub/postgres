@@ -256,7 +256,7 @@ std_SipHasher13_Hasher_write(void *self_, const uint8 *msg, size_t length)
 	len = length - needed;
 	left = len & 0x7;
 	i = needed;
-	while (i < len - left)
+	while (i + 8 <= length - left)
 	{
 		uint64		mi;
 

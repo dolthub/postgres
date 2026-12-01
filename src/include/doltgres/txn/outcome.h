@@ -26,13 +26,15 @@
 #include "doltgres/txn/memtable/version.h"
 
 extern bool txn_outcome_outcome(HostIoIo *io, TxnMemtableVersionVersion *version, HostStatus *result,
-								HostError *error);
+								HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_outcome_stamped(HostIoIo *io, uint64 xid, HostStatus *result, HostError *error);
+extern bool txn_outcome_pruned(HostIoIo *io, uint64 pruner, bool *result, HostError *error);
 extern bool txn_outcome_entry(HostIoIo *io, HostXid sub, HostStatus *result, HostError *error);
 extern void txn_outcome_recording(uint64 point, bool rolled_back);
-extern void txn_outcome_decided(uint64 point, const StdVec *aborted, const StdVec *killed);
+extern void txn_outcome_decided(uint64 point, const StdVec *aborted, const StdVec *killed, const StdVec *pruned);
 extern bool txn_outcome_aborting(void);
-extern void txn_outcome_settled(StdVec *aborted, StdVec *killed);
+extern void txn_outcome_settled(StdVec *aborted, StdVec *killed, StdVec *pruned);
 extern void txn_outcome_shut(void);
 
 #ifdef DOLTGRES_TEST_TXN

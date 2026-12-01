@@ -240,46 +240,59 @@ extern TxnVisibleDirty txn_visible_Dirty_Default_default(void);
 extern bool txn_visible_Dirty_PartialEq_eq(const TxnVisibleDirty *self, const TxnVisibleDirty *other);
 extern bool txn_visible_Dirty_Debug_fmt(const void *value, StdFormatter *f);
 extern bool txn_visible_in_snapshot(const HostSnapshot *snapshot, uint64 xid, uint64 top);
-extern bool txn_visible_RowVersion_of(TxnMemtableVersionVersion *version, TxnVisibleRowVersion *result);
+extern bool txn_visible_RowVersion_of(TxnMemtableVersionVersion *version, TxnVisibleRowVersion *result)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_visible_Seen_base(const TxnVisibleSeen *self, HostIoIo *io, TxnVisibleRule rule, HostRow tuple,
 								  bool *result_0, TxnVisibleDirty *result_1,
 								  TxnMemtableVersionVersion **result_2_0,
 								  TxnMemtableVersionVersion **result_2_1, HostError *error);
 extern bool txn_visible_Seen_base_conflict(const TxnVisibleSeen *self, HostIoIo *io, const TxnVisibleSerial *serial,
 										   HostRow tuple, uint64 writer, bool visible, bool *has_result,
-										   HostXid *result, HostError *error);
+										   HostXid *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern void txn_visible_Seen_drop(TxnVisibleSeen *self);
 extern bool txn_visible_vacuumed(HostIoIo *io, HostStatus wrote, TxnMemtableVersionVersion *ender,
-								 uint64 horizon, TxnVisibleVacuumed *result, HostError *error);
+								 uint64 horizon, TxnVisibleVacuumed *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_visible_versions(HostIoIo *io, const HostDeltaHold *hold, HostSharedRecord state, const uint8 *key,
-								 size_t key_len, HostLsn folded, StdVec *result, HostError *error);
+								 size_t key_len, HostLsn folded, StdVec *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_visible_next(HostIoIo *io, const HostDeltaHold *hold, HostSharedRecord state, bool has_after,
 							 const uint8 *after, size_t after_len, TxnMemtableTableDirection way, HostLsn folded,
-							 bool *has_result, txn_TupleVecU8VecVersion_t *result, HostError *error);
-extern bool txn_visible_unfolded(HostIoIo *io, StdVec *versions, HostLsn folded, StdVec *result, HostError *error);
+							 bool *has_result, txn_TupleVecU8VecVersion_t *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
+extern bool txn_visible_unfolded(HostIoIo *io, StdVec *versions, HostLsn folded, StdVec *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_visible_in_base(HostIoIo *io, TxnMemtableVersionVersion *version, HostLsn folded,
-								bool *result, HostError *error);
+								bool *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_visible_live(HostIoIo *io, StdVec *chain, StdVec *result, HostError *error);
 extern bool txn_visible_epoch(HostIoIo *io, uint32 base_epoch, const TxnVisibleLive *chain, size_t chain_len,
-							  TxnMemtableVersionVersion *version, uint32 *result, HostError *error);
+							  TxnMemtableVersionVersion *version, uint32 *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern uint32 txn_visible_epoch_after(uint32 base_epoch, const TxnVisibleLive *chain, size_t chain_len, uint64 top,
 									  uint32 command, bool has_end, uint64 end);
 extern bool txn_visible_seen(HostIoIo *io, TxnVisibleRule rule, TxnMemtableVersionVersion *versions,
 							 size_t versions_len, const TxnVisibleSerial *serial, TxnVisibleSeen *result,
-							 HostError *error);
+							 HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_visible_resolved(HostIoIo *io, TxnMemtableVersionVersion *versions, size_t versions_len,
-								 StdBytes based, TxnVisibleResolved *result, HostError *error);
+								 StdBytes based, TxnVisibleResolved *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_visible_Resolved_PartialEq_eq(const TxnVisibleResolved *self, const TxnVisibleResolved *other);
 extern bool txn_visible_Resolved_Debug_fmt(const void *value, StdFormatter *f);
 extern void txn_visible_Resolved_drop(TxnVisibleResolved *self);
 extern bool txn_visible_updatable(HostIoIo *io, TxnMemtableVersionVersion *versions, size_t versions_len,
 								  TxnVisibleChanged changed, uint32 command, TxnVisibleUpdatable *result,
-								  HostError *error);
+								  HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern void txn_visible_Updatable_drop(TxnVisibleUpdatable *self);
 extern bool txn_visible_lockers(HostIoIo *io, TxnMemtableVersionVersion *versions, size_t versions_len,
-								HostRow tuple, uint32 command, StdVec *result, HostError *error);
+								HostRow tuple, uint32 command, StdVec *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_visible_carries(HostIoIo *io, TxnMemtableVersionVersion *versions, size_t versions_len,
-								HostRow tuple, uint32 command, bool *has, uint64 *result, HostError *error);
+								HostRow tuple, uint32 command, bool *has, uint64 *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 
 #ifdef DOLTGRES_TEST_TXN
 extern void test_txn_visible_tests_a_rows_change_is_answered_as_heaps_satisfies_update_answers(void);

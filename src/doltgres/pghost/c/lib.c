@@ -1817,6 +1817,8 @@ typedef struct pghost_PgHost_Host_next_fork_record_frame_0_t
 	HostLsn		from;
 	uint32		kinds;
 	bool		received;
+	HostLsn		upto;
+	uint32		timeline;
 	bool	   *has_result;
 	HostForkRecord *result;
 	HostError  *error;
@@ -1845,7 +1847,7 @@ pghost_PgHost_Host_next_fork_record_body_0(void *frame_)
 		uint8		zero = 0;
 
 		if (!pg_calls_next_fork_record(pghost_pg_raise(frame->raise), frame->from, frame->kinds, frame->received,
-									   frame->buffer.ptr, frame->buffer.len, &needed, &error_))
+									   frame->upto, frame->timeline, frame->buffer.ptr, frame->buffer.len, &needed, &error_))
 		{
 			*frame->error = pghost_held(&error_);
 			frame->done = false;
@@ -1867,11 +1869,12 @@ pghost_PgHost_Host_next_fork_record_body_0(void *frame_)
 		std_index_check(0, frame->buffer.len, RUST_FILE, 369, 29);
 		kind = STD_VEC_AT(&frame->buffer, uint8, 0);
 		at = pghost_PgHost_Host_next_fork_record_closure_0(&frame->buffer, 1);
-		end = STD_ADD(usize, 17, length, 369, 60);
-		std_range_check(17, end, frame->buffer.len, RUST_FILE, 369, 55);
+		end = STD_ADD(usize, 25, length, 369, 60);
+		std_range_check(25, end, frame->buffer.len, RUST_FILE, 369, 55);
 		frame->result->f0 = kind;
 		frame->result->f1 = at;
-		std_slice_to_vec_Checked(&frame->result->f2, STD_PTR_AT(frame->buffer.ptr, 17, 1), std_wrapping_sub_usize(end, 17), 1, 1);
+		std_slice_to_vec_Checked(&frame->result->f2, STD_PTR_AT(frame->buffer.ptr, 25, 1), std_wrapping_sub_usize(end, 25), 1, 1);
+		frame->result->f3 = pghost_PgHost_Host_next_fork_record_closure_0(&frame->buffer, 17);
 		*frame->has_result = true;
 		frame->done = true;
 		break;
@@ -1890,13 +1893,15 @@ pghost_PgHost_Host_next_fork_record_pad_0(void *frame_)
 		std_vec_free_Checked(&frame->buffer, 1, 1);
 }
 
-/* pghost_PgHost_Host_next_fork_record returns the next of the fork's WAL records of some kinds from a position: its kind, its end, and its body. */
+/* pghost_PgHost_Host_next_fork_record returns the next of the fork's WAL records of some kinds from a position: its kind, its end, its body, and its start. */
 static bool
 pghost_PgHost_Host_next_fork_record(void *self, const HostMayRaise *raise, HostLsn from, uint32 kinds,
-									bool received, bool *has_result, HostForkRecord *result, HostError *error)
+									bool received, HostLsn upto, uint32 timeline, bool *has_result,
+									HostForkRecord *result, HostError *error)
 {
 	pghost_PgHost_Host_next_fork_record_frame_0_t frame = {.raise = raise, .from = from, .kinds = kinds,
-	.received = received, .has_result = has_result, .result = result, .error = error};
+		.received = received, .upto = upto, .timeline = timeline, .has_result = has_result, .result = result,
+	.error = error};
 
 	(void) self;
 	std_landing(&frame, pghost_PgHost_Host_next_fork_record_body_0, pghost_PgHost_Host_next_fork_record_pad_0);
@@ -2035,6 +2040,59 @@ pghost_PgHost_Host_fail_checkpoints(void *self, const HostError *error)
 	std_AtomicBool_store_relaxed(&PGHOST_IN_WINDOW, false);
 	pg_calls_fail_checkpoint_delay(raised != NULL ? raised->raw.data : NULL, host_Error_sqlstate(error), 5,
 								   std_CString_as_ptr(&message_c), std_CString_as_ptr(&hint_c));
+}
+
+/*
+ * pghost_PgHost_Host_critical_begin begins a critical stretch: a critical
+ * section, then the fork's heaps taking no allocation inside it, answering
+ * their settings before.
+ */
+static uint32
+pghost_PgHost_Host_critical_begin(void *self)
+{
+	(void) self;
+	pg_calls_start_crit_section();
+	return std_heap_forbidden();
+}
+
+/* pghost_PgHost_Host_critical_end puts the heaps' settings back and ends the stretch's critical section. */
+static void
+pghost_PgHost_Host_critical_end(void *self, uint32 previous)
+{
+	(void) self;
+	std_heap_restored(previous);
+	pg_calls_end_crit_section();
+}
+
+/*
+ * pghost_PgHost_Host_critical_failed stops the server with a critical
+ * stretch's error at PANIC, a Postgres error by its own data, as
+ * fail_checkpoints does for its window.
+ */
+static void
+pghost_PgHost_Host_critical_failed(void *self, const HostError *error)
+{
+	const PgPgError *raised = error->cause.tag == HOST_CAUSE_POSTGRES ?
+		std_any_downcast(error->cause.u.postgres, &PG_PG_ERROR_TYPE_ID) : NULL;
+	StdStr		message = host_Error_message(error);
+	StdStr		hint = host_Error_hint(error);
+	StdCString	message_c;
+	StdCString	hint_c;
+	StdNulError nul;
+
+	(void) self;
+	if (!std_CString_new_bytes((const uint8 *) message.ptr, message.len, &message_c, &nul))
+	{
+		std_NulError_drop(&nul);
+		std_CString_default(&message_c);
+	}
+	if (!std_CString_new_bytes((const uint8 *) hint.ptr, hint.len, &hint_c, &nul))
+	{
+		std_NulError_drop(&nul);
+		std_CString_default(&hint_c);
+	}
+	pg_calls_fail_critical(raised != NULL ? raised->raw.data : NULL, host_Error_sqlstate(error), 5,
+						   std_CString_as_ptr(&message_c), std_CString_as_ptr(&hint_c));
 }
 
 /* pghost_PgHost_Host_xid_status returns a transaction's status in the commit log. */
@@ -3184,6 +3242,14 @@ pghost_PgHost_Host_delta_seed(void *self, uint8 *result)
 	shmem_seed(result);
 }
 
+/* pghost_PgHost_Host_state_wait waits one round of folds for a make that found the pool's reclaimable states dirty. */
+static bool
+pghost_PgHost_Host_state_wait(void *self, const HostMayRaise *raise, bool *result, HostError *error)
+{
+	(void) self;
+	return pghost_state_wait(raise, result, error);
+}
+
 /* pghost_PgHost_Host_delta_wait waits at the delta's budget for frees past a count. */
 static bool
 pghost_PgHost_Host_delta_wait(void *self, const HostMayRaise *raise, uint64 frees, HostError *error)
@@ -4303,6 +4369,9 @@ static const HostHostOps PGHOST_PG_HOST_HOST_OPS = {
 	.load_pauses = pghost_PgHost_Host_load_pauses,
 	.resume_checkpoints = pghost_PgHost_Host_resume_checkpoints,
 	.fail_checkpoints = pghost_PgHost_Host_fail_checkpoints,
+	.critical_begin = pghost_PgHost_Host_critical_begin,
+	.critical_end = pghost_PgHost_Host_critical_end,
+	.critical_failed = pghost_PgHost_Host_critical_failed,
 	.xid_status = pghost_PgHost_Host_xid_status,
 	.xid_in_progress = pghost_PgHost_Host_xid_in_progress,
 	.xids_answered = pghost_PgHost_Host_xids_answered,
@@ -4404,6 +4473,7 @@ static const HostHostOps PGHOST_PG_HOST_HOST_OPS = {
 	.delta_budget = pghost_PgHost_Host_delta_budget,
 	.delta_seed = pghost_PgHost_Host_delta_seed,
 	.delta_wait = pghost_PgHost_Host_delta_wait,
+	.state_wait = pghost_PgHost_Host_state_wait,
 	.backup_begin = pghost_PgHost_Host_backup_begin,
 	.backup_end = pghost_PgHost_Host_backup_end,
 	.backups_running = pghost_PgHost_Host_backups_running,

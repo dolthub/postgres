@@ -92,6 +92,32 @@ std_heap_left(void *previous)
 	std_port_heap = previous;
 }
 
+/*
+ * std_heap_forbidden turns off allocation inside a critical section in the
+ * port heap and the spill reads' heap, so an allocation a critical stretch
+ * reserved for before it began and missed fails Postgres' own check under
+ * cassert, answering both heaps' settings before, which std_heap_restored
+ * puts back (bugs row 484).
+ */
+uint32
+std_heap_forbidden(void)
+{
+	MemoryContext port = MemoryContextGetParent(std_reads_heap);
+	uint32		previous = (port->allowInCritSection ? 1 : 0) | (std_reads_heap->allowInCritSection ? 2 : 0);
+
+	MemoryContextAllowInCriticalSection(port, false);
+	MemoryContextAllowInCriticalSection(std_reads_heap, false);
+	return previous;
+}
+
+/* std_heap_restored puts back the heaps' settings std_heap_forbidden answered. */
+void
+std_heap_restored(uint32 previous)
+{
+	MemoryContextAllowInCriticalSection(MemoryContextGetParent(std_reads_heap), (previous & 1) != 0);
+	MemoryContextAllowInCriticalSection(std_reads_heap, (previous & 2) != 0);
+}
+
 /* std_heap_reads_bytes returns the bytes the spill reads' heap holds in use, as Postgres accounts them, for the cases. */
 uint64
 std_heap_reads_bytes(void)

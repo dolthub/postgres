@@ -40,6 +40,13 @@
  */
 #define CHUNKS_PACKS_DROPPED_CREATING "creating"
 
+/*
+ * CHUNKS_PACKS_DROPPED_BEHIND names the file in a repository's own directory
+ * that holds the WAL position from which its database's changes are in no
+ * manifest (PLAN.md's Format, "Behind records").
+ */
+#define CHUNKS_PACKS_DROPPED_BEHIND "behind"
+
 extern const HostSharedPoolOps CHUNKS_PACKS_DROPPED_DROPPED_REPOSITORY_POOL_OPS;
 
 extern bool chunks_packs_dropped_marked(HostIoReadDoors io, const char *dir, size_t dir_len, bool *result,
@@ -50,6 +57,11 @@ extern bool chunks_packs_dropped_creation_mark(HostIoIoDoors io, uint32 reposito
 extern bool chunks_packs_dropped_creating(HostIoReadDoors io, uint32 repository, uint32 own, bool *has_result,
 										  uint64 *result, ChunksErrorError *error);
 extern bool chunks_packs_dropped_created(HostIoIoDoors io, uint32 repository, uint32 own, ChunksErrorError *error);
+extern bool chunks_packs_dropped_behind_mark(HostIoIoDoors io, uint32 repository, uint32 own, uint64 position,
+											 ChunksErrorError *error);
+extern bool chunks_packs_dropped_behind(HostIoReadDoors io, uint32 repository, uint32 own, bool *has_result,
+										uint64 *result, ChunksErrorError *error);
+extern bool chunks_packs_dropped_caught_up(HostIoIoDoors io, uint32 repository, uint32 own, ChunksErrorError *error);
 extern bool chunks_packs_dropped_remove_directories(HostIoIo *io, uint32 repository, uint32 own, bool *result,
 													ChunksErrorError *error);
 extern bool chunks_packs_dropped_remove_dropped(HostIoIo *io, bool *result, ChunksErrorError *error);

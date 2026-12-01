@@ -38,6 +38,7 @@
 #include "doltgres/std/num.h"
 #include "doltgres/std/unwind.h"
 #include "doltgres/std/vec.h"
+#include "xxhash.h"
 
 #ifdef DOLTGRES_TEST_CHUNKS
 #include "doltgres/chunks/packs/fixtures.h"
@@ -74,7 +75,7 @@ chunks_packs_dropped_DroppedRepository_reclaim(HostIoIo *io, bool *result, HostE
 /* CHUNKS_PACKS_DROPPED_DROPPED_REPOSITORY_POOL_OPS is DroppedRepository's Pool: the entries drops leave. */
 const HostSharedPoolOps CHUNKS_PACKS_DROPPED_DROPPED_REPOSITORY_POOL_OPS = {
 	.shape = {.id = UINT64CONST(0x6368756e6b730006), .atomics = 3},
-	.name = {"dropped repository", 18},
+	.hint = {"You might need to increase \"max_connections\".", 45},
 	.count = chunks_packs_dropped_DroppedRepository_count,
 	.reclaim = chunks_packs_dropped_DroppedRepository_reclaim,
 };
@@ -208,9 +209,10 @@ chunks_packs_dropped_mark(HostIoIoDoors io, const char *dir, size_t dir_len, Chu
 }
 
 /*
- * chunks_packs_dropped_creation_frame_0_t is the creation mark's functions'
- * state across their pad: their arguments, their results, and the
- * repository's directory, the mark's path, and its bytes they hold.
+ * chunks_packs_dropped_creation_frame_0_t is the creation mark's and the
+ * behind record's functions' state across their pad: their arguments, the
+ * file's name, their results, and the repository's directory, the file's
+ * path, and its bytes they hold.
  */
 typedef struct chunks_packs_dropped_creation_frame_0_t
 {
@@ -218,6 +220,7 @@ typedef struct chunks_packs_dropped_creation_frame_0_t
 	HostIoReadDoors read;
 	uint32		repository;
 	uint32		own;
+	const char *name;
 	uint64		xid;
 	bool	   *has_result;
 	uint64	   *result;
@@ -246,13 +249,12 @@ chunks_packs_dropped_creation_pad_0(void *frame_)
 	std_PathBuf_new(&frame->dir);
 }
 
-/* chunks_packs_dropped_creation_path_0 sets the frame's directory to the repository's own and its path to the creation mark's there. */
+/* chunks_packs_dropped_creation_path_0 sets the frame's directory to the repository's own and its path to the frame's file's there. */
 static void
 chunks_packs_dropped_creation_path_0(chunks_packs_dropped_creation_frame_0_t *frame)
 {
 	frame->dir = host_tablespace_dir(frame->repository, frame->own);
-	std_path_join(frame->dir.bytes.ptr, frame->dir.bytes.len, CHUNKS_PACKS_DROPPED_CREATING,
-				  strlen(CHUNKS_PACKS_DROPPED_CREATING), &frame->path);
+	std_path_join(frame->dir.bytes.ptr, frame->dir.bytes.len, frame->name, strlen(frame->name), &frame->path);
 }
 
 /* chunks_packs_dropped_creation_mark_body_0 is creation_mark's body. */
@@ -278,8 +280,8 @@ bool
 chunks_packs_dropped_creation_mark(HostIoIoDoors io, uint32 repository, uint32 own, uint64 xid,
 								   ChunksErrorError *error)
 {
-	chunks_packs_dropped_creation_frame_0_t frame = {.io = io, .repository = repository, .own = own, .xid = xid,
-	.error = error};
+	chunks_packs_dropped_creation_frame_0_t frame = {.io = io, .repository = repository, .own = own,
+	.name = CHUNKS_PACKS_DROPPED_CREATING, .xid = xid, .error = error};
 
 	std_PathBuf_new(&frame.dir);
 	std_PathBuf_new(&frame.path);
@@ -325,7 +327,7 @@ chunks_packs_dropped_creating(HostIoReadDoors io, uint32 repository, uint32 own,
 							  ChunksErrorError *error)
 {
 	chunks_packs_dropped_creation_frame_0_t frame = {.read = io, .repository = repository, .own = own,
-	.has_result = has_result, .result = result, .error = error};
+	.name = CHUNKS_PACKS_DROPPED_CREATING, .has_result = has_result, .result = result, .error = error};
 
 	std_PathBuf_new(&frame.dir);
 	std_PathBuf_new(&frame.path);
@@ -352,7 +354,107 @@ bool
 chunks_packs_dropped_created(HostIoIoDoors io, uint32 repository, uint32 own, ChunksErrorError *error)
 {
 	chunks_packs_dropped_creation_frame_0_t frame = {.io = io, .repository = repository, .own = own,
-	.error = error};
+	.name = CHUNKS_PACKS_DROPPED_CREATING, .error = error};
+
+	std_PathBuf_new(&frame.dir);
+	std_PathBuf_new(&frame.path);
+	std_landing(&frame, chunks_packs_dropped_created_body_0, chunks_packs_dropped_creation_pad_0);
+	return frame.ok;
+}
+
+/* chunks_packs_dropped_behind_mark_body_0 is behind_mark's body. */
+static void
+chunks_packs_dropped_behind_mark_body_0(void *frame_)
+{
+	chunks_packs_dropped_creation_frame_0_t *frame = frame_;
+	uint8		bytes[16];
+
+	std_u64_to_le_bytes(frame->xid, bytes);
+	std_u64_to_le_bytes(XXH3_64bits(bytes, 8), bytes + 8);
+	chunks_packs_dropped_creation_path_0(frame);
+	frame->ok = chunks_file_write_file(frame->io, frame->path.bytes.ptr, frame->path.bytes.len, bytes,
+									   sizeof(bytes), frame->error);
+	chunks_packs_dropped_creation_pad_0(frame);
+}
+
+/*
+ * chunks_packs_dropped_behind_mark writes a repository's behind record into
+ * its own directory in the tablespace given, durably: the WAL position from
+ * which its database's changes are in no manifest, eight bytes little-endian,
+ * then their xxh3 (PLAN.md's Format, "Behind records").
+ */
+bool
+chunks_packs_dropped_behind_mark(HostIoIoDoors io, uint32 repository, uint32 own, uint64 position,
+								 ChunksErrorError *error)
+{
+	chunks_packs_dropped_creation_frame_0_t frame = {.io = io, .repository = repository, .own = own,
+	.name = CHUNKS_PACKS_DROPPED_BEHIND, .xid = position, .error = error};
+
+	std_PathBuf_new(&frame.dir);
+	std_PathBuf_new(&frame.path);
+	std_landing(&frame, chunks_packs_dropped_behind_mark_body_0, chunks_packs_dropped_creation_pad_0);
+	return frame.ok;
+}
+
+/* chunks_packs_dropped_behind_body_0 is behind's body. */
+static void
+chunks_packs_dropped_behind_body_0(void *frame_)
+{
+	chunks_packs_dropped_creation_frame_0_t *frame = frame_;
+
+	chunks_packs_dropped_creation_path_0(frame);
+	frame->ok = chunks_file_exists(frame->read, frame->path.bytes.ptr, frame->path.bytes.len, frame->has_result,
+								   frame->error);
+	if (frame->ok && *frame->has_result)
+	{
+		frame->ok = chunks_file_read_file(frame->read, frame->path.bytes.ptr, frame->path.bytes.len, &frame->bytes,
+										  frame->error);
+		frame->bytes_live = frame->ok;
+		if (frame->ok && (frame->bytes.len != 16 ||
+						  std_u64_from_le_bytes(STD_PTR_AT(frame->bytes.ptr, 8, 1)) !=
+						  XXH3_64bits(frame->bytes.ptr, 8)))
+		{
+			StdFmtPiece pieces[] = {STD_FMT_ARG(0), STD_FMT_LIT(" is not whole")};
+			StdStr		shown = {frame->path.bytes.ptr, frame->path.bytes.len};
+			StdFmtArg	args[] = {{&shown, std_path_Display_fmt}};
+			StdFmtArguments arguments = {pieces, lengthof(pieces), args};
+			StdString	message;
+
+			std_fmt_format_Checked(&message, &arguments);
+			*frame->error = chunks_error_Error_corrupt(&message);
+			frame->ok = false;
+		}
+		if (frame->ok)
+			*frame->result = std_u64_from_le_bytes(frame->bytes.ptr);
+	}
+	chunks_packs_dropped_creation_pad_0(frame);
+}
+
+/*
+ * chunks_packs_dropped_behind reads a repository's behind record, the WAL
+ * position from which its database's changes are in no manifest, or nothing
+ * for a repository with none; a record whose length or xxh3 doesn't hold is
+ * corrupt (PLAN.md's Format, "Behind records").
+ */
+bool
+chunks_packs_dropped_behind(HostIoReadDoors io, uint32 repository, uint32 own, bool *has_result, uint64 *result,
+							ChunksErrorError *error)
+{
+	chunks_packs_dropped_creation_frame_0_t frame = {.read = io, .repository = repository, .own = own,
+	.name = CHUNKS_PACKS_DROPPED_BEHIND, .has_result = has_result, .result = result, .error = error};
+
+	std_PathBuf_new(&frame.dir);
+	std_PathBuf_new(&frame.path);
+	std_landing(&frame, chunks_packs_dropped_behind_body_0, chunks_packs_dropped_creation_pad_0);
+	return frame.ok;
+}
+
+/* chunks_packs_dropped_caught_up takes a repository's behind record away, durably, once a manifest holds what it held back (PLAN.md's Format, "Behind records"). */
+bool
+chunks_packs_dropped_caught_up(HostIoIoDoors io, uint32 repository, uint32 own, ChunksErrorError *error)
+{
+	chunks_packs_dropped_creation_frame_0_t frame = {.io = io, .repository = repository, .own = own,
+	.name = CHUNKS_PACKS_DROPPED_BEHIND, .error = error};
 
 	std_PathBuf_new(&frame.dir);
 	std_PathBuf_new(&frame.path);

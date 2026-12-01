@@ -3384,6 +3384,7 @@ dbase_redo(XLogReaderState *record)
 		 *
 		 * We don't need to copy subdirectories
 		 */
+		doltgres_db_copy_replaying(xlrec->src_db_id, record->EndRecPtr);
 		copydir(src_path, dst_path, false);
 
 		pfree(src_path);

@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! The fork's replacement, without the assertions of Doltgrust's own plans, which Postgres' EXPLAIN doesn't show,
+//! for Doltgrust's crates/tests/tests/scripts/stats_usage.rs at 1cc06b328cd9.
+
 use harness::oid::*;
 use harness::pgx::Time;
 use harness::plan::PlanFact;
@@ -338,151 +341,11 @@ fn test_stats_usage() {
             ],
             ..S
         },
-        ScriptTest {
-            name: "join planner puts small table on the scan side of a lookup join",
-            set_up_script: &[
-                "CREATE TABLE big (pk int primary key, lowcard int, highcard int);",
-                "CREATE INDEX big_lowcard_idx ON big(lowcard);",
-                "CREATE INDEX big_highcard_idx ON big(highcard);",
-                "INSERT INTO big SELECT i, i % 10, i FROM generate_series(1, 5000) g(i);",
-                "CREATE TABLE small (pk int primary key, c1 int);",
-                "INSERT INTO small SELECT i, i % 5 FROM generate_series(1, 10) g(i);",
-                "ANALYZE big;",
-                "ANALYZE small;",
-            ],
-            assertions: &[
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT * FROM small JOIN big ON small.pk = big.highcard;",
-                    expected: Expected::Plan(&[PlanFact::Join { kind: "MergeJoin", left: "big", right: "small" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT * FROM big JOIN small ON small.pk = big.highcard;",
-                    expected: Expected::Plan(&[PlanFact::Join { kind: "MergeJoin", left: "big", right: "small" }]),
-                    ..A
-                },
-            ],
-            ..S
-        },
-        ScriptTest {
-            name: "join planner builds hash table from the small table in a hash join",
-            set_up_script: &[
-                "CREATE TABLE big (pk int primary key, val int);",
-                "INSERT INTO big SELECT i, i % 100 FROM generate_series(1, 5000) g(i);",
-                "CREATE TABLE small (pk int primary key, val int);",
-                "INSERT INTO small SELECT i, i FROM generate_series(1, 10) g(i);",
-                "ANALYZE big;",
-                "ANALYZE small;",
-            ],
-            assertions: &[
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT * FROM big JOIN small ON big.val = small.val;",
-                    expected: Expected::Plan(&[PlanFact::Join { kind: "HashJoin", left: "big", right: "small" }, PlanFact::FullScan { table: "big" }, PlanFact::FullScan { table: "small" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT * FROM small JOIN big ON big.val = small.val;",
-                    expected: Expected::Plan(&[PlanFact::Join { kind: "HashJoin", left: "big", right: "small" }, PlanFact::FullScan { table: "big" }, PlanFact::FullScan { table: "small" }]),
-                    ..A
-                },
-            ],
-            ..S
-        },
-        ScriptTest {
-            name: "planner uses cardinality to select more selective index",
-            set_up_script: &[
-                "SET enable_seqscan = off;",
-                "CREATE TABLE t (pk int primary key, lowcard int, highcard int);",
-                "CREATE INDEX t_lowcard_idx ON t(lowcard);",
-                "CREATE INDEX t_highcard_idx ON t(highcard);",
-                "INSERT INTO t SELECT i, i % 10, i FROM generate_series(1, 5000) g(i);",
-                "ANALYZE t;",
-            ],
-            assertions: &[
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT * FROM t WHERE lowcard = 3 AND highcard = 42;",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "t", columns: &["highcard"], ranges: "[{[42, 42]}]" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT * FROM t WHERE lowcard = 3 AND highcard > 0;",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "t", columns: &["lowcard"], ranges: "[{[3, 3]}]" }]),
-                    ..A
-                },
-            ],
-            ..S
-        },
-        ScriptTest {
-            name: "join planner uses histograms to reorder a filtered lookup join",
-            set_up_script: &[
-                "SET enable_seqscan = off;",
-                "CREATE TABLE big (pk int primary key, val int, jc int);",
-                "CREATE INDEX big_val_idx ON big(val);",
-                "CREATE INDEX big_jc_idx ON big(jc);",
-                "INSERT INTO big SELECT i, i, i % 1000 + 1 FROM generate_series(1, 5000) g(i);",
-                "CREATE TABLE small (pk int primary key, c1 int);",
-                "INSERT INTO small SELECT i, i FROM generate_series(1, 1000) g(i);",
-                "ANALYZE big;",
-                "ANALYZE small;",
-            ],
-            assertions: &[
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT * FROM small JOIN big ON big.jc = small.pk WHERE big.val > 4950;",
-                    expected: Expected::Plan(&[PlanFact::Join { kind: "LookupJoin", left: "big", right: "small" }, PlanFact::IndexScan { table: "big", columns: &["val"], ranges: "[{(4950, ∞)}]" }, PlanFact::IndexScan { table: "small", columns: &["pk"], ranges: "" }]),
-                    ..A
-                },
-            ],
-            ..S
-        },
     ]);
 }
 
 #[test]
 fn test_dropped_table_statistics() {
     run_scripts(&[
-        ScriptTest {
-            name: "a table created again after a drop has no statistics from ANALYZE of the dropped one",
-            set_up_script: &[
-                "CREATE TABLE fs_big (id INT PRIMARY KEY, k INT, v INT);",
-                "CREATE INDEX fs_big_k ON fs_big (k, v);",
-                "INSERT INTO fs_big SELECT i, i % 500, i % 7 FROM generate_series(1, 3000) i;",
-                "CREATE TABLE fs_small (id INT PRIMARY KEY, k INT);",
-                "INSERT INTO fs_small VALUES (1, 3), (2, 40), (3, 499), (4, 3), (5, 7), (6, 8);",
-                "ANALYZE fs_big;",
-            ],
-            assertions: &[
-                ScriptTestAssertion {
-                    query: "EXPLAIN (COSTS OFF) SELECT s.id, b.id FROM fs_small s JOIN fs_big b ON b.k = s.k;",
-                    expected: Expected::Plan(&[PlanFact::Join { kind: "HashJoin", left: "fs_small", right: "fs_big" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "ANALYZE fs_small;",
-                    expected: Expected::Tag("ANALYZE"),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "DROP TABLE fs_small;",
-                    expected: Expected::Tag("DROP TABLE"),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "CREATE TABLE fs_small (id INT PRIMARY KEY, k INT);",
-                    expected: Expected::Tag("CREATE TABLE"),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "INSERT INTO fs_small VALUES (1, 3), (2, 40), (3, 499), (4, 3), (5, 7), (6, 8);",
-                    expected: Expected::Tag("INSERT 0 6"),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN (COSTS OFF) SELECT s.id, b.id FROM fs_small s JOIN fs_big b ON b.k = s.k;",
-                    expected: Expected::Plan(&[PlanFact::Join { kind: "HashJoin", left: "fs_small", right: "fs_big" }]),
-                    ..A
-                },
-            ],
-            ..S
-        },
     ]);
 }

@@ -2812,8 +2812,8 @@ chunks_file_VecU8_drop(void *elem)
 
 /*
  * chunks_file_appended_between_frame_0_t is appended_between's state across
- * its pad: its arguments, its results, and the file, bytes, records, body,
- * and message it holds.
+ * its pad: its arguments, its results, and the file, bytes, records, and
+ * body it holds.
  */
 typedef struct chunks_file_appended_between_frame_0_t
 {
@@ -2833,8 +2833,6 @@ typedef struct chunks_file_appended_between_frame_0_t
 	bool		records_live;
 	StdVec		body;
 	bool		body_live;
-	StdString	message;
-	bool		message_live;
 	bool		ok;
 } chunks_file_appended_between_frame_0_t;
 
@@ -2887,18 +2885,10 @@ chunks_file_appended_between_body_0(void *frame_)
 		if (!chunks_file_whole_record(frame->bytes.ptr, frame->bytes.len, at, &len_2))
 		{
 			uint64		offset = STD_ADD(u64, frame->from, (uint64) at, 655, 26);
-			StdFmtPiece pieces[] = {STD_FMT_LIT("file \""), STD_FMT_ARG(0), STD_FMT_LIT("\" is damaged at offset "),
-			STD_FMT_ARG(1), STD_FMT_LIT(", within the records a reader was told of")};
-			StdFmtArg	args[] = {{&shown, std_path_Display_fmt}, {&offset, std_u64_Display_fmt}};
-			StdFmtArguments arguments = {pieces, 5, args};
+			StdStr		what = STD_STR(", within the records a reader was told of");
 
-			std_fmt_format_Checked(&frame->message, &arguments);
-			frame->message_live = true;
-			frame->error->tag = CHUNKS_ERROR_ERROR_DAMAGED;
-			std_path_to_path_buf(frame->path, frame->path_len, &frame->error->u.damaged.path);
-			frame->error->u.damaged.offset = offset;
-			frame->error->u.damaged.message = frame->message;
-			frame->message_live = false;
+			*frame->error = chunks_error_Error_damaged(frame->path, frame->path_len, offset, &what,
+													   std_str_Display_fmt);
 			goto drop_records;
 		}
 		start = STD_ADD(usize, at, 4, 662, 28);
@@ -2928,17 +2918,14 @@ drop_file:
 }
 
 /*
- * chunks_file_appended_between_pad_0 is appended_between's pad: the message
- * and the body it holds until the error or the records take them, the
- * records, the bytes, and the file.
+ * chunks_file_appended_between_pad_0 is appended_between's pad: the body it
+ * holds until the records take it, the records, the bytes, and the file.
  */
 static void
 chunks_file_appended_between_pad_0(void *frame_)
 {
 	chunks_file_appended_between_frame_0_t *frame = frame_;
 
-	if (frame->message_live)
-		std_vec_free_Checked(&frame->message, 1, 1);
 	if (frame->body_live)
 		std_vec_free_Checked(&frame->body, 1, 1);
 	if (frame->records_live)
@@ -3367,8 +3354,7 @@ chunks_file_Appended_Default_default(void)
 
 /*
  * chunks_file_read_appended_frame_0_t is read_appended's state across its
- * pad: its arguments, its results, and the names, read, and message it
- * holds.
+ * pad: its arguments, its results, and the names and read it holds.
  */
 typedef struct chunks_file_read_appended_frame_0_t
 {
@@ -3385,8 +3371,6 @@ typedef struct chunks_file_read_appended_frame_0_t
 	ChunksFileRecords newest;
 	bool		newest_live;
 	bool		ok;
-	StdString	message;
-	bool		message_live;
 } chunks_file_read_appended_frame_0_t;
 
 /* chunks_file_read_appended_body_0 is read_appended's body. */
@@ -3418,19 +3402,10 @@ chunks_file_read_appended_body_0(void *frame_)
 	{
 		if (frame->newest.u.appended.f0.len == 0)
 		{
-			uint64		offset = frame->newest.u.appended.f2.offset;
-			StdFmtPiece pieces[] = {STD_FMT_LIT("file \""), STD_FMT_ARG(0), STD_FMT_LIT("\" is damaged at offset "),
-			STD_FMT_ARG(1), STD_FMT_LIT(" in its first record, which no WAL record restores")};
-			StdFmtArg	args[] = {{&shown, std_path_Display_fmt}, {&offset, std_u64_Display_fmt}};
-			StdFmtArguments arguments = {pieces, 5, args};
+			StdStr		what = STD_STR(" in its first record, which no WAL record restores");
 
-			std_fmt_format_Checked(&frame->message, &arguments);
-			frame->message_live = true;
-			frame->error->tag = CHUNKS_ERROR_ERROR_DAMAGED;
-			std_path_to_path_buf(frame->path, frame->path_len, &frame->error->u.damaged.path);
-			frame->error->u.damaged.offset = offset;
-			frame->error->u.damaged.message = frame->message;
-			frame->message_live = false;
+			*frame->error = chunks_error_Error_damaged(frame->path, frame->path_len,
+													   frame->newest.u.appended.f2.offset, &what, std_str_Display_fmt);
 			frame->newest_live = false;
 			chunks_file_Records_drop(&frame->newest);
 			goto drop_paths;
@@ -3510,16 +3485,14 @@ drop_paths:
 }
 
 /*
- * chunks_file_read_appended_pad_0 is read_appended's pad: the message, the
- * newest's read, and the names, while it holds them.
+ * chunks_file_read_appended_pad_0 is read_appended's pad: the newest's read
+ * and the names, while it holds them.
  */
 static void
 chunks_file_read_appended_pad_0(void *frame_)
 {
 	chunks_file_read_appended_frame_0_t *frame = frame_;
 
-	if (frame->message_live)
-		std_vec_free_Checked(&frame->message, 1, 1);
 	if (frame->newest_live)
 		chunks_file_Records_drop(&frame->newest);
 	if (frame->previous_path_live)

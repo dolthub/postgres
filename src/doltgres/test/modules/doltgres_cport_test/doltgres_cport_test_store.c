@@ -87,6 +87,8 @@ static const CportTest CPORT_TESTS[] = {
 	test_store_databases_tests_the_start_after_bootstrap_is_silent},
 	{"databases::tests::two_finishes_of_one_move_leave_one_pack_record",
 	test_store_databases_tests_two_finishes_of_one_move_leave_one_pack_record},
+	{"fsck::tests::a_behind_records_range_is_kept_and_one_not_whole_is_found",
+	test_store_fsck_tests_a_behind_records_range_is_kept_and_one_not_whole_is_found},
 	{"fsck::tests::a_chunk_a_base_record_names_that_no_pack_holds_is_found",
 	test_store_fsck_tests_a_chunk_a_base_record_names_that_no_pack_holds_is_found},
 	{"fsck::tests::a_dropped_repository_is_settled",
@@ -145,6 +147,8 @@ static const CportTest CPORT_TESTS[] = {
 	test_store_tests_before_the_first_checkpoint_nothing_is_kept_past_what_postgres_keeps},
 	{"tests::the_wal_is_kept_from_the_stored_redo_point_only_while_a_manifest_is_marked",
 	test_store_tests_the_wal_is_kept_from_the_stored_redo_point_only_while_a_manifest_is_marked},
+	{"tests::a_checkpoint_that_fails_dropping_the_kept_generations_ends_its_collection",
+	test_store_tests_a_checkpoint_that_fails_dropping_the_kept_generations_ends_its_collection},
 };
 
 PG_FUNCTION_INFO_V1(doltgres_cport_test_store);

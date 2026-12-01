@@ -13,6 +13,9 @@
 // limitations under the License.
 
 //! Dolt's integration-tests/bats/merge.bats, ported at Dolt 614771d742.
+//!
+//! The fork's replacement, without the scripts of MySQL's own features, which Postgres doesn't have, for
+//! Doltgrust's crates/tests/tests/scripts/bats_merge.rs at 1cc06b328cd9.
 
 use harness::oid::*;
 use harness::script::Cell::{Any, Text as T};
@@ -40,44 +43,6 @@ fn test_merge() {
                     ..A
                 },
             ],
-            ..S
-        },
-        ScriptTest {
-            name: "merge: db collation non ff merge",
-            intent: "The same database collation change on both sides merges to nothing new.",
-            set_up_script: &[
-                "CREATE DATABASE colldb;",
-            ],
-            assertions: &[
-                ScriptTestAssertion {
-                    query: "SELECT * FROM dolt_merge('other');",
-                    expected: Expected::Rows {
-                        columns: &[Column("hash", TEXT), Column("fast_forward", INT8), Column("conflicts", INT8), Column("message", TEXT)],
-                        rows: &[
-                            &[T(""), T("0"), T("0"), T("Everything up-to-date")],
-                        ],
-                        tag: "SELECT 1",
-                    },
-                    ..A
-                },
-            ],
-            skip: Some("MySQL-only: a database's default collation can't change in Postgres"),
-            ..S
-        },
-        ScriptTest {
-            name: "merge: db collation merge conflict",
-            intent: "Different database collation changes on each side are a conflict.",
-            set_up_script: &[
-                "CREATE DATABASE colldb;",
-            ],
-            assertions: &[
-                ScriptTestAssertion {
-                    query: "SELECT * FROM dolt_merge('other');",
-                    expected: Expected::Error(Diagnostic { code: "22023", message: "database collation conflict", message_contains: true, ..E }),
-                    ..A
-                },
-            ],
-            skip: Some("MySQL-only: a database's default collation can't change in Postgres"),
             ..S
         },
         ScriptTest {

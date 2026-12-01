@@ -1247,6 +1247,17 @@ pg_keep_message_body_0(void *frame_)
 
 		(void) std_fmt_write(&PG_MESSAGE_WRITE_OPS, frame->message.data, &arguments);
 	}
+	if (!info->can_unwind)
+	{
+		char		said[1024];
+
+		if (info->location != NULL)
+			snprintf(said, sizeof(said), "panicked at %s:%u:%u:\n%.*s\n", info->location->file,
+					 info->location->line, info->location->col, (int) Min(len, (size_t) 768), text_);
+		else
+			snprintf(said, sizeof(said), "panicked:\n%.*s\n", (int) Min(len, (size_t) 768), text_);
+		pg_calls_write_stderr(said);
+	}
 	frame->message_live = false;
 	std_RwLockWriteGuard_drop(&frame->message);
 }
@@ -1261,7 +1272,12 @@ pg_keep_message_pad_0(void *frame_)
 		std_RwLockWriteGuard_drop(&frame->message);
 }
 
-/* pg_keep_message is the panic hook: it keeps a panic's message and location for the entry's report and prints nothing. */
+/*
+ * pg_keep_message is the panic hook: it keeps a panic's message and location
+ * for the entry's report, and for a panic that can't unwind, which no entry
+ * reports since the process aborts, also writes them to the server log
+ * through Postgres' write_stderr (bugs row 554).
+ */
 static void
 pg_keep_message(const StdPanicHookInfo *info)
 {

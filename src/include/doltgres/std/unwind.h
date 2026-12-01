@@ -232,7 +232,19 @@ extern bool std_Caught_downcast_str(const StdCaught *self, const char **text, si
 extern bool std_Caught_downcast_string(const StdCaught *self, const char **text, size_t *len);
 extern void std_Caught_drop(StdCaught *self);
 
-extern bool std_thread_panicking(void);
+
+/*
+ * std_thread_panicking is thread::panicking: whether this backend has a panic
+ * in flight. Rust reads the global count first only to skip its thread-local
+ * read; the global count includes this backend's own, so that alone answers
+ * (bugs row 510).
+ */
+static inline bool
+std_thread_panicking(void)
+{
+	return std_panic_count != 0;
+}
+
 pg_noreturn extern void std_resume_unwind(StdPayload payload, void *box);
 
 /* STD_PANIC panics with a literal message at a line and column of the file's Rust source. */

@@ -1,0 +1,9 @@
+error[E0382]: use of moved value: `tail`
+  --> tests/ui/torn_tail_reused.rs:22:39
+   |
+20 |     let tail = chunks::file::write_appended(io, std::path::Path::new("file"), b"record").unwrap();
+   |         ---- move occurs because `tail` has type `TornTail`, which does not implement the `Copy` trait
+21 |     let next = chunks::file::append(io, tail, b"next");
+   |                                         ---- value moved here
+22 |     drop((next, chunks::file::cut(io, tail)));
+   |                                       ^^^^ value used here after move

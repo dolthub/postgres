@@ -15,8 +15,9 @@
 # Reads of an unfolded table whose rows spilled: a key fetch checks only its
 # own key's spilled versions, not every version of the chunk that holds it,
 # whether the keys it fetches scatter over chunks or share one, which it walks
-# once; and a sequential read builds each spill file's name once, not once a
-# row (bugs rows 479 and 429).
+# once; and a sequential read builds each spill file's name, and the spills'
+# directory's path, no more than once a file, not once a row (bugs rows 479,
+# 429, and 513).
 
 use strict;
 use warnings FATAL => 'all';
@@ -140,6 +141,23 @@ cmp_ok(
 	'<',
 	$rows / 10,
 	'the sequential read builds each spill file\'s name once, not once a row (row 429)'
+);
+
+my ($dirs_before, $dirs_read, $dirs_after) = split /\n/,
+  $node->safe_psql(
+	'postgres',
+	"SET enable_indexscan = off; SET enable_bitmapscan = off; SET enable_indexonlyscan = off; SELECT doltgres_test_spill_reads(7); SELECT count(*) FROM spilled; SELECT doltgres_test_spill_reads(7)"
+  );
+note(
+	"the sequential read of $rows rows built ",
+	$dirs_after - $dirs_before,
+	' paths of the spills\' directory');
+is($dirs_read, $rows, 'the sequential read reads every row again');
+cmp_ok(
+	$dirs_after - $dirs_before,
+	'<',
+	$rows / 10,
+	'the sequential read builds the spills\' directory\'s path no more than once a spill file, not once a row (row 513)'
 );
 
 $node->stop;

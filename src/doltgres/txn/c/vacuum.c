@@ -19,7 +19,8 @@
  * delta's free space map took that no layer maps, freed once their takers'
  * transactions have ended with the heap bytes their takes lowered, and
  * logged for a logged storage as a TidsFreed record, whose redo gives them
- * back on a standby and in recovery.
+ * back on a standby and in recovery, and its cut of an empty tail off a
+ * storage's end, logged as a TidsTruncated record (bugs row 590).
  */
 #ifndef FRONTEND
 #include "postgres.h"
@@ -48,13 +49,6 @@
 #define TXN_MEMTABLE_MAP_TS Unit
 #define TXN_MEMTABLE_MAP_KEPT_OUT
 #define TXN_MEMTABLE_MAP_KEPT_IN
-#define TXN_MEMTABLE_MAP_DECLARE
-#include "doltgres/txn/memtable/map_template.h"
-
-/* The map-only prepare whose closure answers whether it gave back. */
-#define TXN_MEMTABLE_MAP_RS Bool
-#define TXN_MEMTABLE_MAP_RETURNS bool
-#define TXN_MEMTABLE_MAP_RESULT_PARAMS , bool *result, HostError *error
 #define TXN_MEMTABLE_MAP_DECLARE
 #include "doltgres/txn/memtable/map_template.h"
 
@@ -230,6 +224,7 @@ txn_vacuum_first(bool has_below, const StdVec *below, uint32 block, const TxnBas
 /* txn_vacuum_holds reports whether a row version holds a tuple id. */
 static bool
 txn_vacuum_holds(TxnMemtableVersionVersion *version, uint64 tid)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnVisibleRowVersion row;
 
@@ -253,12 +248,11 @@ typedef struct txn_vacuum_mapped_frame_t
 	bool		value_live;
 	StdVec		value;
 	bool	   *result;
-	bool	   *aborted;
 	HostError  *error;
 	bool		ok;
 } txn_vacuum_mapped_frame_t;
 
-/* txn_vacuum_mapped_body looks for the tuple id in its key's chain, then in the base's tuple id tree. */
+/* txn_vacuum_mapped_body looks for the tuple id in its key's chain, in a version no take-out names (bugs row 557), then in the base's tuple id tree. */
 static void
 txn_vacuum_mapped_body(void *frame_)
 {
@@ -276,24 +270,18 @@ txn_vacuum_mapped_body(void *frame_)
 		if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 			return;
 		frame->hold_live = true;
+		host_delta_Hold_keep(&frame->hold);
+		host_delta_Hold_held(&frame->hold);
 		if (!txn_memtable_table_versions(frame->io, &frame->hold, frame->record, frame->key.ptr, frame->key.len,
 										 &frame->versions, frame->error))
 			return;
 		frame->versions_live = true;
 		for (size_t i = 0; i < frame->versions.len; i++)
 		{
-			TxnMemtableVersionVersion *version = &STD_VEC_AT(&frame->versions, TxnMemtableVersionVersion, i);
-			HostStatus	status;
-
-			if (!txn_vacuum_holds(version, frame->tid))
+			if (!txn_vacuum_holds(&STD_VEC_AT(&frame->versions, TxnMemtableVersionVersion, i), frame->tid) ||
+				txn_memtable_table_taken_out(frame->versions.ptr, i, tid, false, 0))
 				continue;
 			*frame->result = true;
-			if (frame->aborted != NULL)
-			{
-				if (!txn_outcome_outcome(frame->io, version, &status, frame->error))
-					return;
-				*frame->aborted = status == HOST_STATUS_ABORTED;
-			}
 			frame->ok = true;
 			return;
 		}
@@ -332,7 +320,10 @@ txn_vacuum_mapped_pad(void *frame_)
 	if (frame->versions_live)
 		txn_memtable_version_versions_drop(&frame->versions, 0);
 	if (frame->hold_live)
+	{
+		host_delta_Hold_held(&frame->hold);
 		host_delta_Hold_drop(&frame->hold);
+	}
 	if (frame->key_live)
 		std_vec_free_Checked(&frame->key, 1, 1);
 	frame->value_live = frame->versions_live = frame->hold_live = frame->key_live = false;
@@ -342,18 +333,14 @@ txn_vacuum_mapped_pad(void *frame_)
  * txn_vacuum_mapped reports whether a layer maps a tuple id: a version of the
  * key the delta's tuple id table names for it that holds it, an aborted
  * writer's too until a fold's logged decision drops it (bugs row 432), or a
- * pair of the base's tuple id tree, NULL for none; and, given aborted,
- * whether the version that maps it is an aborted writer's.
+ * pair of the base's tuple id tree, NULL for none.
  */
 static bool
 txn_vacuum_mapped(HostIoIo *io, TreesStoreNodeStore store, HostSharedRecord record, const TreesStoreTree *tuple_ids,
-				  uint64 tid, bool *result, bool *aborted, HostError *error)
+				  uint64 tid, bool *result, HostError *error)
 {
 	txn_vacuum_mapped_frame_t frame = {.io = io, .store = store, .record = record, .tuple_ids = tuple_ids, .tid = tid,
-	.result = result, .aborted = aborted, .error = error};
-
-	if (aborted != NULL)
-		*aborted = false;
+	.result = result, .error = error};
 
 	std_landing(&frame, txn_vacuum_mapped_body, txn_vacuum_mapped_pad);
 	txn_vacuum_mapped_pad(&frame);
@@ -668,6 +655,7 @@ txn_vacuum_leaving_pad(void *frame_)
 /* txn_vacuum_leaving_body is leaving's body. */
 static void
 txn_vacuum_leaving_body(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_vacuum_leaving_frame_t *frame = frame_;
 	HostRow		taken = {0};
@@ -900,7 +888,6 @@ typedef struct txn_vacuum_block_frame_t
 	StdVec		free;
 	StdVec	   *result;
 	bool		result_live;
-	bool	   *left_aborted;
 	HostError  *error;
 	bool		ok;
 } txn_vacuum_block_frame_t;
@@ -932,8 +919,40 @@ txn_vacuum_contains(const StdVec *tids, uint64 tid)
 }
 
 /*
- * txn_vacuum_block_body finds the block's taken offsets no running taker or
- * layer holds, then reads them again for their parts.
+ * txn_vacuum_pruning reports whether a prune whose transaction still runs has
+ * marked a take's tuple id: the prune takes the dead version out after its
+ * marker, so a fold between them leaves the tuple id unmapped with its bytes
+ * already given back, and VACUUM leaves it, a take's or a pending one, until
+ * the prune's transaction ends, as heap's VACUUM leaves a page a prune holds
+ * (bugs row 545).
+ */
+static bool
+txn_vacuum_pruning(HostIoIo *io, HostSharedRecord record, uint64 tid, bool *result, HostError *error)
+{
+	StdVec		pruners;
+	HostRow		row = {tid};
+
+	*result = false;
+	if (!txn_memtable_map_pruners(io, record, (uint32) (tid >> 16), row, &pruners, error))
+		return false;
+	for (size_t i = 0; i < pruners.len && !*result; i++)
+	{
+		HostXid		pruner = {STD_VEC_AT(&pruners, uint64, i)};
+
+		if (!host_in_progress(HOST_IO_IO_IO_DOORS(io), pruner, result, error))
+		{
+			std_vec_free_Checked(&pruners, sizeof(uint64), _Alignof(uint64));
+			return false;
+		}
+	}
+	std_vec_free_Checked(&pruners, sizeof(uint64), _Alignof(uint64));
+	return true;
+}
+
+/*
+ * txn_vacuum_block_body finds the block's taken offsets no running taker,
+ * running prune's marker, or layer holds, then reads them again for their
+ * parts.
  */
 static void
 txn_vacuum_block_body(void *frame_)
@@ -962,7 +981,6 @@ txn_vacuum_block_body(void *frame_)
 		HostXid		own = {take->f1.xid};
 		bool		running;
 		bool		mapped;
-		bool		aborted;
 		HostStatus	status;
 
 		if (!host_in_progress(HOST_IO_IO_IO_DOORS(frame->io), top, &running, frame->error))
@@ -976,11 +994,10 @@ txn_vacuum_block_body(void *frame_)
 		if (running || txn_vacuum_spilled(&frame->spilled, take->f0))
 			continue;
 		if (!txn_vacuum_mapped(frame->io, frame->store, frame->record, txn_vacuum_tuple_ids(frame->base), take->f0,
-							   &mapped, &aborted, frame->error))
+							   &mapped, frame->error) ||
+			(!mapped && !txn_vacuum_pruning(frame->io, frame->record, take->f0, &running, frame->error)))
 			return;
-		if (mapped && aborted && frame->left_aborted != NULL)
-			*frame->left_aborted = true;
-		if (!mapped)
+		if (!mapped && !running)
 			std_vec_push_Checked(&frame->free, &take->f0, sizeof(uint64), _Alignof(uint64));
 	}
 	if (frame->free.len > 0)
@@ -1033,16 +1050,14 @@ txn_vacuum_block_pad(void *frame_)
  * txn_vacuum_block_never_held returns the tuple ids of one block that
  * never_held finds, with the heap bytes each take lowered, the ender a fold's
  * drop stored, 0 for none, and the conflict horizon its free logs: that
- * ender, 0 for the take's own writer; given left_aborted, it sets it when it
- * leaves a tuple id only an aborted writer's version maps.
+ * ender, 0 for the take's own writer.
  */
 static bool
 txn_vacuum_block_never_held(HostIoIo *io, TreesStoreNodeStore store, HostSharedRecord record, const TxnBaseBase *base,
-							uint32 block, const TxnInsertPage *page, StdVec *result, bool *left_aborted,
-							HostError *error)
+							uint32 block, const TxnInsertPage *page, StdVec *result, HostError *error)
 {
 	txn_vacuum_block_frame_t frame = {.io = io, .store = store, .record = record, .base = base, .block = block,
-	.page = page, .result = result, .left_aborted = left_aborted, .error = error};
+	.page = page, .result = result, .error = error};
 
 	std_landing(&frame, txn_vacuum_block_body, txn_vacuum_block_pad);
 	txn_vacuum_block_pad(&frame);
@@ -1243,8 +1258,9 @@ typedef struct txn_vacuum_pended_frame_t
 } txn_vacuum_pended_frame_t;
 
 /*
- * txn_vacuum_pended_body adds each pending tuple id no layer maps and the map
- * doesn't hold free, or merges it into a found one.
+ * txn_vacuum_pended_body adds each pending tuple id no layer maps, the map
+ * doesn't hold free, and no running prune's marker names, or merges it into a
+ * found one.
  */
 static void
 txn_vacuum_pended_body(void *frame_)
@@ -1279,10 +1295,13 @@ txn_vacuum_pended_body(void *frame_)
 			continue;
 		}
 		if (!txn_vacuum_mapped(frame->io, frame->store, host_shared_Held_record(frame->held),
-							   txn_vacuum_tuple_ids(frame->base), pending->tid, &skip, NULL, frame->error))
+							   txn_vacuum_tuple_ids(frame->base), pending->tid, &skip, frame->error))
 			return;
 		if (!skip && !txn_vacuum_frees(frame->io, frame->store, frame->held, frame->base, pending->tid, PG_UINT64_MAX,
 									   &skip, frame->error))
+			return;
+		if (!skip &&
+			!txn_vacuum_pruning(frame->io, host_shared_Held_record(frame->held), pending->tid, &skip, frame->error))
 			return;
 		if (skip)
 			continue;
@@ -1343,7 +1362,6 @@ typedef struct txn_vacuum_never_held_frame_t
 	const HostSharedHeld *held;
 	const TxnInsertPage *page;
 	const HostSnapshot *horizon;
-	bool	   *left_aborted;
 	bool		base_live;
 	TxnBaseBase base;
 	bool		block_live;
@@ -1401,7 +1419,7 @@ txn_vacuum_never_held_body(void *frame_)
 		if (seek.f1.has_value)
 			std_vec_free_Checked(&seek.f1.value, 1, 1);
 		if (!txn_vacuum_block_never_held(frame->io, frame->store, record, frame->base_live ? &frame->base : NULL,
-										 seek.f0, frame->page, &frame->block, frame->left_aborted, frame->error))
+										 seek.f0, frame->page, &frame->block, frame->error))
 			return;
 		frame->block_live = true;
 		if (txn_state_moved_past(record, generation))
@@ -1481,19 +1499,15 @@ txn_vacuum_never_held_pad(void *frame_)
  * whose checks a fold's install met, moving the base generation, is found
  * again under the newest base. The base's pending tuple ids follow. A tuple
  * id whose row a transaction ended is left until the horizon, a
- * NonVacuumable snapshot, has passed that ender. Given left_aborted, it
- * answers whether it left a tuple id only an aborted writer's version maps,
- * which a fold's logged decision drops (bugs row 432).
+ * NonVacuumable snapshot, has passed that ender.
  */
 bool
 txn_vacuum_never_held(HostIoIo *io, TreesStoreNodeStore store, const HostSharedHeld *held, const TxnInsertPage *page,
-					  const HostSnapshot *horizon, StdVec *result, bool *left_aborted, HostError *error)
+					  const HostSnapshot *horizon, StdVec *result, HostError *error)
 {
 	txn_vacuum_never_held_frame_t frame = {.io = io, .store = store, .held = held, .page = page, .horizon = horizon,
-	.left_aborted = left_aborted, .result = result, .error = error};
+	.result = result, .error = error};
 
-	if (left_aborted != NULL)
-		*left_aborted = false;
 	std_landing(&frame, txn_vacuum_never_held_body, txn_vacuum_never_held_pad);
 	txn_vacuum_never_held_pad(&frame);
 	return frame.ok;
@@ -1556,7 +1570,7 @@ txn_vacuum_spent_body(void *frame_)
 			return;
 		frame->base_live = some;
 		if (!txn_vacuum_block_never_held(frame->io, frame->store, record, some ? &frame->base : NULL, frame->block,
-										 frame->page, &frame->taken, NULL, frame->error))
+										 frame->page, &frame->taken, frame->error))
 			return;
 		frame->taken_live = true;
 		*frame->result = (uint64) frame->taken.len;
@@ -1578,7 +1592,7 @@ txn_vacuum_spent_body(void *frame_)
 				if (taken)
 					continue;
 				if (!txn_vacuum_mapped(frame->io, frame->store, record, txn_vacuum_tuple_ids(&frame->base), tid, &skip,
-									   NULL, frame->error))
+									   frame->error))
 					return;
 				if (!skip && !txn_vacuum_frees(frame->io, frame->store, frame->held, &frame->base, tid, PG_UINT64_MAX,
 											   &skip, frame->error))
@@ -1794,6 +1808,12 @@ typedef struct txn_vacuum_given_closure_2_captures_t
 	StdVec	   *claims;
 
 	/*
+	 * pruner is the top-level xid of the prune whose markers these are, 0 for
+	 * none, each marker's carried xid (bugs row 545).
+	 */
+	uint64		pruner;
+
+	/*
 	 * toast is the TOAST storage's state, set only when the free takes values
 	 * down.
 	 */
@@ -1816,6 +1836,14 @@ typedef struct txn_vacuum_given_closure_2_captures_t
 	 */
 	size_t		from;
 	size_t		given;
+
+	/*
+	 * rowed is the call's takes, counted from from, that each have a rows aim
+	 * right after them, paired, for their marker's take-out, a Vec<usize>,
+	 * ascending (bugs row 557); done is the prepare's answer.
+	 */
+	const StdVec *rowed;
+	bool	   *done;
 } txn_vacuum_given_closure_2_captures_t;
 
 /*
@@ -1840,6 +1868,38 @@ typedef struct txn_vacuum_given_closure_2_frame_t
 	HostError  *error;
 	bool		ok;
 } txn_vacuum_given_closure_2_frame_t;
+
+/* txn_vacuum_aim_of returns the aim of one of given's takes: its place, past the rows aims paired with the takes before it. */
+static size_t
+txn_vacuum_aim_of(const StdVec *rowed, size_t take)
+{
+	size_t		aim = take;
+
+	for (size_t i = 0; i < rowed->len && STD_VEC_AT(rowed, size_t, i) < take; i++)
+		aim++;
+	return aim;
+}
+
+/* txn_vacuum_take_of returns the take a group of given's aims starts or ends at, as aim_of inverts, since no group parts a pair. */
+static size_t
+txn_vacuum_take_of(const StdVec *rowed, size_t aim)
+{
+	size_t		take = aim;
+
+	for (size_t i = 0; i < rowed->len && STD_VEC_AT(rowed, size_t, i) + i + 1 < aim; i++)
+		take--;
+	return take;
+}
+
+/* txn_vacuum_rowed reports whether one of given's takes has a rows aim paired after it. */
+static bool
+txn_vacuum_rowed(const StdVec *rowed, size_t take)
+{
+	for (size_t i = 0; i < rowed->len; i++)
+		if (STD_VEC_AT(rowed, size_t, i) == take)
+			return true;
+	return false;
+}
 
 /*
  * txn_vacuum_given_closure_2_logged encodes the record of the prepare's group
@@ -1880,6 +1940,7 @@ txn_vacuum_given_closure_2_logged(txn_vacuum_given_closure_2_frame_t *frame, siz
 							 sizeof(uint64), _Alignof(uint64));
 	}
 	group.dead = frame->dead;
+	group.pruner = frame->dead.len != 0 ? whole->pruner : 0;
 	group.enders = frame->enders;
 	group.has_values = whole->has_values && last > marked;
 	if (group.has_values)
@@ -1903,6 +1964,7 @@ txn_vacuum_given_closure_2_logged(txn_vacuum_given_closure_2_frame_t *frame, siz
  */
 static void
 txn_vacuum_given_closure_2_body(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_vacuum_given_closure_2_frame_t *frame = frame_;
 	txn_vacuum_given_closure_2_captures_t *c = frame->captures;
@@ -1914,8 +1976,8 @@ txn_vacuum_given_closure_2_body(void *frame_)
 	HostLsn		lsn = c->lsn;
 	size_t		freeing = c->freed->len > 0 || c->clearing;
 	size_t		marked = freeing + c->markers->len;
-	size_t		first = c->from + prepared->first;
-	size_t		last = first + prepared->aims_len;
+	size_t		first = c->from + txn_vacuum_take_of(c->rowed, prepared->first);
+	size_t		last = c->from + txn_vacuum_take_of(c->rowed, prepared->first + prepared->aims_len);
 	TxnMemtableMapTaken taken;
 	TxnStatusRoomed unroomed = {0};
 	txn_vacuum_Read_t *read = c->read;
@@ -2007,8 +2069,9 @@ txn_vacuum_given_closure_2_body(void *frame_)
 		do
 		{
 			map = txn_vacuum_Read_map(read);
-			if (!txn_memtable_map_took_Unit(io, prepared, k - first, wrote, false, unroomed, has_lsn, lsn,
-											true, tid, read->start, read->has_below, read->below.ptr, read->below.len,
+			if (!txn_memtable_map_took_Unit(io, prepared, txn_vacuum_aim_of(c->rowed, k - c->from) - prepared->first,
+											wrote, false, unroomed, has_lsn, lsn, true, tid, read->start, c->pruner,
+											read->has_below, read->below.ptr, read->below.len,
 											reading, txn_vacuum_marked, &step, NULL, txn_vacuum_marker_tuple,
 											(void *) &marker->f0, NULL, txn_vacuum_nothing, NULL, NULL, &taken,
 											frame->error) ||
@@ -2024,11 +2087,26 @@ txn_vacuum_given_closure_2_body(void *frame_)
 		}
 	}
 	txn_memtable_table_unkept(prepared);
+	for (size_t k = Max(first, freeing); k < Min(last, marked); k++)
+	{
+		const std_TupleU64U64_t *marker = &STD_VEC_AT(c->markers, std_TupleU64U64_t, k - freeing);
+		TxnMemtableOp out = {.tag = TXN_MEMTABLE_OP_TAKE_OUT, .u.take_out = {marker->f0}};
+		TxnMemtableVersionChange change = {.writer = wrote, .op = &out, .lock = TXN_MEMTABLE_LOCK_MODE_UPDATE,
+		.shown = {.tag = TXN_MEMTABLE_VERSION_SHOWN_COMMAND}, .has_lsn = has_lsn, .lsn = lsn};
+		TxnMemtableVersionHandle handle;
+
+		if (STD_VEC_AT(c->claims, txn_vacuum_TupleU64Bool_t, k - freeing).f1 &&
+			txn_vacuum_rowed(c->rowed, k - c->from) &&
+			!txn_memtable_table_finish_row(io, prepared, txn_vacuum_aim_of(c->rowed, k - c->from) + 1 - prepared->first,
+										   &change, false, unroomed, &handle, frame->error))
+			return;
+	}
 	for (size_t k = Max(first, marked); c->toast != NULL && k < last; k++)
 	{
 		TxnVacuumDown *down = &STD_VEC_AT(c->downs, TxnVacuumDown, k - marked);
 
-		if (!txn_memtable_map_finish_Unit(io, prepared, k - first, wrote, false, unroomed, has_lsn, lsn,
+		if (!txn_memtable_map_finish_Unit(io, prepared, txn_vacuum_aim_of(c->rowed, k - c->from) - prepared->first,
+										  wrote, false, unroomed, has_lsn, lsn,
 										  down->has_based, down->based.ptr, down->based.len, NULL, txn_vacuum_taken_down,
 										  &down->by, NULL, txn_vacuum_nothing, NULL, NULL, &taken, frame->error))
 			return;
@@ -2066,13 +2144,13 @@ txn_vacuum_given_closure_2_pad(void *frame_)
 	txn_memtable_table_unkept(frame->prepared);
 }
 
-/* txn_vacuum_given_closure_2 is given's prepare's closure. */
+/* txn_vacuum_given_closure_2 is given's prepare's closure, answering through the captures' done. */
 static bool
-txn_vacuum_given_closure_2(void *captures, HostIoIo *io, TxnMemtableTablePreparedState *prepared, bool *result,
-						   HostError *error)
+txn_vacuum_given_closure_2(void *captures, HostIoIo *io, TxnMemtableTablePreparedState *prepared, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_vacuum_given_closure_2_frame_t frame = {.captures = captures, .io = io, .prepared = prepared,
-	.result = result, .error = error};
+	.result = ((txn_vacuum_given_closure_2_captures_t *) captures)->done, .error = error};
 
 	std_landing(&frame, txn_vacuum_given_closure_2_body, txn_vacuum_given_closure_2_pad);
 	if (frame.window_live && !frame.ok)
@@ -2091,6 +2169,14 @@ typedef struct txn_vacuum_given_frame_t
 	StdVec		markers;
 	bool		takes_live;
 	StdVec		takes;
+	/* keys is a Vec<Vec<u8>>: the rows aims' keys, which rows lends. */
+	bool		keys_live;
+	StdVec		keys;
+	/* rows is a Vec<(&[u8], usize)>: each rows aim's key and need. */
+	bool		rows_live;
+	StdVec		rows;
+	bool		rowed_live;
+	StdVec		rowed;
 	size_t	   *from;
 	bool	   *done;
 	StdVec	   *claims;
@@ -2098,7 +2184,58 @@ typedef struct txn_vacuum_given_frame_t
 	bool		ok;
 } txn_vacuum_given_frame_t;
 
-/* txn_vacuum_given_body forms the markers and the takes of the parts from the call's first, and runs the map prepare. */
+/*
+ * txn_vacuum_given_rows readies, for a windowed call, a rows aim right after
+ * each of its markers' takes whose tuple id the tuple id table maps, for the
+ * take-out its claim pushes in the record's window (bugs row 557).
+ */
+static bool
+txn_vacuum_given_rows(txn_vacuum_given_frame_t *frame)
+{
+	txn_vacuum_given_closure_2_captures_t *c = &frame->captures;
+	size_t		freeing = c->freed->len > 0 || c->clearing;
+	TxnMemtableOp out = {.tag = TXN_MEMTABLE_OP_TAKE_OUT};
+	TxnMemtableVersionWriter none = TXN_MEMTABLE_VERSION_NO_TRANSACTION;
+	TxnMemtableVersionShown shown = {.tag = TXN_MEMTABLE_VERSION_SHOWN_COMMAND};
+	size_t		need = txn_memtable_version_encoded(&none, &out, shown, true, 0);
+
+	std_vec_new(&frame->keys, sizeof(StdVec), _Alignof(StdVec));
+	frame->keys_live = true;
+	std_vec_new(&frame->rows, sizeof(txn_TupleRefSliceU8Usize_t), _Alignof(txn_TupleRefSliceU8Usize_t));
+	frame->rows_live = true;
+	std_vec_new(&frame->rowed, sizeof(size_t), _Alignof(size_t));
+	frame->rowed_live = true;
+	for (size_t i = 0; c->windowed && i < frame->markers.len; i++)
+	{
+		HostRow		tid = {STD_VEC_AT(&frame->markers, std_TupleU64U64_t, i).f0};
+		txn_TupleRefSliceU8Usize_t row = {.f1 = need};
+		size_t		take;
+		bool		some;
+		StdVec		key;
+
+		if (freeing + i < c->from)
+			continue;
+		take = freeing + i - c->from;
+		if (!txn_memtable_tuples_get(frame->io, c->record, tid, &some, &key, frame->error))
+			return false;
+		if (!some)
+			continue;
+		std_vec_push_Checked(&frame->keys, &key, sizeof(StdVec), _Alignof(StdVec));
+		row.f0.ptr = key.ptr;
+		row.f0.len = key.len;
+		std_vec_push_Checked(&frame->rows, &row, sizeof(row), _Alignof(txn_TupleRefSliceU8Usize_t));
+		std_vec_push_Checked(&frame->rowed, &take, sizeof(size_t), _Alignof(size_t));
+	}
+	c->rowed = &frame->rowed;
+	c->done = frame->done;
+	return true;
+}
+
+/*
+ * txn_vacuum_given_body forms the markers and the takes of the parts from
+ * the call's first, and runs the map prepare, a marker's take-out's rows aim
+ * paired after its take (bugs row 557).
+ */
 static void
 txn_vacuum_given_body(void *frame_)
 {
@@ -2137,8 +2274,10 @@ txn_vacuum_given_body(void *frame_)
 
 		std_vec_push_Checked(&frame->takes, &value, sizeof(value), _Alignof(TxnMemtableMapTake));
 	}
-	if (!txn_memtable_map_prepare_Bool(frame->io, frame->takes.ptr, frame->takes.len, txn_vacuum_given_closure_2, c,
-									   NULL, frame->done, frame->error))
+	if (!txn_vacuum_given_rows(frame) ||
+		!txn_memtable_table_readied_paired(frame->io, c->record, frame->rows.ptr, frame->rowed.ptr, frame->rows.len,
+										   frame->takes.ptr, frame->takes.len, txn_vacuum_given_closure_2, c, NULL,
+										   frame->error))
 		return;
 	*frame->from = c->given;
 	frame->ok = true;
@@ -2150,11 +2289,19 @@ txn_vacuum_given_pad(void *frame_)
 {
 	txn_vacuum_given_frame_t *frame = frame_;
 
+	if (frame->rowed_live)
+		std_vec_free_Checked(&frame->rowed, sizeof(size_t), _Alignof(size_t));
+	if (frame->rows_live)
+		std_vec_free_Checked(&frame->rows, sizeof(txn_TupleRefSliceU8Usize_t), _Alignof(txn_TupleRefSliceU8Usize_t));
+	for (size_t k = 0; frame->keys_live && k < frame->keys.len; k++)
+		std_vec_free_Checked(&STD_VEC_AT(&frame->keys, StdVec, k), 1, 1);
+	if (frame->keys_live)
+		std_vec_free_Checked(&frame->keys, sizeof(StdVec), _Alignof(StdVec));
 	if (frame->takes_live)
 		std_vec_free_Checked(&frame->takes, sizeof(TxnMemtableMapTake), _Alignof(TxnMemtableMapTake));
 	if (frame->markers_live)
 		std_vec_free_Checked(&frame->markers, sizeof(std_TupleU64U64_t), _Alignof(std_TupleU64U64_t));
-	frame->takes_live = frame->markers_live = false;
+	frame->rowed_live = frame->rows_live = frame->keys_live = frame->takes_live = frame->markers_live = false;
 }
 
 /*
@@ -2227,6 +2374,7 @@ typedef struct txn_vacuum_freed_frame_t
 	const TxnVacuumFreed *tids;
 	size_t		tids_len;
 	bool		dead;
+	uint64		pruner;
 	bool		kept_live;
 	StdVec		kept;
 	bool		runs_live;
@@ -2356,12 +2504,12 @@ txn_vacuum_freed_block(txn_vacuum_freed_frame_t *frame, const std_TupleU32U16U16
 	{
 		txn_vacuum_given_closure_2_captures_t captures = {.record = record, .block = block, .read = &frame->read,
 			.page = frame->page, .freed = frame->dead ? &none : &these, .toast = toasted ? &toast_record : NULL,
-		.downs = &frame->downs, .windowed = true};
+		.downs = &frame->downs, .windowed = true, .pruner = frame->pruner};
 		bool		has_mark = false;
 		bool		done;
 		TxnRecordTidsFreed whole = {.storage = frame->storage, .horizon = horizon,
 			.runs = frame->dead ? none : these, .dead = frame->dead ? these : none, .enders = frame->enders,
-		.has_values = toasted, .values = {.f0 = frame->toast_storage, .f1 = frame->counts}};
+		.has_values = toasted, .values = {.f0 = frame->toast_storage, .f1 = frame->counts}, .pruner = frame->pruner};
 
 		frame->read.io = frame->io;
 		frame->read.store = frame->store;
@@ -2478,11 +2626,12 @@ txn_vacuum_freed_pad(void *frame_)
 bool
 txn_vacuum_freed(HostIoIo *io, TreesStoreNodeStore store, const HostSharedHeld *held, const HostSharedHeld *toast,
 				 HostStorage toast_storage, HostStorage storage, bool logged, const TxnInsertPage *page,
-				 const TxnVacuumFreed *tids, size_t tids_len, bool dead, StdVec *result, HostError *error)
+				 const TxnVacuumFreed *tids, size_t tids_len, bool dead, uint64 pruner, StdVec *result,
+				 HostError *error)
 {
 	txn_vacuum_freed_frame_t frame = {.io = io, .store = store, .held = held, .toast = toast,
 		.toast_storage = toast_storage, .storage = storage, .logged = logged, .page = page, .tids = tids,
-	.tids_len = tids_len, .dead = dead, .result = result, .error = error};
+	.tids_len = tids_len, .dead = dead, .pruner = pruner, .result = result, .error = error};
 
 	std_landing(&frame, txn_vacuum_freed_body, txn_vacuum_freed_pad);
 	txn_vacuum_freed_pad(&frame);
@@ -2490,33 +2639,9 @@ txn_vacuum_freed(HostIoIo *io, TreesStoreNodeStore store, const HostSharedHeld *
 }
 
 /*
- * TxnVacuumRemoval is a dead tuple id a prune takes out of its key's chain
- * once its marker claims it: the tuple id, its key, and its version.
- */
-typedef struct TxnVacuumRemoval
-{
-	uint64		tid;
-	StdVec		key;
-	TxnMemtableVersionHandle handle;
-} TxnVacuumRemoval;
-
-/* TXN_VACUUM_REMOVAL is the size and alignment of a prune's removal. */
-#define TXN_VACUUM_REMOVAL sizeof(TxnVacuumRemoval), _Alignof(TxnVacuumRemoval)
-
-/* txn_vacuum_removals_drop frees a prune's removals. */
-static void
-txn_vacuum_removals_drop(StdVec *removals)
-{
-	for (size_t i = 0; i < removals->len; i++)
-		std_vec_free_Checked(&STD_VEC_AT(removals, TxnVacuumRemoval, i).key, 1, 1);
-	std_vec_free_Checked(removals, TXN_VACUUM_REMOVAL);
-}
-
-/*
  * txn_vacuum_pruned_frame_t is pruned's state across its pad: the base, the
  * block's entries, its takers and taken offsets, a key's chain and what the
- * snapshots see of it, the dead tuple ids and their removals, and the claims,
- * each while live.
+ * snapshots see of it, the dead tuple ids, and the claims, each while live.
  */
 typedef struct txn_vacuum_pruned_frame_t
 {
@@ -2531,6 +2656,7 @@ typedef struct txn_vacuum_pruned_frame_t
 	const TxnInsertPage *page;
 	uint32		block;
 	uint64		reserve;
+	uint64		pruner;
 	const TxnVacuumPrune *prune;
 	bool		base_live;
 	TxnBaseBase base;
@@ -2554,12 +2680,8 @@ typedef struct txn_vacuum_pruned_frame_t
 	TxnVisibleSeen seen;
 	bool		dead_live;
 	StdVec		dead;
-	bool		removals_live;
-	StdVec		removals;
 	bool		claimed_live;
 	StdVec		claimed;
-	bool		removed_live;
-	StdVec		removed;
 	txn_vacuum_Read_t read;
 	HostError  *error;
 	bool		ok;
@@ -2574,7 +2696,10 @@ txn_vacuum_pruned_key_drop(txn_vacuum_pruned_frame_t *frame)
 	if (frame->chain_live)
 		txn_memtable_version_versions_drop(&frame->chain, 0);
 	if (frame->hold_live)
+	{
+		host_delta_Hold_held(&frame->hold);
 		host_delta_Hold_drop(&frame->hold);
+	}
 	if (frame->key_live)
 		std_vec_free_Checked(&frame->key, 1, 1);
 	if (frame->value_live)
@@ -2598,14 +2723,15 @@ txn_vacuum_seen_names(const TxnVisibleSeen *seen, uint64 tid)
 
 /*
  * txn_vacuum_pruned_ended answers whether the snapshot's horizon passed a
- * tuple id's row, with its version and its ender's xid.
+ * tuple id's row, with its ender's xid, a row a take-out names being gone
+ * (bugs row 557).
  */
 static bool
-txn_vacuum_pruned_ended(txn_vacuum_pruned_frame_t *frame, uint64 tid, bool *ended,
-						TxnMemtableVersionHandle *handle, uint64 *ender)
+txn_vacuum_pruned_ended(txn_vacuum_pruned_frame_t *frame, uint64 tid, bool *ended, uint64 *ender)
 {
 	HostSharedRecord record = host_shared_Held_record(frame->held);
 	TxnMemtableVersionVersion *version = NULL;
+	HostRow		row = {tid};
 	TxnVisibleRule horizon = {&TXN_VISIBLE_SNAPSHOT_RULE_OPS, frame->prune->horizon};
 	TxnVisibleRule any = {&TXN_VISIBLE_SNAPSHOT_RULE_OPS, frame->prune->any};
 	const TxnVisibleSeenRow *seen;
@@ -2614,6 +2740,8 @@ txn_vacuum_pruned_ended(txn_vacuum_pruned_frame_t *frame, uint64 tid, bool *ende
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return false;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	if (!txn_memtable_table_versions(frame->io, &frame->hold, record, frame->key.ptr, frame->key.len, &frame->chain,
 									 frame->error))
 		return false;
@@ -2621,7 +2749,9 @@ txn_vacuum_pruned_ended(txn_vacuum_pruned_frame_t *frame, uint64 tid, bool *ende
 	for (size_t i = 0; i < frame->chain.len && version == NULL; i++)
 		if (txn_vacuum_holds(&STD_VEC_AT(&frame->chain, TxnMemtableVersionVersion, i), tid))
 			version = &STD_VEC_AT(&frame->chain, TxnMemtableVersionVersion, i);
-	if (version == NULL)
+	if (version == NULL ||
+		txn_memtable_table_taken_out(frame->chain.ptr, (size_t) (version - (TxnMemtableVersionVersion *) frame->chain.ptr),
+									 row, false, 0))
 		return true;
 	if (!txn_visible_seen(frame->io, horizon, frame->chain.ptr, frame->chain.len, NULL, &frame->seen, frame->error))
 		return false;
@@ -2640,7 +2770,6 @@ txn_vacuum_pruned_ended(txn_vacuum_pruned_frame_t *frame, uint64 tid, bool *ende
 		TxnMemtableVersionRecord changed = txn_memtable_version_Version_record(seen->changer);
 
 		*ended = true;
-		*handle = version->handle;
 		*ender = txn_memtable_version_Record_writer(&changed).xid;
 	}
 	return true;
@@ -2658,8 +2787,6 @@ txn_vacuum_pruned_pad(void *frame_)
 	frame->spilled_live = false;
 	if (frame->claimed_live)
 		std_vec_free_Checked(&frame->claimed, sizeof(uint64), _Alignof(uint64));
-	if (frame->removals_live)
-		txn_vacuum_removals_drop(&frame->removals);
 	if (frame->dead_live)
 		txn_vacuum_freed_drop(&frame->dead);
 	if (frame->took_live)
@@ -2673,7 +2800,7 @@ txn_vacuum_pruned_pad(void *frame_)
 	if (frame->base_live)
 		txn_base_Base_drop(&frame->base);
 	txn_vacuum_Read_drop(&frame->read);
-	frame->claimed_live = frame->removals_live = frame->dead_live = frame->took_live = frame->takers_live = false;
+	frame->claimed_live = frame->dead_live = frame->took_live = frame->takers_live = false;
 	frame->newest_live = frame->has_below = frame->base_live = false;
 }
 
@@ -2783,8 +2910,6 @@ txn_vacuum_pruned_body(void *frame_)
 	frame->spilled_live = true;
 	std_vec_new(&frame->dead, sizeof(TxnVacuumFreed), _Alignof(TxnVacuumFreed));
 	frame->dead_live = true;
-	std_vec_new(&frame->removals, TXN_VACUUM_REMOVAL);
-	frame->removals_live = true;
 	if (!txn_vacuum_taken(&frame->takers, frame->has_below, &frame->below, frame->block,
 						  frame->base_live ? &frame->base : NULL, frame->page, &frame->took, frame->error))
 		return;
@@ -2795,7 +2920,6 @@ txn_vacuum_pruned_body(void *frame_)
 		HostRow		tid = {take->f0};
 		bool		paired = false;
 		bool		ended;
-		TxnMemtableVersionHandle handle;
 		uint64		ender;
 
 		if (frame->base_live && frame->base.has_tuple_ids)
@@ -2823,17 +2947,15 @@ txn_vacuum_pruned_body(void *frame_)
 		frame->key_live = some;
 		if (!some)
 			continue;
-		if (!txn_vacuum_pruned_ended(frame, take->f0, &ended, &handle, &ender))
+		if (!txn_vacuum_pruned_ended(frame, take->f0, &ended, &ender))
 			return;
+		host_delta_Hold_held(&frame->hold);
 		if (ended)
 		{
 			TxnVacuumFreed dead = {take->f0, take->f2, ender, .f4 = ender == take->f1.xid ? ender | TXN_BASE_OWN : ender};
-			TxnVacuumRemoval removal = {take->f0, frame->key, handle};
 
 			std_vec_new(&dead.f3, TXN_VACUUM_ID);
 			std_vec_push_Checked(&frame->dead, &dead, sizeof(dead), _Alignof(TxnVacuumFreed));
-			std_vec_push_Checked(&frame->removals, &removal, TXN_VACUUM_REMOVAL);
-			frame->key_live = false;
 		}
 		txn_vacuum_pruned_key_drop(frame);
 	}
@@ -2842,25 +2964,12 @@ txn_vacuum_pruned_body(void *frame_)
 		HostStorage none = {0};
 
 		if (!txn_vacuum_freed(frame->io, frame->store, frame->held, NULL, none, frame->storage, frame->logged,
-							  frame->page, frame->dead.ptr, frame->dead.len, true, &frame->claimed, frame->error))
+							  frame->page, frame->dead.ptr, frame->dead.len, true, frame->pruner, &frame->claimed,
+							  frame->error))
 			return;
 		frame->claimed_live = true;
 		if (!host_pause(HOST_SHARED_IO_PAUSES(frame->io), "doltgres-prune-marked", frame->error))
 			return;
-		for (size_t i = 0; i < frame->removals.len; i++)
-		{
-			TxnVacuumRemoval *removal = &STD_VEC_AT(&frame->removals, TxnVacuumRemoval, i);
-			bool		claimed = false;
-
-			for (size_t at = 0; at < frame->claimed.len && !claimed; at++)
-				claimed = STD_VEC_AT(&frame->claimed, uint64, at) == removal->tid;
-			if (!claimed)
-				continue;
-			if (!txn_memtable_table_removed(&TXN_MEMTABLE_TABLE_ROWS_TREE_OPS, frame->io, record, removal->key.ptr,
-											removal->key.len, &removal->handle, 1, &frame->removed, frame->error))
-				return;
-			std_vec_free_Checked(&frame->removed, sizeof(bool), _Alignof(bool));
-		}
 		frame->ok = true;
 		return;
 	}
@@ -2881,11 +2990,11 @@ txn_vacuum_pruned_body(void *frame_)
  */
 bool
 txn_vacuum_pruned(HostIoIo *io, TreesStoreNodeStore store, const HostSharedHeld *held, HostStorage storage,
-				  bool logged, const TxnInsertPage *page, uint32 block, uint64 reserve, const TxnVacuumPrune *prune,
-				  HostError *error)
+				  bool logged, const TxnInsertPage *page, uint32 block, uint64 reserve, uint64 pruner,
+				  const TxnVacuumPrune *prune, HostError *error)
 {
 	txn_vacuum_pruned_frame_t frame = {.io = io, .store = store, .held = held, .storage = storage, .logged = logged,
-	.page = page, .block = block, .reserve = reserve, .prune = prune, .error = error};
+	.page = page, .block = block, .reserve = reserve, .pruner = pruner, .prune = prune, .error = error};
 
 	std_landing(&frame, txn_vacuum_pruned_body, txn_vacuum_pruned_pad);
 	txn_vacuum_pruned_pad(&frame);
@@ -2894,7 +3003,7 @@ txn_vacuum_pruned(HostIoIo *io, TreesStoreNodeStore store, const HostSharedHeld 
 
 /*
  * txn_vacuum_holding_frame_t is holding's state across its pad: the key, its
- * hold, its chain, and a removal's answer, each while live.
+ * hold, and its chain, each while live.
  */
 typedef struct txn_vacuum_holding_frame_t
 {
@@ -2908,6 +3017,8 @@ typedef struct txn_vacuum_holding_frame_t
 	 */
 	const uint64 *ender;
 	bool		unhold;
+	/* lsn is the free's record's end, which an unhold's take-out carries. */
+	uint64		lsn;
 	bool		key_live;
 	StdVec		key;
 	bool		hold_live;
@@ -2916,17 +3027,33 @@ typedef struct txn_vacuum_holding_frame_t
 	StdVec		chain;
 	bool		seen_live;
 	TxnVisibleSeen seen;
-	bool		removed_live;
-	StdVec		removed;
 	bool	   *result;
 	HostError  *error;
 	bool		ok;
 } txn_vacuum_holding_frame_t;
 
+/* txn_vacuum_holding_released drops what holding sees of the chain, the chain, and its hold, while live. */
+static void
+txn_vacuum_holding_released(txn_vacuum_holding_frame_t *frame)
+{
+	if (frame->seen_live)
+		txn_visible_Seen_drop(&frame->seen);
+	if (frame->chain_live)
+		txn_memtable_version_versions_drop(&frame->chain, 0);
+	if (frame->hold_live)
+	{
+		host_delta_Hold_held(&frame->hold);
+		host_delta_Hold_drop(&frame->hold);
+	}
+	frame->seen_live = frame->chain_live = frame->hold_live = false;
+}
+
 /*
  * txn_vacuum_holding_body finds the version holding the tuple id, the one
- * whose row a stored ender ended when it has one, and, to unhold it, takes it
- * out and takes back its count.
+ * whose row a stored ender ended when it has one, none when a take-out names
+ * it, and, to unhold it, pushes a take-out of it at the free's record's end
+ * once its hold is dropped, so the push's wait for room holds no page (PLAN's
+ * take-out versions, bugs row 557).
  */
 static void
 txn_vacuum_holding_body(void *frame_)
@@ -2948,6 +3075,8 @@ txn_vacuum_holding_body(void *frame_)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	if (!txn_memtable_table_versions(frame->io, &frame->hold, frame->record, frame->key.ptr, frame->key.len,
 									 &frame->chain, frame->error))
 		return;
@@ -2990,13 +3119,24 @@ txn_vacuum_holding_body(void *frame_)
 				version = row->row.version;
 		}
 	}
+	if (version != NULL &&
+		txn_memtable_table_taken_out(frame->chain.ptr,
+									 (size_t) (version - (TxnMemtableVersionVersion *) frame->chain.ptr), tid,
+									 false, 0))
+		version = NULL;
 	*frame->result = version != NULL;
 	if (version != NULL && frame->unhold)
 	{
-		if (!txn_memtable_table_removed(&TXN_MEMTABLE_TABLE_ROWS_TREE_OPS, frame->io, frame->record, frame->key.ptr,
-										frame->key.len, &version->handle, 1, &frame->removed, frame->error))
+		TxnMemtableOp out = {.tag = TXN_MEMTABLE_OP_TAKE_OUT, .u.take_out = tid};
+		TxnMemtableVersionChange change = {.writer = TXN_MEMTABLE_VERSION_NO_TRANSACTION, .op = &out,
+			.lock = TXN_MEMTABLE_LOCK_MODE_UPDATE, .shown = {.tag = TXN_MEMTABLE_VERSION_SHOWN_COMMAND},
+		.has_lsn = true, .lsn = frame->lsn};
+		TxnMemtableVersionHandle handle;
+
+		txn_vacuum_holding_released(frame);
+		if (!txn_memtable_table_push(frame->io, frame->record, frame->key.ptr, frame->key.len, &change, &handle,
+									 frame->error))
 			return;
-		frame->removed_live = true;
 	}
 	frame->ok = true;
 }
@@ -3007,32 +3147,25 @@ txn_vacuum_holding_pad(void *frame_)
 {
 	txn_vacuum_holding_frame_t *frame = frame_;
 
-	if (frame->removed_live)
-		std_vec_free_Checked(&frame->removed, sizeof(bool), _Alignof(bool));
-	if (frame->seen_live)
-		txn_visible_Seen_drop(&frame->seen);
-	if (frame->chain_live)
-		txn_memtable_version_versions_drop(&frame->chain, 0);
-	if (frame->hold_live)
-		host_delta_Hold_drop(&frame->hold);
+	txn_vacuum_holding_released(frame);
 	if (frame->key_live)
 		std_vec_free_Checked(&frame->key, 1, 1);
-	frame->removed_live = frame->seen_live = frame->chain_live = frame->hold_live = frame->key_live = false;
+	frame->key_live = false;
 }
 
 /*
  * txn_vacuum_holding finds the row version that holds a tuple id, in the
  * chain of the key its tuple id table names for it, one whose row a stored
- * ender ended when ender isn't NULL, reporting whether one does, and to
- * unhold it takes it out of its key's chain, taking back its count at its
- * writer's entry when this removal took it out.
+ * ender ended when ender isn't NULL and that no take-out names, reporting
+ * whether one does, and to unhold it pushes a take-out of it at a free's
+ * record's end lsn (PLAN's take-out versions, bugs row 557).
  */
 static bool
-txn_vacuum_holding(HostIoIo *io, HostSharedRecord record, uint64 tid, const uint64 *ender, bool unhold, bool *result,
-				   HostError *error)
+txn_vacuum_holding(HostIoIo *io, HostSharedRecord record, uint64 tid, const uint64 *ender, bool unhold, uint64 lsn,
+				   bool *result, HostError *error)
 {
 	txn_vacuum_holding_frame_t frame = {.io = io, .record = record, .tid = tid, .ender = ender, .unhold = unhold,
-	.result = result, .error = error};
+	.lsn = lsn, .result = result, .error = error};
 
 	std_landing(&frame, txn_vacuum_holding_body, txn_vacuum_holding_pad);
 	txn_vacuum_holding_pad(&frame);
@@ -3040,22 +3173,24 @@ txn_vacuum_holding(HostIoIo *io, HostSharedRecord record, uint64 tid, const uint
 }
 
 /*
- * txn_vacuum_unheld takes out of its key's chain the row version that holds a
- * tuple id, if one does, taking back its count; with a stored ender, only the
- * version of the freed incarnation, whose row that ender ended, so a later
- * take of the tuple id a lagging standby already replayed is passed over
- * (bugs row 320). An ender of 0 takes out nothing, since every such free's
- * incarnation, an aborted row nothing ended, a fold already dropped, on the
- * primary and at the standby's same point.
+ * txn_vacuum_unheld pushes, at a free's record's end lsn, a take-out of the
+ * row version that holds a tuple id, if one does (PLAN's take-out versions,
+ * bugs row 557); with a stored ender, only of the version of the freed
+ * incarnation, whose row that ender ended, so a later take of the tuple id a
+ * lagging standby already replayed is passed over (bugs row 320). An ender of
+ * 0 takes out nothing, since every such free's incarnation, an aborted row
+ * nothing ended, a fold already dropped, on the primary and at the standby's
+ * same point.
  */
 static bool
-txn_vacuum_unheld(HostIoIo *io, HostSharedRecord record, uint64 tid, const uint64 *ender, HostError *error)
+txn_vacuum_unheld(HostIoIo *io, HostSharedRecord record, uint64 tid, const uint64 *ender, uint64 lsn,
+				  HostError *error)
 {
 	bool		found;
 
 	if (ender != NULL && *ender == 0)
 		return true;
-	return txn_vacuum_holding(io, record, tid, ender, true, &found, error);
+	return txn_vacuum_holding(io, record, tid, ender, true, lsn, &found, error);
 }
 
 /*
@@ -3065,7 +3200,7 @@ txn_vacuum_unheld(HostIoIo *io, HostSharedRecord record, uint64 tid, const uint6
 bool
 txn_vacuum_held(HostIoIo *io, HostSharedRecord record, uint64 tid, bool *result, HostError *error)
 {
-	return txn_vacuum_holding(io, record, tid, NULL, false, result, error);
+	return txn_vacuum_holding(io, record, tid, NULL, false, 0, result, error);
 }
 
 /* txn_vacuum_dead_ender returns a claimed dead tuple id's stored ender, field 10's after every freed tuple id's, from the free's dead runs, which hold it. */
@@ -3139,7 +3274,7 @@ typedef struct txn_vacuum_taken_out_frame_t
 	bool		ok;
 } txn_vacuum_taken_out_frame_t;
 
-/* txn_vacuum_taken_out_body takes out, block by block, each claimed dead tuple id's version, then each freed one's. */
+/* txn_vacuum_taken_out_body pushes, block by block, a take-out of each claimed dead tuple id's version, then of each freed one's. */
 static void
 txn_vacuum_taken_out_body(void *frame_)
 {
@@ -3158,7 +3293,7 @@ txn_vacuum_taken_out_body(void *frame_)
 		for (size_t i = 0; i < frame->claimed.len; i++)
 			if (!txn_vacuum_unheld(frame->io, record, STD_VEC_AT(&frame->claimed, HostRow, i).f0,
 								   txn_vacuum_dead_ender(frame->freed, STD_VEC_AT(&frame->claimed, HostRow, i).f0),
-								   frame->error))
+								   frame->lsn, frame->error))
 				return;
 		for (size_t i = 0, ender = 0; i < frame->freed->runs.len; i++)
 		{
@@ -3173,7 +3308,7 @@ txn_vacuum_taken_out_body(void *frame_)
 			end = STD_ADD(u16, run->f1, run->f2, 801, 55);
 			for (uint16 at = run->f1; at < end; at++, ender++)
 				if (!txn_vacuum_unheld(frame->io, record, (uint64) block << 16 | at,
-									   &STD_VEC_AT(&frame->freed->enders, uint64, ender), frame->error))
+									   &STD_VEC_AT(&frame->freed->enders, uint64, ender), frame->lsn, frame->error))
 					return;
 		}
 		frame->claimed_live = false;
@@ -3196,10 +3331,12 @@ txn_vacuum_taken_out_pad(void *frame_)
 }
 
 /*
- * txn_vacuum_taken_out does a replayed free's take-outs, as its primary's
- * prune and VACUUM did them: each dead tuple id its marker claimed, a
- * version with the record's LSN holding it, and each freed tuple id, has its
- * row version taken out of its chain.
+ * txn_vacuum_taken_out does a replayed free's take-outs: each dead tuple id
+ * its marker claimed, a version with the record's LSN holding it, and each
+ * freed tuple id has a take-out of its row version pushed at the record's
+ * end, which every reader honors at once and a fold at a point at or past it
+ * drops with the version, so a fold below it reads what its primary's did
+ * (PLAN's take-out versions, bugs row 557).
  */
 bool
 txn_vacuum_taken_out(HostIoIo *io, const HostSharedHeld *held, const TxnRecordTidsFreed *freed, uint64 lsn,
@@ -3225,6 +3362,7 @@ typedef struct txn_vacuum_redo_freed_closure_5_captures_t
 static bool
 txn_vacuum_redo_freed_closure_5(void *captures, HostIoIo *io, TxnMemtableTablePreparedState *prepared,
 								TxnMemtableMapTaken *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_vacuum_redo_freed_closure_5_captures_t *inside = captures;
 	TxnMemtableVersionWriter none = TXN_MEMTABLE_VERSION_NO_TRANSACTION;
@@ -3292,7 +3430,6 @@ txn_vacuum_redo_body(void *frame_)
 {
 	txn_vacuum_redo_frame_t *frame = frame_;
 	HostSharedRecord record = host_shared_Held_record(frame->held);
-	bool		deferring;
 
 	txn_vacuum_blocks(frame->freed, &frame->blocks);
 	frame->blocks_live = true;
@@ -3322,7 +3459,7 @@ txn_vacuum_redo_body(void *frame_)
 			txn_vacuum_given_closure_2_captures_t captures = {.record = record, .block = block, .read = &frame->read,
 				.page = frame->page, .freed = &frame->runs,
 				.clearing = frame->freed->has_cleared && frame->freed->cleared == block, .has_lsn = true,
-			.lsn = frame->lsn};
+			.lsn = frame->lsn, .pruner = frame->freed->pruner};
 
 			frame->read.io = frame->io;
 			frame->read.store = frame->store;
@@ -3383,9 +3520,7 @@ txn_vacuum_redo_body(void *frame_)
 			frame->has_based = false;
 		}
 	}
-	if (!txn_state_deferring(frame->io, frame->held, frame->lsn, &deferring, frame->error))
-		return;
-	frame->ok = deferring || (frame->run != NULL && frame->run->applied) ||
+	frame->ok = (frame->run != NULL && frame->run->applied) ||
 		txn_vacuum_taken_out(frame->io, frame->held, frame->freed, frame->lsn, frame->error);
 }
 
@@ -3409,11 +3544,11 @@ txn_vacuum_redo_pad(void *frame_)
  * given back, and its dead runs' bytes with their markers, by given at the
  * record's LSN; a block whose entry's chain holds a version with that LSN is
  * given back already. Its values are taken down unless their map holds the
- * record. Then, unless a standby defers them past its fold point, each dead
- * tuple id whose marker claimed it, and each freed tuple id's row version
- * still there, is taken out of its chain. Past a base the record ends at or
- * before, a block or value whose run holds its take is left out, and the
- * take-outs too (bugs row 401).
+ * record. Then each dead tuple id whose marker claimed it, and each freed
+ * tuple id's row version still there, has a take-out pushed at the record's
+ * end (bugs row 557). Past a base the record ends at or before, a block or
+ * value whose run holds its take is left out, and the take-outs too (bugs row
+ * 401).
  */
 bool
 txn_vacuum_redo_freed(HostIoIo *io, TreesStoreNodeStore store, const HostSharedHeld *held,
@@ -3426,6 +3561,304 @@ txn_vacuum_redo_freed(HostIoIo *io, TreesStoreNodeStore store, const HostSharedH
 	std_landing(&frame, txn_vacuum_redo_body, txn_vacuum_redo_pad);
 	txn_vacuum_redo_pad(&frame);
 	return frame.ok;
+}
+
+/* txn_vacuum_CutStep_t is a cut's then's captures: the state, the counter it lowers to, and the cut's record end. */
+typedef struct txn_vacuum_CutStep_t
+{
+	HostSharedRecord record;
+	uint64		to;
+	HostLsn		truncated;
+} txn_vacuum_CutStep_t;
+
+/* txn_vacuum_cut_removed is a cut's step on its block's entry: the entry removed. */
+static TxnMemtableMapStep
+txn_vacuum_cut_removed(void *captures, bool has_current, const uint8 *current, size_t current_len, StdVec *out)
+{
+	return TXN_MEMTABLE_MAP_STEP_REMOVE;
+}
+
+/* txn_vacuum_cut_lowered is a cut's then, under its block's range lock: the counter lowered to the block's first tuple id. */
+static void
+txn_vacuum_cut_lowered(void *captures)
+{
+	const txn_vacuum_CutStep_t *step = captures;
+
+	txn_state_cut_down(step->record, step->to, step->truncated);
+}
+
+/*
+ * txn_vacuum_cut_closure_0_captures_t is a cut's prepare's closure's
+ * captures: what it read of the block, the counter step, the storage whose
+ * record it logs, none for an unlogged storage and in redo, and redo's record
+ * end, zero outside redo.
+ */
+typedef struct txn_vacuum_cut_closure_0_captures_t
+{
+	const TxnInsertPlaced *placed;
+	txn_vacuum_CutStep_t step;
+	const HostStorage *logging;
+	HostLsn		redone;
+} txn_vacuum_cut_closure_0_captures_t;
+
+/* txn_vacuum_cut_closure_0_frame_t is the closure's state across its pad: its decision, body, and window, while live. */
+typedef struct txn_vacuum_cut_closure_0_frame_t
+{
+	txn_vacuum_cut_closure_0_captures_t *captures;
+	HostIoIo   *io;
+	TxnMemtableTablePreparedState *prepared;
+	TxnMemtableMapDecision decision;
+	bool		decision_live;
+	StdVec		body;
+	bool		body_live;
+	HostDelayCheckpoint window;
+	bool		window_live;
+	TxnMemtableMapTaken *result;
+	HostError  *error;
+	bool		ok;
+} txn_vacuum_cut_closure_0_frame_t;
+
+/*
+ * txn_vacuum_cut_closure_0_body decides the block entry's removal on its kept
+ * range before any window, answering moved with nothing logged when the
+ * entry or the base moved since the read, then, outside redo in a checkpoint
+ * window, logs the cut, when logging, and pushes the removal at the record's
+ * end, its then lowering the counter.
+ */
+static void
+txn_vacuum_cut_closure_0_body(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
+{
+	txn_vacuum_cut_closure_0_frame_t *frame = frame_;
+	txn_vacuum_cut_closure_0_captures_t *c = frame->captures;
+	const TxnInsertPlaced *placed = c->placed;
+	HostIoTakesShort io = HOST_IO_IO_TAKES_SHORT(frame->io);
+	static const char *const pauses[] = {"doltgres-vacuum-cut"};
+	size_t		take = 0;
+	TxnMemtableMapRead read = {.has_entry = placed->has_current,
+		.entry = placed->has_current ? placed->current.ptr : NULL,
+	.entry_len = placed->has_current ? placed->current.len : 0, .generation = placed->base.generation};
+	HostRow		tuple = {c->step.to};
+	TxnStatusRoomed unroomed = {0};
+	bool		has_lsn = c->redone != 0;
+	HostLsn		lsn = c->redone;
+
+	if (!txn_memtable_map_kept(io, frame->prepared, &take, 1, frame->error) ||
+		!txn_memtable_map_decided(frame->prepared, take, c->step.record, placed->has_below, placed->below.ptr,
+								  placed->below.len, &read, txn_vacuum_cut_removed, NULL, &frame->decision,
+								  frame->error))
+		return;
+	frame->decision_live = true;
+	*frame->result = frame->decision.taken;
+	if (frame->decision.taken == TXN_MEMTABLE_MAP_TAKEN_MOVED)
+	{
+		frame->ok = true;
+		return;
+	}
+	if (frame->decision.taken != TXN_MEMTABLE_MAP_TAKEN_TOOK)
+	{
+		*frame->error = txn_vacuum_corrupt();
+		return;
+	}
+	if (c->redone == 0)
+	{
+		if (!host_delay_checkpoint(HOST_IO_IO_IO_DOORS(frame->io), pauses, lengthof(pauses), &frame->window,
+								   frame->error))
+			return;
+		frame->window_live = true;
+	}
+	if (c->logging != NULL)
+	{
+		TxnRecordTidsTruncated record = {.storage = *c->logging, .to = c->step.to};
+
+		txn_record_TidsTruncated_encode(&record, &frame->body);
+		frame->body_live = true;
+		if (!host_wal_insert(HOST_IO_IO_IO_DOORS(frame->io), HOST_WAL_KIND_TIDS_TRUNCATED, frame->body.ptr,
+							 frame->body.len, &lsn, frame->error))
+			return;
+		has_lsn = true;
+	}
+	c->step.truncated = has_lsn ? lsn : 0;
+	if (!txn_memtable_map_decided_finish(io, frame->prepared, take, TXN_MEMTABLE_VERSION_NO_TRANSACTION, false,
+										 unroomed, has_lsn, lsn, &frame->decision, tuple, txn_vacuum_cut_lowered,
+										 &c->step, frame->error))
+		return;
+	if (frame->window_live)
+	{
+		frame->window_live = false;
+		host_DelayCheckpoint_finish(&frame->window);
+	}
+	frame->ok = true;
+}
+
+/* txn_vacuum_cut_closure_0_pad drops the closure's window, body, decision, and kept range, while live. */
+static void
+txn_vacuum_cut_closure_0_pad(void *frame_)
+{
+	txn_vacuum_cut_closure_0_frame_t *frame = frame_;
+
+	if (frame->window_live)
+		host_DelayCheckpoint_drop(&frame->window);
+	if (frame->body_live)
+		std_vec_free_Checked(&frame->body, 1, 1);
+	if (frame->decision_live)
+		txn_memtable_map_Decision_drop(&frame->decision);
+	frame->window_live = frame->body_live = frame->decision_live = false;
+	txn_memtable_table_unkept(frame->prepared);
+}
+
+/* txn_vacuum_cut_closure_0 is a cut's prepare's closure. */
+static bool
+txn_vacuum_cut_closure_0(void *captures, HostIoIo *io, TxnMemtableTablePreparedState *prepared,
+						 TxnMemtableMapTaken *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
+{
+	txn_vacuum_cut_closure_0_frame_t frame = {.captures = captures, .io = io, .prepared = prepared, .result = result,
+	.error = error};
+
+	std_landing(&frame, txn_vacuum_cut_closure_0_body, txn_vacuum_cut_closure_0_pad);
+	if (frame.window_live && !frame.ok)
+		host_DelayCheckpoint_failed(&frame.window, frame.error);
+	txn_vacuum_cut_closure_0_pad(&frame);
+	return frame.ok;
+}
+
+/*
+ * txn_vacuum_cut_take removes a block's free space entry and lowers the
+ * storage's counter to the block's first tuple id in one map-only prepare,
+ * logging the cut for logging's storage, or in redo carrying the record's
+ * end, reading the block again while the take answers moved.
+ */
+static bool
+txn_vacuum_cut_take(HostIoIo *io, TreesStoreNodeStore store, const HostSharedHeld *held, uint32 block,
+					const TxnInsertPage *page, const HostStorage *logging, HostLsn redone, HostError *error)
+{
+	HostSharedRecord record = host_shared_Held_record(held);
+	HostRow		first = {(uint64) block << 16 | 1};
+
+	for (;;)
+	{
+		TxnInsertPlaced placed;
+		TxnMemtableMapTake take;
+		txn_vacuum_cut_closure_0_captures_t inside = {.placed = &placed, .step = {.record = record, .to = first.f0},
+		.logging = logging, .redone = redone};
+		TxnMemtableMapTaken taken;
+		bool		ok;
+
+		if (!txn_insert_Placed_read(io, store, held, first, 0, page, &placed, error))
+			return false;
+		take = txn_insert_Placed_take(&placed, record);
+		ok = txn_memtable_map_prepare_Taken(io, &take, 1, txn_vacuum_cut_closure_0, &inside, NULL, &taken, error);
+		txn_insert_Placed_drop(&placed);
+		if (!ok)
+			return false;
+		if (taken != TXN_MEMTABLE_MAP_TAKEN_MOVED)
+			return true;
+	}
+}
+
+/*
+ * txn_vacuum_emptied reports whether VACUUM freed a block whole: its entry
+ * frees every tuple id the counter handed out on it, the counter's own block's
+ * up to the counter and any other's up to a page's most. A block with no
+ * entry, and one whose entry keeps an offset taken (a dead tuple id's, as
+ * heap's LP_DEAD keeps its page), isn't.
+ */
+static bool
+txn_vacuum_emptied(HostIoIo *io, TreesStoreNodeStore store, const HostSharedHeld *held, const TxnInsertPage *page,
+				   uint64 counter, uint32 block, bool *result, HostError *error)
+{
+	uint16		issued = (uint64) block == counter >> 16 ? (uint16) (counter & 0xFFFF) : (uint16) (page->most + 1);
+	HostRow		first = {(uint64) block << 16 | 1};
+	TxnInsertPlaced placed;
+	TxnFreeSpaceFree entry;
+
+	if (!txn_insert_Placed_read(io, store, held, first, 0, page, &placed, error))
+		return false;
+	*result = placed.has_current;
+	if (*result &&
+		!txn_free_space_Free_decode(placed.current.ptr, placed.current.len, block,
+									(uint64) block == counter >> 16 ? counter : placed.base.fresh_end, page->most,
+									&entry, error))
+	{
+		txn_insert_Placed_drop(&placed);
+		return false;
+	}
+	for (uint16 offset = 1; *result && offset < issued; offset++)
+		*result = txn_free_space_Free_has(&entry, offset);
+	txn_insert_Placed_drop(&placed);
+	return true;
+}
+
+/*
+ * txn_vacuum_counted returns the blocks a tuple id counter's tuple ids reach:
+ * its own block counts once it handed out one of its tuple ids, as heap
+ * extends a relation only for a row (bugs row 590).
+ */
+uint64
+txn_vacuum_counted(uint64 counter)
+{
+	return (counter >> 16) + ((counter & 0xFFFF) > 1);
+}
+
+/*
+ * txn_vacuum_kept returns the blocks a storage's counter reaches and those it
+ * keeps once its empty tail is cut, as heap's count_nondeletable_pages counts
+ * a heap's: each last one VACUUM freed whole goes (bugs row 590).
+ */
+bool
+txn_vacuum_kept(HostIoIo *io, TreesStoreNodeStore store, const HostSharedHeld *held, const TxnInsertPage *page,
+				uint64 *counted, uint64 *result, HostError *error)
+{
+	uint64		counter = txn_state_counter(host_shared_Held_record(held));
+	uint64		blocks = txn_vacuum_counted(counter);
+
+	*counted = blocks;
+	while (blocks > 0)
+	{
+		bool		empty;
+
+		if (!txn_vacuum_emptied(io, store, held, page, counter, (uint32) (blocks - 1), &empty, error))
+			return false;
+		if (!empty)
+			break;
+		blocks--;
+	}
+	*result = blocks;
+	return true;
+}
+
+/*
+ * txn_vacuum_cut cuts a storage's last block, one kept found freed whole,
+ * under the relation's AccessExclusiveLock, as heap's RelationTruncate cuts a
+ * heap's empty pages (bugs row 590): its entry removed and the counter
+ * lowered to its first tuple id, logged as TidsTruncated for a logged
+ * storage. Doltgrust's TxnManager::truncate_tuples lowers its counter to one
+ * past the highest held tuple id instead, as it derives the counter at
+ * restart where the fork saves it, and the fork cuts whole blocks, as heap's
+ * count_nondeletable_pages counts them.
+ */
+bool
+txn_vacuum_cut(HostIoIo *io, TreesStoreNodeStore store, const HostSharedHeld *held, const HostStorage *storage,
+			   bool logged, const TxnInsertPage *page, uint32 block, HostError *error)
+{
+	return txn_vacuum_cut_take(io, store, held, block, page, logged ? storage : NULL, 0, error);
+}
+
+/*
+ * txn_vacuum_redo_truncated replays a VACUUM's cut of a storage's last block:
+ * its entry removed and the counter lowered at the record's end, unless the
+ * state's counter holds a cut at or past the record already, as a counter a
+ * checkpoint saved after it does (bugs row 590).
+ */
+bool
+txn_vacuum_redo_truncated(HostIoIo *io, TreesStoreNodeStore store, const HostSharedHeld *held,
+						  const TxnRecordTidsTruncated *truncated, const TxnInsertPage *page, HostLsn end,
+						  HostError *error)
+{
+	if (end <= txn_state_truncated(host_shared_Held_record(held)))
+		return true;
+	return txn_vacuum_cut_take(io, store, held, (uint32) (truncated->to >> 16), page, NULL, end, error);
 }
 
 #ifdef DOLTGRES_TEST_TXN
@@ -3578,7 +4011,7 @@ txn_vacuum_tests_ended(HostIoIo *io, HostXid xid, bool committed)
 	else
 	{
 		simc_abort(xid);
-		if (!txn_written_aborted(io, 0, &error))
+		if (!txn_written_aborted(io, &error))
 			TXN_VACUUM_TESTS_UNWRAP_FAILED(863, 38, &error);
 	}
 }
@@ -3769,7 +4202,7 @@ txn_vacuum_tests_found(HostIoIo *io, TreesStoreNodeStore store, const HostShared
 	HostError	error;
 	StdVec		found;
 
-	if (!txn_vacuum_never_held(io, store, held, &TXN_VACUUM_TESTS_PAGE, &lent, &found, NULL, &error))
+	if (!txn_vacuum_never_held(io, store, held, &TXN_VACUUM_TESTS_PAGE, &lent, &found, &error))
 		TXN_VACUUM_TESTS_UNWRAP_FAILED(line, col, &error);
 	return found;
 }
@@ -3800,7 +4233,7 @@ txn_vacuum_tests_claimed(HostIoIo *io, TreesStoreNodeStore store, const HostShar
 	StdVec		claimed;
 
 	if (!txn_vacuum_freed(io, store, held, NULL, toast, txn_insert_tests_stored(database), true,
-						  &TXN_VACUUM_TESTS_PAGE, tids, tids_len, dead, &claimed, &error))
+						  &TXN_VACUUM_TESTS_PAGE, tids, tids_len, dead, 0, &claimed, &error))
 		TXN_VACUUM_TESTS_UNWRAP_FAILED(line, col, &error);
 	return claimed;
 }
@@ -4554,7 +4987,7 @@ txn_vacuum_tests_pruning_primary(void *captures, HostIoIo *io, TreesStoreNodeSto
 		STD_OPTION_UNWRAP_FAILED(1193, 44);
 	STD_ASSERT(1194, 13, !block.free.full, "!block.full");
 	STD_ASSERT(1195, 13, !txn_free_space_Free_has(&block.free, 1), "!block.has(1)");
-	STD_ASSERT_EQ_U64(1198, 13, txn_vacuum_tests_versions_len(io, held, 1, 1196, 46, 1197, 88), 1);
+	STD_ASSERT_EQ_U64(1198, 13, txn_vacuum_tests_versions_len(io, held, 1, 1196, 46, 1197, 88), 3);
 	records = txn_vacuum_tests_logged(9436);
 	want = (TxnRecordTidsFreed)
 	{
@@ -4565,7 +4998,8 @@ txn_vacuum_tests_pruning_primary(void *captures, HostIoIo *io, TreesStoreNodeSto
 			.enders =
 		{
 			&updater.f0, 1, 1
-		}
+		},
+			.pruner = next.f0
 	};
 	txn_vacuum_tests_frees_is(1208, 13, &records, wanted, lengthof(wanted));
 	txn_vacuum_tests_logged_free(&records);
@@ -4602,8 +5036,9 @@ txn_vacuum_tests_pruning_replica(void *captures, HostIoIo *io, TreesStoreNodeSto
  * block's full flag, which a replica that redoes the primary's records sets
  * too; the next update of a row on block 0, past every snapshot's horizon,
  * prunes the block first, as heap_page_prune_opt does on a full page: key 1's
- * old version leaves its chain, its 1036 bytes come back with its offset
- * kept, logged with the updater's xid as the conflict horizon, the flag
+ * old version is taken out, a take-out above it in its chain (bugs row 557),
+ * its 1036 bytes come back with its offset kept, logged with the updater's
+ * xid as the conflict horizon and the next updater's as the pruner, the flag
  * clears, and the new row takes (0,8), as heap's does.
  */
 void
@@ -5082,7 +5517,7 @@ txn_vacuum_tests_racing_vacuum(void *captures, HostIoIo *io, HostError *error)
 		every = txn_vacuum_tests_every();
 		lent = simc_Taken_lent(&every);
 		ok = txn_vacuum_never_held(io, TREES_STORE_READER_NODE_STORE(&store), &held, &TXN_VACUUM_TESTS_PAGE, &lent,
-								   &found, NULL, error);
+								   &found, error);
 		simc_Taken_drop(&every);
 	}
 	if (ok)
@@ -5517,7 +5952,7 @@ txn_vacuum_tests_racing_finder(void *captures, HostIoIo *io, HostError *error)
 		every = txn_vacuum_tests_every();
 		lent = simc_Taken_lent(&every);
 		ok = txn_vacuum_never_held(io, TREES_STORE_READER_NODE_STORE(&store), &held, &TXN_VACUUM_TESTS_PAGE, &lent,
-								   &found, NULL, error);
+								   &found, error);
 		simc_Taken_drop(&every);
 	}
 	if (ok)
@@ -5595,7 +6030,7 @@ txn_vacuum_tests_racing_freer(void *captures, HostIoIo *io, HostError *error)
 		TreesStoreReader store = repo_Repo_reader(&repo, HOST_CACHE_PLACEMENT_SERVER, &reading);
 
 		ok = txn_vacuum_freed(io, TREES_STORE_READER_NODE_STORE(&store), &held, NULL, toast,
-							  txn_insert_tests_stored(database), true, &TXN_VACUUM_TESTS_PAGE, &freed, 1, false, &claimed,
+							  txn_insert_tests_stored(database), true, &TXN_VACUUM_TESTS_PAGE, &freed, 1, false, 0, &claimed,
 							  error);
 	}
 	if (ok)
@@ -6182,8 +6617,9 @@ txn_vacuum_tests_spilled_block(void *captures, HostIoIo *io, TreesStoreNodeStore
 	if (!txn_spill_spilled(io, &storage, TXN_WRITTEN_OF_FREE, writer.f0, &spilled, &error))
 		TXN_VACUUM_TESTS_UNWRAP_FAILED(__LINE__, 9, &error);
 	STD_ASSERT(__LINE__, 9, spilled, "spilled(io, &storage, Of::Free, writer).unwrap()");
-	if (!host_delta_hold(io, &hold, &error) ||
-		!txn_memtable_map_versions(&TXN_MEMTABLE_MAP_FREE_TREE_OPS, io, &hold, host_shared_Held_record(held), block,
+	if (!host_delta_hold(io, &hold, &error))
+		TXN_VACUUM_TESTS_UNWRAP_FAILED(__LINE__, 9, &error);
+	if (!txn_memtable_map_versions(&TXN_MEMTABLE_MAP_FREE_TREE_OPS, io, &hold, host_shared_Held_record(held), block,
 								   &chain, &error))
 		TXN_VACUUM_TESTS_UNWRAP_FAILED(__LINE__, 9, &error);
 	STD_ASSERT(__LINE__, 9, chain.len == 0, "the block's takes left the memtable");
@@ -6274,7 +6710,7 @@ test_txn_vacuum_tests_a_drops_ender_goes_on_its_rows_take_not_a_later_take_of_th
 }
 
 
-/* txn_vacuum_tests_holders returns the writers of the row versions in a tuple id's key's chain that hold it, newest first. */
+/* txn_vacuum_tests_holders returns the writers of the row versions in a tuple id's key's chain that hold it and no take-out names, newest first. */
 static StdVec
 txn_vacuum_tests_holders(HostIoIo *io, const HostSharedHeld *held, uint64 tid)
 {
@@ -6288,9 +6724,9 @@ txn_vacuum_tests_holders(HostIoIo *io, const HostSharedHeld *held, uint64 tid)
 	bool		some;
 
 	std_vec_new(&writers, sizeof(uint64), _Alignof(uint64));
-	if (!txn_memtable_tuples_get(io, record, row, &some, &key, &error) || !some ||
-		!host_delta_hold(io, &hold, &error) ||
-		!txn_memtable_table_versions(io, &hold, record, key.ptr, key.len, &chain, &error))
+	if (!txn_memtable_tuples_get(io, record, row, &some, &key, &error) || !some || !host_delta_hold(io, &hold, &error))
+		TXN_VACUUM_TESTS_UNWRAP_FAILED(__LINE__, 9, &error);
+	if (!txn_memtable_table_versions(io, &hold, record, key.ptr, key.len, &chain, &error))
 		TXN_VACUUM_TESTS_UNWRAP_FAILED(__LINE__, 9, &error);
 	for (size_t i = 0; i < chain.len; i++)
 	{
@@ -6298,7 +6734,7 @@ txn_vacuum_tests_holders(HostIoIo *io, const HostSharedHeld *held, uint64 tid)
 		TxnMemtableVersionRecord stored = txn_memtable_version_Version_record(version);
 		uint64		xid = txn_memtable_version_Record_writer(&stored).xid;
 
-		if (txn_vacuum_holds(version, tid))
+		if (txn_vacuum_holds(version, tid) && !txn_memtable_table_taken_out(chain.ptr, i, row, false, 0))
 			std_vec_push_Checked(&writers, &xid, sizeof(uint64), _Alignof(uint64));
 	}
 	txn_memtable_version_versions_drop(&chain, 0);
@@ -6309,9 +6745,9 @@ txn_vacuum_tests_holders(HostIoIo *io, const HostSharedHeld *held, uint64 tid)
 
 /*
  * txn_vacuum_tests_retaken is row 320's same-key case: a row ended by a
- * deleter, its tuple id freed and taken again on the same key, the retake
- * ended by another writer when its captures say so, then the free's take-out
- * as a lagging standby defers it.
+ * deleter, its tuple id freed, the free's take-out at its record's end, then
+ * the tuple id taken again on the same key, the retake ended by another
+ * writer when its captures say so.
  */
 static void
 txn_vacuum_tests_retaken(void *captures, HostIoIo *io, TreesStoreNodeStore store, const HostSharedHeld *held)
@@ -6337,6 +6773,11 @@ txn_vacuum_tests_retaken(void *captures, HostIoIo *io, TreesStoreNodeStore store
 	std_vec_new(&freeing.f3, sizeof(uint32), _Alignof(uint32));
 	claimed = txn_vacuum_tests_claimed(io, store, held, 9473, &freeing, 1, false, __LINE__, 12);
 	std_vec_free_Checked(&claimed, sizeof(uint64), _Alignof(uint64));
+	if (!txn_vacuum_taken_out(io, held, &freed, 1, &error))
+		TXN_VACUUM_TESTS_UNWRAP_FAILED(__LINE__, 9, &error);
+	holders = txn_vacuum_tests_holders(io, held, tid);
+	STD_ASSERT_EQ_U64(__LINE__, 5, holders.len, 0);
+	std_vec_free_Checked(&holders, sizeof(uint64), _Alignof(uint64));
 	STD_ASSERT_EQ_U64(__LINE__, 5, txn_vacuum_tests_inserted(io, store, held, 9473, 1, 100, retaker), tid);
 	txn_vacuum_tests_ended(io, retaker, true);
 	if (*ended)
@@ -6345,21 +6786,16 @@ txn_vacuum_tests_retaken(void *captures, HostIoIo *io, TreesStoreNodeStore store
 		txn_vacuum_tests_ended(io, ender, true);
 	}
 	holders = txn_vacuum_tests_holders(io, held, tid);
-	STD_ASSERT_EQ_U64(__LINE__, 5, holders.len, 2);
-	std_vec_free_Checked(&holders, sizeof(uint64), _Alignof(uint64));
-	if (!txn_vacuum_taken_out(io, held, &freed, 1, &error))
-		TXN_VACUUM_TESTS_UNWRAP_FAILED(__LINE__, 9, &error);
-	holders = txn_vacuum_tests_holders(io, held, tid);
 	STD_ASSERT_EQ_U64(__LINE__, 5, holders.len, 1);
 	STD_ASSERT_EQ_U64(__LINE__, 5, STD_VEC_AT(&holders, uint64, 0), retaker.f0);
 	std_vec_free_Checked(&holders, sizeof(uint64), _Alignof(uint64));
 }
 
 /*
- * Bugs row 320's same-key case: a lagging standby's deferred take-out of a
- * free whose tuple id was taken again on the same key takes out the freed
- * incarnation's version, the one its stored ender ended, and leaves the
- * retake's, live or ended by another writer, as its primary does.
+ * Bugs row 320's same-key case: a free's take-out at its record's end takes
+ * out the freed incarnation's version, the one its stored ender ended, and a
+ * retake of the tuple id on the same key after it, live or ended by another
+ * writer, holds the tuple id, as on its primary.
  */
 void
 test_txn_vacuum_tests_a_frees_take_out_leaves_a_retake_on_its_key(void)
@@ -6386,7 +6822,7 @@ txn_vacuum_tests_holder(HostIoIo *io, const HostSharedHeld *held, uint64 tid, Ho
 	std_vec_free_Checked(&holders, sizeof(uint64), _Alignof(uint64));
 }
 
-/* txn_vacuum_tests_taken_out_as takes a free of one tuple id with its stored ender out of a storage's delta, as a lagging standby defers it, in field 6 when dead. */
+/* txn_vacuum_tests_taken_out_as does the take-out of a free of one tuple id with its stored ender, as its redo does, in field 6 when dead. */
 static void
 txn_vacuum_tests_taken_out_as(HostIoIo *io, const HostSharedHeld *held, uint32 database, uint64 tid, uint64 ender,
 							  bool dead)
@@ -6413,11 +6849,10 @@ txn_vacuum_tests_taken_out_as(HostIoIo *io, const HostSharedHeld *held, uint32 d
 /*
  * txn_vacuum_tests_unended is row 320's no-ender case: an aborted insert a
  * fold dropped beside another key's committed row, so its free finds no
- * ender, its tuple id taken again on the same key by a retake that ends as
- * the case says, then the free's take-out, in field 5 or as a dead run in
- * field 6, as a lagging standby defers it; a retake aborted as a standby
- * replays its abort keeps its version until a later fold, of another key's
- * committed row, drops it.
+ * ender, the free's take-out, in field 5 or as a dead run in field 6, then
+ * its tuple id taken again on the same key by a retake that ends as the case
+ * says; a retake aborted as a standby replays its abort keeps its version
+ * until a later fold, of another key's committed row, drops it.
  */
 static void
 txn_vacuum_tests_unended(int retake, bool dead)
@@ -6451,6 +6886,7 @@ txn_vacuum_tests_unended(int retake, bool dead)
 	claimed = txn_vacuum_tests_claimed(io, store, &made.held, 9474, found.ptr, found.len, false, __LINE__, 12);
 	std_vec_free_Checked(&claimed, sizeof(uint64), _Alignof(uint64));
 	txn_vacuum_tests_found_free(&found);
+	txn_vacuum_tests_taken_out_as(io, &made.held, 9474, tid, ender, dead);
 	retaker = simc_begin();
 	STD_ASSERT_EQ_U64(__LINE__, 5, txn_vacuum_tests_inserted(io, store, &made.held, 9474, 1, 100, retaker), tid);
 	if (retake == TXN_VACUUM_TESTS_RETAKE_ABORTED)
@@ -6458,8 +6894,6 @@ txn_vacuum_tests_unended(int retake, bool dead)
 		HostXid		later = simc_begin();
 
 		simc_abort(retaker);
-		STD_ASSERT_EQ_U64(__LINE__, 5, txn_vacuum_tests_versions_len(io, &made.held, 1, __LINE__, 9, __LINE__, 9), 1);
-		txn_vacuum_tests_taken_out_as(io, &made.held, 9474, tid, ender, dead);
 		STD_ASSERT_EQ_U64(__LINE__, 5, txn_vacuum_tests_versions_len(io, &made.held, 1, __LINE__, 9, __LINE__, 9), 1);
 		(void) txn_vacuum_tests_inserted(io, store, &made.held, 9474, 3, 100, later);
 		txn_vacuum_tests_committed_at(io, later, 150);
@@ -6471,8 +6905,6 @@ txn_vacuum_tests_unended(int retake, bool dead)
 		if (retake == TXN_VACUUM_TESTS_RETAKE_COMMITTED)
 			txn_vacuum_tests_committed_at(io, retaker, 130);
 		txn_vacuum_tests_holder(io, &made.held, tid, retaker, __LINE__);
-		txn_vacuum_tests_taken_out_as(io, &made.held, 9474, tid, ender, dead);
-		txn_vacuum_tests_holder(io, &made.held, tid, retaker, __LINE__);
 		if (retake == TXN_VACUUM_TESTS_RETAKE_RUNNING)
 			txn_vacuum_tests_committed_at(io, retaker, 130);
 	}
@@ -6482,10 +6914,10 @@ txn_vacuum_tests_unended(int retake, bool dead)
 
 /*
  * Bugs row 320's no-ender case: a free whose tuple id's row a fold already
- * dropped stores no ender, and its deferred take-out on a lagging standby
- * takes out nothing, in field 5 or as a skipped index pass's dead run in
- * field 6, so a retake of the tuple id on the same key stays, left running,
- * committed, or aborted until a fold drops it, as on its primary.
+ * dropped stores no ender, and its take-out takes out nothing, in field 5 or
+ * as a skipped index pass's dead run in field 6, so a retake of the tuple id
+ * on the same key stays, left running, committed, or aborted until a fold
+ * drops it, as on its primary.
  */
 void
 test_txn_vacuum_tests_a_frees_take_out_with_no_ender_leaves_any_retake_on_its_key(void)
@@ -6500,10 +6932,10 @@ test_txn_vacuum_tests_a_frees_take_out_with_no_ender_leaves_any_retake_on_its_ke
 /*
  * Bugs row 320's subtransaction case: a row deleted in a subtransaction
  * that SAVEPOINT began and RELEASE ended has its subtransaction's xid for
- * the ender its primary's free finds after a fold, and the free's deferred
- * take-out on a lagging standby, which holds the same changes unfolded,
- * takes out the freed incarnation's version by it and leaves a retake on
- * the same key.
+ * the ender its primary's free finds after a fold, and the free's take-out
+ * on a standby that holds the same changes unfolded takes out the freed
+ * incarnation's version by it, so a retake on the same key after it holds
+ * the tuple id.
  */
 void
 test_txn_vacuum_tests_a_frees_take_out_takes_out_a_subtransactions_delete(void)
@@ -6557,14 +6989,14 @@ test_txn_vacuum_tests_a_frees_take_out_takes_out_a_subtransactions_delete(void)
 		claimed = txn_vacuum_tests_claimed(io, standby_store, &standby.held, 9476, &freeing, 1, false, __LINE__, 12);
 		std_vec_free_Checked(&claimed, sizeof(uint64), _Alignof(uint64));
 	}
+	txn_vacuum_tests_taken_out_as(io, &standby.held, 9476, tid, ender, false);
+	holders = txn_vacuum_tests_holders(io, &standby.held, tid);
+	STD_ASSERT_EQ_U64(__LINE__, 5, holders.len, 0);
+	std_vec_free_Checked(&holders, sizeof(uint64), _Alignof(uint64));
 	retaker = simc_begin();
 	STD_ASSERT_EQ_U64(__LINE__, 5, txn_vacuum_tests_inserted(io, standby_store, &standby.held, 9476, 1, 100, retaker),
 					  tid);
 	txn_vacuum_tests_committed_at(io, retaker, 130);
-	holders = txn_vacuum_tests_holders(io, &standby.held, tid);
-	STD_ASSERT_EQ_U64(__LINE__, 5, holders.len, 2);
-	std_vec_free_Checked(&holders, sizeof(uint64), _Alignof(uint64));
-	txn_vacuum_tests_taken_out_as(io, &standby.held, 9476, tid, ender, false);
 	txn_vacuum_tests_holder(io, &standby.held, tid, retaker, __LINE__);
 	txn_vacuum_tests_made_drop(&standby);
 	txn_vacuum_tests_made_drop(&primary);
@@ -6712,7 +7144,7 @@ txn_vacuum_tests_pruned_block(HostIoIo *io, TreesStoreNodeStore store, const Hos
 	HostError	error;
 
 	if (!txn_vacuum_pruned(io, store, held, txn_insert_tests_stored(database), true, &TXN_VACUUM_TESTS_PAGE, 0,
-						   TXN_VACUUM_TESTS_PAGE.bytes, &prune, &error))
+						   TXN_VACUUM_TESTS_PAGE.bytes, 0, &prune, &error))
 		TXN_VACUUM_TESTS_UNWRAP_FAILED(__LINE__, 9, &error);
 	simc_Taken_drop(&any);
 	simc_Taken_drop(&horizon);
@@ -6722,10 +7154,10 @@ txn_vacuum_tests_pruned_block(HostIoIo *io, TreesStoreNodeStore store, const Hos
  * Bugs row 320's prune case: a row an aborted writer inserted and deleted
  * itself is claimed dead, before the abort's cleanup takes it out, by a
  * prune whose record names its ender with OWN; a lagging standby holding the
- * same changes marks it dead at its own record's LSN, frees it with the
- * ender its primary's VACUUM finds, and takes it again on the same key, and
- * both records' deferred take-outs, the prune's and the free's, take out
- * only the aborted writer's version by its writer and leave the retake.
+ * same changes marks it dead at its own record's LSN and frees it with the
+ * ender its primary's VACUUM finds, the two records' take-outs, the prune's
+ * and the free's, taking the aborted writer's version out once, by its
+ * writer, so a retake of it on the same key after them holds the tuple id.
  */
 void
 test_txn_vacuum_tests_a_prunes_take_out_of_an_aborted_writers_own_row_leaves_a_retake(void)
@@ -6789,26 +7221,24 @@ test_txn_vacuum_tests_a_prunes_take_out_of_an_aborted_writers_own_row_leaves_a_r
 			if (STD_VEC_AT(&marked, txn_vacuum_tests_logged_t, k).freed)
 				marking_end = STD_VEC_AT(&marked, txn_vacuum_tests_logged_t, k).end;
 		STD_ASSERT(__LINE__, 5, marking_end != 0, "the marking logs its free");
+		{
+			TxnRecordTidsFreed taken = *pruned;
+
+			taken.storage = txn_insert_tests_stored(9479);
+			if (!txn_vacuum_taken_out(io, &standby.held, &taken, marking_end, &error))
+				TXN_VACUUM_TESTS_UNWRAP_FAILED(__LINE__, 9, &error);
+		}
 		claimed = txn_vacuum_tests_claimed(io, standby_store, &standby.held, 9479, &freed, 1, false, __LINE__, 12);
 		std_vec_free_Checked(&claimed, sizeof(uint64), _Alignof(uint64));
 	}
+	txn_vacuum_tests_taken_out_as(io, &standby.held, 9479, tid, freeing.f4, false);
+	STD_ASSERT_EQ_U64(__LINE__, 5, txn_vacuum_tests_versions_len(io, &standby.held, 1, __LINE__, 9, __LINE__, 9), 3);
 	STD_ASSERT_EQ_U64(__LINE__, 5, txn_vacuum_tests_inserted(io, standby_store, &standby.held, 9479, 1, 100, retaker),
 					  tid);
 	txn_vacuum_tests_committed_at(io, retaker, 130);
-	STD_ASSERT_EQ_U64(__LINE__, 5, txn_vacuum_tests_versions_len(io, &standby.held, 1, __LINE__, 9, __LINE__, 9), 3);
-	{
-		TxnRecordTidsFreed taken = *pruned;
-
-		taken.storage = txn_insert_tests_stored(9479);
-		if (!txn_vacuum_taken_out(io, &standby.held, &taken, marking_end, &error))
-			TXN_VACUUM_TESTS_UNWRAP_FAILED(__LINE__, 9, &error);
-	}
-	STD_ASSERT_EQ_U64(__LINE__, 5, txn_vacuum_tests_versions_len(io, &standby.held, 1, __LINE__, 9, __LINE__, 9), 2);
+	STD_ASSERT_EQ_U64(__LINE__, 5, txn_vacuum_tests_versions_len(io, &standby.held, 1, __LINE__, 9, __LINE__, 9), 4);
 	txn_vacuum_tests_holder(io, &standby.held, tid, retaker, __LINE__);
-	txn_vacuum_tests_taken_out_as(io, &standby.held, 9479, tid, freeing.f4, false);
-	STD_ASSERT_EQ_U64(__LINE__, 5, txn_vacuum_tests_versions_len(io, &standby.held, 1, __LINE__, 9, __LINE__, 9), 2);
-	txn_vacuum_tests_holder(io, &standby.held, tid, retaker, __LINE__);
-	if (!txn_written_aborted(io, 0, &error))
+	if (!txn_written_aborted(io, &error))
 		TXN_VACUUM_TESTS_UNWRAP_FAILED(__LINE__, 9, &error);
 	txn_vacuum_tests_found_free(&found);
 	txn_vacuum_tests_logged_free(&marked);
@@ -6846,7 +7276,7 @@ test_txn_vacuum_tests_a_prune_over_an_aborted_unfolded_insert_claims_nothing(voi
 	for (size_t k = 0; k < records.len; k++)
 		STD_ASSERT(__LINE__, 5, !STD_VEC_AT(&records, txn_vacuum_tests_logged_t, k).freed, "the prune logs no free");
 	STD_ASSERT_EQ_U64(__LINE__, 5, txn_vacuum_tests_versions_len(io, &made.held, 1, __LINE__, 9, __LINE__, 9), 1);
-	if (!txn_written_aborted(io, 0, &error))
+	if (!txn_written_aborted(io, &error))
 		TXN_VACUUM_TESTS_UNWRAP_FAILED(__LINE__, 9, &error);
 	txn_vacuum_tests_logged_free(&records);
 	txn_vacuum_tests_made_drop(&made);

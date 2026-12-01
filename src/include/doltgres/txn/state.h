@@ -240,12 +240,24 @@ extern void txn_state_committing(const HostSharedHeld *held, TxnBaseSizes adds, 
 extern void txn_state_committed(void);
 extern void txn_state_grew(HostSharedRecord record, uint64 bytes);
 extern void txn_state_shrank(HostSharedRecord record, uint64 bytes);
+extern void txn_state_ended_at(HostSharedRecord record, uint64 end);
+extern void txn_state_folded_to(HostSharedRecord record, uint64 point);
+extern void txn_state_started_dirty(HostIoIo *io, HostSharedRecord record);
+extern void txn_state_fold_completed(HostSharedRecord record, uint64 bounded, uint64 position, uint64 finishes,
+									 uint64 loose);
+extern void txn_state_writerless(HostSharedRecord record, uint64 lsn, uint64 unlogged);
+extern uint64 txn_state_loose(HostSharedRecord record);
+extern bool txn_state_finishes(uint64 *result, HostError *error);
+extern bool txn_state_finishes_record(HostSharedRecord *result, HostError *error);
+extern void txn_state_finish_counted(HostSharedRecord makers);
+extern bool txn_state_held_records(HostIoIo *io, const StdVec *storages, StdVec *result, HostError *error);
+extern bool txn_state_ended_marked(HostIoIo *io, const StdVec *storages, uint64 end, HostError *error);
+extern bool txn_state_prepared_marked(HostIoIo *io, const StdVec *storages, HostError *error);
+extern bool txn_state_all_started_dirty(HostIoIo *io, HostError *error);
 extern bool txn_state_aged(HostIoIo *io, HostSharedRecord record, HostError *error);
 extern std_TupleU64U64_t txn_state_pending(HostSharedRecord record);
 extern bool txn_state_reach(HostIoIo *io, const HostSharedHeld *held, const TxnBaseBase *base, uint64 start,
 							uint64 end, bool *result, HostError *error);
-extern bool txn_state_deferring(HostIoIo *io, const HostSharedHeld *held, uint64 end, bool *result,
-								HostError *error);
 extern bool txn_state_past(HostIoIo *io, const HostSharedHeld *held, bool *some, uint64 *result, HostError *error);
 extern bool txn_state_read_past(HostIoIo *io, const HostSharedHeld *held, uint64 to, bool has_next,
 								const TxnBaseBase *next_base, uint64 next_from, uint64 next_end, bool *result,
@@ -286,7 +298,7 @@ extern bool txn_state_rechained(HostIoTakesShort io, const HostSharedHeld *held,
 extern bool txn_state_stored_base(HostIoIo *io, const RepoRepo *repo, const HostSharedReader *reading,
 								  const HostStorage *storage, bool *some, TxnBaseBase *result, HostError *error);
 extern void txn_state_crash_redo(HostIoIo *io, uint32 repository, HostLsn redo);
-extern void txn_state_crash_cut(HostIoIo *io, const HostStorage *storage, uint64 cut);
+extern void txn_state_crash_cut(HostIoIo *io, const HostStorage *storage, uint64 cut, HostLsn truncated);
 extern bool txn_state_base_record(HostIoIo *io, const HostSharedHeld *held, bool *some, TxnBaseBase *result,
 								  HostError *error);
 extern bool txn_state_installed(HostIoTakesShort io, const HostSharedHeld *held, uint64 read,
@@ -320,6 +332,11 @@ extern bool txn_state_holds(HostIoIo *io, const HostStorage *storage, TxnStatePe
 extern bool txn_state_held_to_end(HostIoIo *io, const HostStorage *storage, bool *some, TxnStatePlace *result,
 								  HostError *error);
 extern uint64 txn_state_counter(HostSharedRecord record);
+extern HostLsn txn_state_truncated(HostSharedRecord record);
+extern void txn_state_cut_loaded(HostSharedRecord record, uint64 cut, HostLsn truncated);
+extern HostLsn txn_state_cut_pending(HostSharedRecord record);
+extern bool txn_state_cut_since(HostSharedRecord record, HostLsn folded, HostLsn point);
+extern void txn_state_cut_down(HostSharedRecord record, uint64 counter, HostLsn truncated);
 extern uint32 txn_state_space(HostSharedRecord record);
 extern uint32 txn_state_spill_space(HostSharedRecord record);
 extern void txn_state_spill_space_loaded(HostSharedRecord record, uint32 named);

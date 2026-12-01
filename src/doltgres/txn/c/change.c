@@ -224,6 +224,7 @@ typedef struct txn_change_end_closure_0_frame_t
  */
 static void
 txn_change_end_closure_0_body(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_change_end_closure_0_frame_t *frame = frame_;
 	txn_change_end_frame_t *end = frame->inside->end;
@@ -335,6 +336,7 @@ txn_change_end_closure_0_pad(void *frame_)
 static bool
 txn_change_end_closure_0(void *captures, HostIoIo *io, TxnMemtableTablePreparedState *prepared, HostIoStriping striping,
 						 bool *has_result, TxnChangeEnded *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_change_end_closure_0_frame_t frame = {.inside = captures, .io = io, .prepared = prepared, .striping = striping,
 	.has_result = has_result, .result = result, .error = error};
@@ -451,6 +453,7 @@ typedef struct txn_change_redo_closure_0_captures_t
 static bool
 txn_change_redo_closure_0(void *captures, HostIoIo *io, TxnMemtableTablePreparedState *prepared,
 						  TxnMemtableVersionHandle *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_change_redo_closure_0_captures_t *inside = captures;
 
@@ -630,8 +633,9 @@ txn_change_tests_shown(HostIoIo *io, const HostSharedHeld *held)
 	StdVec		shown;
 	HostError	error;
 
-	if (!host_delta_hold(io, &hold, &error) ||
-		!txn_memtable_table_versions(io, &hold, host_shared_Held_record(held), (const uint8 *) "k", 1, &versions,
+	if (!host_delta_hold(io, &hold, &error))
+		TXN_CHANGE_TESTS_UNWRAP_FAILED(__LINE__, 0, &error);
+	if (!txn_memtable_table_versions(io, &hold, host_shared_Held_record(held), (const uint8 *) "k", 1, &versions,
 									 &error))
 		TXN_CHANGE_TESTS_UNWRAP_FAILED(__LINE__, 0, &error);
 	std_vec_new(&shown, sizeof(txn_change_tests_shown_t), _Alignof(txn_change_tests_shown_t));
@@ -921,7 +925,7 @@ test_txn_change_tests_an_aborted_delete_and_lock_stay_until_a_fold(void)
 	STD_ASSERT(__LINE__, 9, got.len == 3, "the key holds the put, the lock, and the delete");
 	std_vec_free_Checked(&got, sizeof(txn_change_tests_shown_t), _Alignof(txn_change_tests_shown_t));
 	simc_abort(aborted);
-	if (!txn_written_aborted(io, 0, &error))
+	if (!txn_written_aborted(io, &error))
 		TXN_CHANGE_TESTS_UNWRAP_FAILED(__LINE__, 9, &error);
 	got = txn_change_tests_shown(io, &made.held);
 	STD_ASSERT(__LINE__, 9, got.len == 3, "the take-back leaves the put, the lock, and the delete");

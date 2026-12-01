@@ -62,8 +62,6 @@ typedef struct TxnWrittenWritten
 	bool		overflowed;
 	/* bytes is a Vec<(Storage, Of, u64)>. */
 	StdVec		bytes;
-	/* spills is a Vec<Storage>. */
-	StdVec		spills;
 } TxnWrittenWritten;
 
 /* TXN_WRITTEN_WRITTEN is WRITTEN: the backend's list, one for its top-level transaction once it writes. */
@@ -110,7 +108,8 @@ extern bool txn_written_spilled(HostIoIo *io, const HostStorage *storage, TxnWri
 extern bool txn_written_keys(HostIoIo *io, bool *some, txn_TupleU64VecTupleStorageOfVecVecU8_t *result,
 							 HostError *error);
 extern bool txn_written_ended(HostIoIo *io, HostError *error);
-extern bool txn_written_aborted(HostIoIo *io, uint64 end, HostError *error);
+extern bool txn_written_storages(HostIoIo *io, StdVec *result, HostError *error);
+extern bool txn_written_aborted(HostIoIo *io, HostError *error);
 extern bool txn_written_sub_started(HostIoIo *io, uint32 sub, HostError *error);
 extern bool txn_written_sub_committed(HostIoIo *io, uint32 sub, HostError *error);
 extern bool txn_written_sub_aborted(HostIoIo *io, uint32 sub, HostError *error);

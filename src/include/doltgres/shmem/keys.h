@@ -38,6 +38,7 @@ extern void shmem_keys_release(uint32 at);
 extern bool shmem_keys_held_wait(const PgMayRaise *raise, uint32 at, PgPgError *error);
 extern void shmem_keys_exit(void);
 extern uint64 shmem_keys_count(uint32 at);
+extern bool shmem_keys_holding(void);
 
 #endif							/* FRONTEND */
 

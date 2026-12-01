@@ -483,7 +483,7 @@ doltgres_entries_doltgres_index_bulkdelete(const PgCaps *caps, PgVacuumInfo *inf
 	return pg_calls_stats_made(raise, stats, result, error);
 }
 
-/* doltgres_entries_doltgres_index_vacuumcleanup_closure_0 is vacuumcleanup's lent call: the base's count of rows and its tree's nodes, none for no base. */
+/* doltgres_entries_doltgres_index_vacuumcleanup_closure_0 is vacuumcleanup's lent call: the storage's rows as its totals count them, its committed versions included (bugs row 555), and its base tree's nodes, none for no base. */
 static bool
 doltgres_entries_doltgres_index_vacuumcleanup_closure_0(void *captures, HostIoIo *io, const RepoRepo *repo,
 														const HostSharedHeld *held, uint64 *result_0,
@@ -513,7 +513,7 @@ doltgres_entries_doltgres_index_vacuumcleanup_closure_0(void *captures, HostIoIo
 		}
 		*result_1 = counts.f0 + counts.f1;
 	}
-	*result_0 = base.sizes.rows;
+	*result_0 = txn_state_totals(held).rows;
 	txn_base_Base_drop(&base);
 	return true;
 }
@@ -575,8 +575,10 @@ doltgres_entries_doltgres_index_vacuumcleanup_body(void *frame_)
 		return;
 	txn_base_Base_drop(&frame->recorded);
 	frame->recorded_live = false;
-	if (keyed ? !doltgres_entries_making(frame->caps, &frame->io, heap, &found, frame->error) :
-		!doltgres_entries_index_making(&frame->io, index, &found, frame->error))
+	if (!doltgres_entries_counted(frame->caps, &frame->io, doltgres_entries_opened_repo(&frame->opened),
+								  &frame->opened.reading, keyed ? heap : index, heap, !keyed, frame->error) ||
+		(keyed ? !doltgres_entries_making(frame->caps, &frame->io, heap, &found, frame->error) :
+		 !doltgres_entries_index_making(&frame->io, index, &found, frame->error)))
 		return;
 	if (!txn_state_held_TupleU64U64(&frame->io, doltgres_entries_opened_repo(&frame->opened), &frame->opened.reading,
 									found, doltgres_entries_doltgres_index_vacuumcleanup_closure_0,
@@ -595,10 +597,13 @@ doltgres_entries_doltgres_index_vacuumcleanup_body(void *frame_)
 /*
  * doltgres_entries_doltgres_index_vacuumcleanup is the fork's btree
  * amvacuumcleanup (the btree text's section 6, PLAN item 4): the index's
- * counts from its tree, its rows as its base's sizes count them, and its
- * pages its tree's nodes and nbtree's metapage, as item 5 derives an index's
- * blocks, the tree of an index with none of its own (index::keyed) its
- * table's; an ANALYZE's cleanup answers what it was handed, as
+ * counts, its rows as its storage's totals count them, counted again when
+ * unknown, so the entries VACUUM's fold left in its delta count too (bugs row
+ * 555), and its pages its tree's nodes and nbtree's metapage, as item 5
+ * derives an index's blocks; only an index with no tree of its own
+ * (index::keyed), whose entries are exactly its table's rows, takes its
+ * table's storage, and any other, a partial or an expression index included,
+ * counts its own entries; an ANALYZE's cleanup answers what it was handed, as
  * btvacuumcleanup does.
  */
 bool

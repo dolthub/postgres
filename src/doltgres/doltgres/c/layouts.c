@@ -1874,7 +1874,7 @@ doltgres_layouts_ended(HostIoIo *io)
 	doltgres_layouts_Kept_drop(&kept);
 }
 
-#ifdef DOLTGRES_TEST_DOLTGRES
+#if defined(DOLTGRES_TEST_DOLTGRES) && (defined(USE_INJECTION_POINTS) || defined(DOLTGRES_PG_OUTSIDE_POSTGRES))
 #include "doltgres/pg/lib.h"
 #include "doltgres/simc/simc.h"
 #include "doltgres/std/test.h"

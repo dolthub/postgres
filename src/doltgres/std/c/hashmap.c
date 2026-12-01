@@ -464,7 +464,7 @@ std_RawTableInner_allocation_info(const StdRawTableInner *self, const StdHashMap
 	size_t		ctrl_offset;
 
 	if (!std_calculate_layout_for(t, std_RawTableInner_num_buckets(self), len, &ctrl_offset))
-		pg_unreachable();
+		std_hint_unreachable_unchecked(STD_HASHBROWN_RAW_FILE, 3146, 29);
 	return self->ctrl - ctrl_offset;
 }
 

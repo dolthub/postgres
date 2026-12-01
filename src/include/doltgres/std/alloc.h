@@ -46,6 +46,8 @@ typedef struct StdAllocErrorHook
 #ifndef FRONTEND
 extern void std_heap_make(void);
 extern uint64 std_heap_reads_bytes(void);
+extern uint32 std_heap_forbidden(void);
+extern void std_heap_restored(uint32 previous);
 #endif
 extern void *std_heap_current(void);
 extern void *std_heap_reads_entered(void);

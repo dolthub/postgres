@@ -155,5 +155,6 @@ extern bool doltgres_entries_testing_doltgres_test_stamps_decoded(const PgCaps *
 extern bool doltgres_entries_testing_doltgres_test_bases_decoded(const PgCaps *caps, int64 *result, PgPgError *error);
 extern bool doltgres_entries_testing_doltgres_test_spill_reads(const PgCaps *caps, int32 which, int64 *result,
 															   PgPgError *error);
+extern bool doltgres_entries_testing_doltgres_test_owned_entered(const PgCaps *caps, int64 *result, PgPgError *error);
 
 #endif							/* DOLTGRES_DOLTGRES_ENTRIES_TESTING_H */

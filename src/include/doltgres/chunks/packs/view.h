@@ -216,12 +216,15 @@ extern bool chunks_packs_reads_View_read(ChunksPacksViewView *self, HostIoReadDo
 #ifdef DOLTGRES_TEST_CHUNKS
 extern uint64 chunks_packs_view_rereads(void);
 extern void chunks_packs_view_count_reread(void);
+extern uint64 chunks_packs_view_comparisons(void);
 #endif
 
 #ifdef DOLTGRES_TEST_CHUNKS
 extern void test_chunks_packs_view_tests_a_view_reads_the_lists_to_their_tails_and_then_what_was_appended_since(void);
 extern void test_chunks_packs_view_tests_a_view_reads_a_file_written_whole_since_from_its_start(void);
 extern void test_chunks_packs_view_tests_a_view_lists_the_packs_its_snapshot_defers(void);
+extern void test_chunks_packs_view_tests_a_reopen_compares_each_run_it_shares_once(void);
+extern void test_chunks_packs_view_tests_a_reopen_shares_every_run_still_listed_after_merges_and_a_removal(void);
 #endif
 
 #ifdef DOLTGRES_TEST_CHUNKS

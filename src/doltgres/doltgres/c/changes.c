@@ -53,6 +53,7 @@ doltgres_changes_invisible(uint64 tuple)
 /* doltgres_changes_writer returns a version's writer. */
 static TxnMemtableVersionWriter
 doltgres_changes_writer(const TxnMemtableVersionVersion *version)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableVersionRecord record = txn_memtable_version_Version_record(version);
 
@@ -62,6 +63,7 @@ doltgres_changes_writer(const TxnMemtableVersionVersion *version)
 /* doltgres_changes_lock returns the row lock a version holds while its transaction runs. */
 static TxnMemtableLockMode
 doltgres_changes_lock(const TxnMemtableVersionVersion *version)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableVersionRecord record = txn_memtable_version_Version_record(version);
 
@@ -100,6 +102,7 @@ doltgres_changes_successor(TxnMemtableVersionVersion *ender, uint64 tuple)
 			has_named = op.u.delete_row.has_f1;
 			named = op.u.delete_row.f1;
 			break;
+		case TXN_MEMTABLE_VERSION_OP_REF_TAKE_OUT:
 		default:
 			break;
 	}
@@ -119,6 +122,7 @@ doltgres_changes_successor(TxnMemtableVersionVersion *ender, uint64 tuple)
  */
 static DoltgresChangesFailed
 doltgres_changes_failed(TxnMemtableVersionVersion *ender, uint64 tuple)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableVersionRecord record = txn_memtable_version_Version_record(ender);
 	TxnMemtableVersionOpRef op = txn_memtable_version_Record_op(&record);
@@ -139,6 +143,7 @@ doltgres_changes_failed(TxnMemtableVersionVersion *ender, uint64 tuple)
 		case TXN_MEMTABLE_VERSION_OP_REF_DELETE_ROW:
 			moved = op.u.delete_row.has_f1;
 			break;
+		case TXN_MEMTABLE_VERSION_OP_REF_TAKE_OUT:
 		default:
 			moved = false;
 			break;
@@ -154,6 +159,7 @@ doltgres_changes_failed(TxnMemtableVersionVersion *ender, uint64 tuple)
 static bool
 doltgres_changes_sees(HostIoIo *io, const HostSnapshot *snapshot, TxnMemtableVersionVersion *versions,
 					  size_t versions_len, uint64 tuple, bool based, bool *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnVisibleRule rule = {&TXN_VISIBLE_SNAPSHOT_RULE_OPS, snapshot};
 	TxnVisibleSeen seen;
@@ -231,6 +237,7 @@ doltgres_changes_ender(HostIoIo *io, TxnMemtableVersionVersion *versions, size_t
 					   const DoltgresChangesAsked *asked, TxnVisibleChanged changed, bool *stop,
 					   TxnMemtableVersionVersion **ender, TxnChangeRead *result, DoltgresChangesStop *stopped,
 					   HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostIoIoDoors doors = HOST_IO_IO_IO_DOORS(io);
 	TxnVisibleUpdatable updatable;

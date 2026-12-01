@@ -174,6 +174,7 @@ txn_visible_RowVersion_of(TxnMemtableVersionVersion *version, TxnVisibleRowVersi
 		case TXN_MEMTABLE_VERSION_OP_REF_UPDATE_ROW:
 			result->put = op.u.update_row.f1;
 			return true;
+		case TXN_MEMTABLE_VERSION_OP_REF_TAKE_OUT:
 		default:
 			return false;
 	}
@@ -182,6 +183,7 @@ txn_visible_RowVersion_of(TxnMemtableVersionVersion *version, TxnVisibleRowVersi
 /* txn_visible_writer returns a version's writer. */
 static TxnVisibleWriter
 txn_visible_writer(TxnMemtableVersionVersion *version)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableVersionRecord record = txn_memtable_version_Version_record(version);
 	TxnMemtableVersionWriter writer = txn_memtable_version_Record_writer(&record);
@@ -194,10 +196,12 @@ txn_visible_writer(TxnMemtableVersionVersion *version)
 /*
  * txn_visible_names classifies what a version does to older rows: the row
  * it names, if any, and whether it only locks, or false for an add, which
- * changes none.
+ * changes none, and for a take-out, which changes no row's visibility (PLAN's
+ * take-out versions).
  */
 static bool
 txn_visible_names(TxnMemtableVersionVersion *version, bool *has_names, HostRow *names, bool *lock)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableVersionRecord record = txn_memtable_version_Version_record(version);
 	TxnMemtableVersionOpRef op = txn_memtable_version_Record_op(&record);
@@ -234,6 +238,7 @@ txn_visible_names(TxnMemtableVersionVersion *version, bool *has_names, HostRow *
 			return true;
 		case TXN_MEMTABLE_VERSION_OP_REF_ADD:
 		case TXN_MEMTABLE_VERSION_OP_REF_ADD_ROW:
+		case TXN_MEMTABLE_VERSION_OP_REF_TAKE_OUT:
 			return false;
 	}
 	pg_unreachable();
@@ -349,6 +354,7 @@ static bool
 txn_visible_conflict(HostIoIo *io, const TxnVisibleSerial *serial, uint64 xmin, uint64 xmin_top, HostStatus wrote,
 					 TxnMemtableVersionVersion *ender, bool visible, bool *has_result, HostXid *result,
 					 HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnVisibleWriter xmax = {0};
 	HostStatus	ended = HOST_STATUS_ABORTED;
@@ -500,6 +506,7 @@ typedef struct txn_visible_unfolded_frame_t
 /* txn_visible_unfolded_body keeps each version a base folded at the point didn't apply, dropping the others. */
 static void
 txn_visible_unfolded_body(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_visible_unfolded_frame_t *frame = frame_;
 
@@ -589,6 +596,7 @@ typedef struct txn_visible_next_frame_t
 /* txn_visible_next_body drops the found key's versions a base folded at the point applied. */
 static void
 txn_visible_next_body(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_visible_next_frame_t *frame = frame_;
 
@@ -882,6 +890,7 @@ txn_visible_searched(const uint32 *xids, size_t xids_len, uint64 xid)
 static bool
 txn_visible_sees(HostIoIo *io, const HostSnapshot *snapshot, TxnMemtableVersionVersion *version,
 				 const TxnVisibleWriter *by, bool *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostXid		asked = {by->xid};
 	HostStatus	status;
@@ -908,6 +917,7 @@ txn_visible_sees(HostIoIo *io, const HostSnapshot *snapshot, TxnMemtableVersionV
 static bool
 txn_visible_ran(HostIoIo *io, TxnMemtableVersionVersion *version, const TxnVisibleWriter *by,
 				bool *has_result, bool *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostXid		asked = {by->xid};
 	HostStatus	status;
@@ -936,6 +946,7 @@ txn_visible_ran(HostIoIo *io, TxnMemtableVersionVersion *version, const TxnVisib
 static bool
 txn_visible_historic_begun(HostIoIo *io, const HostSnapshot *snapshot, TxnMemtableVersionVersion *version,
 						   const TxnVisibleWriter *xmin, bool *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostStatus	status;
 
@@ -964,6 +975,7 @@ txn_visible_historic_begun(HostIoIo *io, const HostSnapshot *snapshot, TxnMemtab
 static bool
 txn_visible_historic_ended(HostIoIo *io, const HostSnapshot *snapshot, TxnMemtableVersionVersion *ender,
 						   const TxnVisibleWriter *xmax, bool *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostStatus	status;
 
@@ -991,6 +1003,7 @@ txn_visible_historic_ended(HostIoIo *io, const HostSnapshot *snapshot, TxnMemtab
 static bool
 txn_visible_begun(HostIoIo *io, const HostSnapshot *snapshot, const TxnVisibleRowVersion *row,
 				  TxnVisibleDirty *dirty, bool *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnVisibleWriter xmin = txn_visible_writer(row->version);
 	HostStatus	status;
@@ -1044,6 +1057,7 @@ txn_visible_begun(HostIoIo *io, const HostSnapshot *snapshot, const TxnVisibleRo
 static bool
 txn_visible_ended(HostIoIo *io, const HostSnapshot *snapshot, TxnMemtableVersionVersion *ender,
 				  TxnVisibleDirty *dirty, bool *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnVisibleWriter xmax = txn_visible_writer(ender);
 	HostXid		asked = {xmax.xid};
@@ -1088,6 +1102,7 @@ txn_visible_ended(HostIoIo *io, const HostSnapshot *snapshot, TxnMemtableVersion
 static bool
 txn_visible_Snapshot_Rule_begun(const void *self, HostIoIo *io, const TxnVisibleRowVersion *row, TxnVisibleDirty *dirty,
 								bool *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	return txn_visible_begun(io, self, row, dirty, result, error);
 }
@@ -1096,6 +1111,7 @@ txn_visible_Snapshot_Rule_begun(const void *self, HostIoIo *io, const TxnVisible
 static bool
 txn_visible_Snapshot_Rule_ended(const void *self, HostIoIo *io, TxnMemtableVersionVersion *ender,
 								TxnVisibleDirty *dirty, bool *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	return txn_visible_ended(io, self, ender, dirty, result, error);
 }
@@ -1114,6 +1130,7 @@ const TxnVisibleRuleOps TXN_VISIBLE_SNAPSHOT_RULE_OPS = {
 static bool
 txn_visible_visible(HostIoIo *io, TxnVisibleRule rule, const TxnVisibleRowVersion *row,
 					TxnMemtableVersionVersion *ender, bool *result, TxnVisibleDirty *dirty, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	bool		begun;
 	bool		ended;
@@ -1148,6 +1165,7 @@ typedef struct txn_visible_seen_frame_t
 /* txn_visible_seen_body walks the key's versions newest first, keeping the rows the read sees. */
 static void
 txn_visible_seen_body(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_visible_seen_frame_t *frame = frame_;
 	TxnVisibleSeen *seen = frame->result;
@@ -1412,6 +1430,7 @@ txn_visible_named(const TxnMemtableVersionSuccessorRef *successor, HostRow *resu
 /* txn_visible_moved_to reports whether a version ends a row by moving it to a successor that names a tuple id. */
 static bool
 txn_visible_moved_to(TxnMemtableVersionVersion *version, HostRow tuple, HostRow *ended)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableVersionRecord record = txn_memtable_version_Version_record(version);
 	TxnMemtableVersionOpRef op = txn_memtable_version_Record_op(&record);
@@ -1440,6 +1459,7 @@ txn_visible_moved_to(TxnMemtableVersionVersion *version, HostRow tuple, HostRow 
 static bool
 txn_visible_replaced(TxnMemtableVersionVersion *versions, size_t versions_len, size_t at, HostRow tuple,
 					 HostRow *result)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableVersionRecord record;
 	TxnMemtableVersionOpRef op;
@@ -1465,6 +1485,7 @@ txn_visible_replaced(TxnMemtableVersionVersion *versions, size_t versions_len, s
 static void
 txn_visible_carried(TxnMemtableVersionVersion *versions, size_t versions_len, size_t at, HostRow tuple,
 					bool has_replaced, HostRow replaced, size_t *start, size_t *count)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostRow		ended;
 
@@ -1543,6 +1564,7 @@ txn_visible_being_modified(txn_visible_updatable_frame_t *frame, TxnMemtableVers
 /* txn_visible_updatable_body walks the row's carried lockers and then the versions above it, nearest first. */
 static void
 txn_visible_updatable_body(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_visible_updatable_frame_t *frame = frame_;
 	TxnMemtableVersionVersion *versions = frame->versions;
@@ -1706,6 +1728,7 @@ typedef struct txn_visible_lockers_frame_t
 /* txn_visible_lockers_body keeps each holder of a lock-only version another transaction wrote. */
 static void
 txn_visible_lockers_body(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_visible_lockers_frame_t *frame = frame_;
 	const StdVec *holders = &frame->updatable.u.being_modified.holders;
@@ -1952,8 +1975,10 @@ txn_visible_tests_sees(HostIoIo *io, HostSharedRecord state, const char *key, co
 	StdVec		tuples;
 	HostError	error;
 
-	if (!host_delta_hold(io, &hold, &error) ||
-		!txn_memtable_table_versions(io, &hold, state, (const uint8 *) key, strlen(key), &versions, &error) ||
+	if (!host_delta_hold(io, &hold, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	if (!txn_memtable_table_versions(io, &hold, state, (const uint8 *) key, strlen(key), &versions, &error) ||
 		!txn_visible_seen(io, rule, versions.ptr, versions.len, NULL, &seen, &error))
 		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
@@ -2254,6 +2279,7 @@ txn_visible_tests_pushing(HostIoIo *io, HostSharedRecord state, const char *key,
 /* txn_visible_tests_versioned holds a key's versions under a hold of the delta, as table's versions reads them. */
 static StdVec
 txn_visible_tests_versioned(HostIoIo *io, const HostDeltaHold *hold, HostSharedRecord state, const char *key)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	StdVec		versions;
 	HostError	error;
@@ -2267,6 +2293,7 @@ txn_visible_tests_versioned(HostIoIo *io, const HostDeltaHold *hold, HostSharedR
 /* txn_visible_tests_hold returns a hold of the delta. */
 static HostDeltaHold
 txn_visible_tests_hold(HostIoIo *io)
+STD_ACQUIRE_SHARED(HOST_DELTA_HOLDING)
 {
 	HostDeltaHold hold;
 	HostError	error;
@@ -2280,6 +2307,7 @@ txn_visible_tests_hold(HostIoIo *io)
 /* txn_visible_tests_seen_of returns what a snapshot sees of versions, under a serializable read's bounds or none. */
 static TxnVisibleSeen
 txn_visible_tests_seen_of(HostIoIo *io, const HostSnapshot *snapshot, StdVec *versions, const TxnVisibleSerial *serial)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnVisibleRule rule = {&TXN_VISIBLE_SNAPSHOT_RULE_OPS, snapshot};
 	TxnVisibleSeen seen;
@@ -2294,6 +2322,7 @@ txn_visible_tests_seen_of(HostIoIo *io, const HostSnapshot *snapshot, StdVec *ve
 /* txn_visible_tests_xid returns the xid of a version's writer, or none. */
 static TxnVisibleTestsChanged
 txn_visible_tests_xid(uint64 tuple, const TxnMemtableVersionVersion *changer)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnVisibleTestsChanged changed = {.tuple = tuple, .has_changer = changer != NULL};
 
@@ -3022,6 +3051,7 @@ txn_visible_tests_conflicts_is(uint32 line, HostIoIo *io, HostSharedRecord state
 static void
 txn_visible_tests_base_conflict_is(uint32 line, HostIoIo *io, const TxnVisibleSeen *seen,
 								   const TxnVisibleSerial *serial, bool visible, HostXid wanted)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	bool		has = false;
 	HostXid		xid = {0};
@@ -3262,6 +3292,7 @@ txn_visible_tests_answer_text(TxnVisibleUpdatableTag tag, const HostXid *by, siz
 /* txn_visible_tests_writer_xid returns the xid of a version's writer. */
 static HostXid
 txn_visible_tests_writer_xid(const TxnMemtableVersionVersion *version)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	return txn_visible_tests_xid(0, version).changer;
 }
@@ -3269,6 +3300,7 @@ txn_visible_tests_writer_xid(const TxnMemtableVersionVersion *version)
 /* txn_visible_tests_row_of returns a version's row, panicking as Option::unwrap does when it writes none. */
 static TxnVisibleRowVersion
 txn_visible_tests_row_of(TxnMemtableVersionVersion *version, uint32 line)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnVisibleRowVersion row;
 
@@ -3281,6 +3313,7 @@ txn_visible_tests_row_of(TxnMemtableVersionVersion *version, uint32 line)
 /* txn_visible_tests_updatable returns what updatable answers of a change of a row over versions, at command 1. */
 static TxnVisibleUpdatable
 txn_visible_tests_updatable(HostIoIo *io, StdVec *versions, TxnVisibleChanged changed)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnVisibleUpdatable answer;
 	HostError	error;
@@ -3452,6 +3485,7 @@ txn_visible_tests_op(const TxnVisibleTestsWrite *write)
 			op.u.lock_row.f0.f0 = write->tuple;
 			op.u.lock_row.f1 = write->mode;
 			break;
+		case TXN_MEMTABLE_OP_TAKE_OUT:
 		default:
 			break;
 	}
@@ -3586,6 +3620,7 @@ test_txn_visible_tests_a_rows_change_is_answered_as_heaps_satisfies_update_answe
 /* txn_visible_tests_resolved_is asserts at a line what an immediate key's resolve finds over versions, freeing the wanted answer. */
 static void
 txn_visible_tests_resolved_is(uint32 line, HostIoIo *io, StdVec *versions, TxnVisibleResolved *wanted)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	StdBytes	none = {NULL, 0};
 	TxnVisibleResolved got;
@@ -3721,6 +3756,7 @@ txn_visible_tests_sighted(bool base, bool kept, const TxnVisibleDirty *dirty, co
 static StdVec
 txn_visible_tests_answers(HostIoIo *io, const HostSnapshot *snapshots, size_t snapshots_len, StdVec *versions,
 						  bool has_row, size_t row, uint64 tuple)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnVisibleChanged changed = {.tag = TXN_VISIBLE_CHANGED_BASE, .u.base = {tuple}};
 	TxnVisibleUpdatable answer;
@@ -3819,6 +3855,7 @@ txn_visible_tests_strings_eq(const StdVec *a, const StdVec *b)
 /* txn_visible_tests_whole_at returns the place of a tuple id's row among a key's whole chain, if it holds it. */
 static bool
 txn_visible_tests_whole_at(StdVec *whole, uint64 tuple, size_t *at)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	for (size_t k = 0; k < whole->len; k++)
 	{
@@ -3837,6 +3874,7 @@ txn_visible_tests_whole_at(StdVec *whole, uint64 tuple, size_t *at)
 /* txn_visible_tests_slice returns a row's slice of a key's versions, as row_versions gives it. */
 static TxnMemtableSliceSlice
 txn_visible_tests_slice(HostIoIo *io, const HostDeltaHold *hold, HostSharedRecord state, uint64 tuple)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableSliceSlice slice;
 	HostRow		tid = {tuple};

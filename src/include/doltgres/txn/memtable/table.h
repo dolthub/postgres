@@ -43,6 +43,13 @@ typedef struct TxnMemtableTableOwnerOps
 {
 	void		(*grew) (HostSharedRecord owner, uint64 bytes);
 	void		(*shrank) (HostSharedRecord owner, uint64 bytes);
+
+	/*
+	 * pushed counts the versions with no writer xid a push made, by the
+	 * greatest record LSN among them and how many had none, when the owner
+	 * folds them (bugs row 585).
+	 */
+	void		(*pushed) (HostSharedRecord owner, uint64 lsn, uint64 unlogged);
 } TxnMemtableTableOwnerOps;
 
 /*
@@ -68,6 +75,13 @@ typedef struct TxnMemtableTableAt
 	uint64		memtable;
 	uint64		range;
 } TxnMemtableTableAt;
+
+/* TxnMemtableTablePin is the pin a finder stores: the process's slot of pins and the word of it that pins. */
+typedef struct TxnMemtableTablePin
+{
+	const HostSharedMine *mine;
+	size_t		word;
+} TxnMemtableTablePin;
 
 /*
  * TxnMemtableTableReservation is tuples.rs's Reservation: a slot of a tuple
@@ -103,6 +117,14 @@ typedef struct TxnMemtableTableReserve
 	uint64		grown;
 
 	/*
+	 * writerless is the greatest record LSN of a version with no writer xid
+	 * the step pushed, 0 for none, and unlogged the count of those with no
+	 * LSN (bugs row 585).
+	 */
+	uint64		writerless;
+	uint64		unlogged;
+
+	/*
 	 * counting is whether a push by the step within runs counts at its
 	 * writer's entry.
 	 */
@@ -131,6 +153,12 @@ typedef struct TxnMemtableTableAim
 	StdBytes	key;
 	size_t		need;
 	size_t		most;
+
+	/*
+	 * paired says the aim and the next share a group, so one window and its
+	 * record hold both (bugs row 557).
+	 */
+	bool		paired;
 } TxnMemtableTableAim;
 
 /* TxnMemtableTableRetiring is an iterator over the names of pages a retirement gives back. */
@@ -198,13 +226,71 @@ typedef struct TxnMemtableTableCompactable
 	HostDeltaPageSize size;
 } TxnMemtableTableCompactable;
 
-/* TxnMemtableTableRemoving is one key removed_all takes versions out of, with the handles of the versions. */
+/* TxnMemtableTableRemoving is one key a removal takes versions out of, with the handles of the versions. */
 typedef struct TxnMemtableTableRemoving
 {
 	StdBytes	key;
 	const TxnMemtableVersionHandle *handles;
 	size_t		handles_len;
 } TxnMemtableTableRemoving;
+
+/*
+ * TxnMemtableTableRemoval is a take-out of versions from keys' chains in
+ * three steps (bugs row 484): prepared, which can fail and reserves all the
+ * take fills; the take, which allocates nothing and so runs inside a spill's
+ * critical stretch; and tidied, which can fail and leaves only tidying
+ * undone. Its drop gives back its hold and its take pin.
+ */
+typedef struct TxnMemtableTableRemoval
+{
+	const TxnMemtableTableTreeOps *tree;
+	HostIoIo   *io;
+	HostSharedRecord owner;
+	const TxnMemtableTableRemoving *keys;
+	size_t		keys_len;
+
+	/*
+	 * given, when not NULL, is a Vec<u64> the take appends each counted
+	 * version's top-level xid to.
+	 */
+	StdVec	   *given;
+	HostError  *error;
+
+	/*
+	 * prepared is whether the prepare finished, after which its drop is the
+	 * caller's.
+	 */
+	bool		prepared;
+
+	/*
+	 * taken is a Vec<Vec<bool>>: for each key, at each handle's place,
+	 * whether the take took it out.
+	 */
+	StdVec		taken;
+	bool		taken_live;
+	HostDeltaHold hold;
+	bool		hold_live;
+	HostSharedMine mine;
+
+	/*
+	 * pinned is whether the take pin of the process's slot names the
+	 * memtable.
+	 */
+	bool		pinned;
+	/* some is whether the tree had a memtable, whose location memtable is. */
+	bool		some;
+	uint64		memtable;
+	/* took is a Vec of the ranges the take took keys out of. */
+	StdVec		took;
+	bool		took_live;
+
+	/*
+	 * looked is a Vec<u64> of the page entries the take touched, each range's
+	 * after the one before's.
+	 */
+	StdVec		looked;
+	bool		looked_live;
+} TxnMemtableTableRemoval;
 
 /* txn_TupleHandleU64Bool_t is a version's handle with its writer's top-level xid and whether it is killed, (Handle, u64, bool), as copied hands them out. */
 typedef struct txn_TupleHandleU64Bool_t
@@ -247,21 +333,26 @@ typedef struct txn_TupleRefSliceU8Usize_t
 extern const HostDeltaHold *txn_memtable_table_PreparedState_hold(const TxnMemtableTablePreparedState *self);
 extern bool txn_memtable_table_finish(HostIoTakesShort io, TxnMemtableTablePreparedState *prepared,
 									  const TxnMemtableVersionChange *change, bool has_roomed,
-									  TxnStatusRoomed roomed, TxnMemtableVersionHandle *result, HostError *error);
+									  TxnStatusRoomed roomed, TxnMemtableVersionHandle *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_table_finish_speculative(HostIoTakesShort io, TxnMemtableTablePreparedState *prepared,
 												  const TxnMemtableVersionChange *change, uint32 token,
 												  bool has_roomed, TxnStatusRoomed roomed,
-												  TxnMemtableVersionHandle *result, HostError *error);
+												  TxnMemtableVersionHandle *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_table_finish_showing(HostIoTakesShort io, TxnMemtableTablePreparedState *prepared, size_t row,
 											  const TxnMemtableVersionChange *change, TxnMemtableVersionHandle ended,
 											  uint32 combo, bool has_roomed, TxnStatusRoomed roomed,
-											  TxnMemtableVersionHandle *result, HostError *error);
+											  TxnMemtableVersionHandle *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_table_finish_row(HostIoTakesShort io, TxnMemtableTablePreparedState *prepared, size_t row,
 										  const TxnMemtableVersionChange *change, bool has_roomed,
 										  TxnStatusRoomed roomed, TxnMemtableVersionHandle *result,
-										  HostError *error);
+										  HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_table_newest(HostIoTakesShort io, TxnMemtableTablePreparedState *prepared, size_t row,
-									  bool *some, TxnMemtableVersionHandle *result, HostError *error);
+									  bool *some, TxnMemtableVersionHandle *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_table_holds(HostIoIo *io, HostSharedRecord state, const uint8 *key, size_t key_len,
 									 uint64 lsn, bool *result, HostError *error);
 extern bool txn_memtable_table_push(HostIoIo *io, HostSharedRecord state, const uint8 *key, size_t key_len,
@@ -284,7 +375,11 @@ extern bool txn_memtable_table_ended(const TxnMemtableTableTreeOps *tree, HostIo
 extern bool txn_memtable_table_packed(HostIoIo *io, bool *result, HostError *error);
 extern bool txn_memtable_table_waited(HostIoIo *io, HostDeltaFull full, bool spilling, HostError *error);
 extern bool txn_memtable_table_versions(HostIoIo *io, const HostDeltaHold *hold, HostSharedRecord state,
-										const uint8 *key, size_t key_len, StdVec *result, HostError *error);
+										const uint8 *key, size_t key_len, StdVec *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
+extern bool txn_memtable_table_taken_out(const TxnMemtableVersionVersion *chain, size_t newer, HostRow tuple,
+										 bool bounded, uint64 point)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_table_walked(const TxnMemtableTableTreeOps *tree, HostIoIo *io, HostSharedRecord owner,
 									  bool (*each) (void *captures, HostIoIo *io, const uint8 *key, size_t key_len,
 													const StdVec *values, size_t values_len, HostError *error),
@@ -297,35 +392,43 @@ extern bool txn_memtable_table_walked_killed(const TxnMemtableTableTreeOps *tree
 											 HostError *error);
 extern bool txn_memtable_table_next(HostIoIo *io, const HostDeltaHold *hold, HostSharedRecord state, bool has_after,
 									const uint8 *after, size_t after_len, TxnMemtableTableDirection way, bool *some,
-									txn_TupleVecU8VecVersion_t *result, HostError *error);
+									txn_TupleVecU8VecVersion_t *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_table_range_starts(HostIoIo *io, HostSharedRecord state, StdVec *result, HostError *error);
 extern bool txn_memtable_table_first_key(const HostDeltaHold *hold, uint64 range, HostDeltaLent *result,
-										 HostError *error);
+										 HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_table_search(const HostDeltaListListView *view, const HostDeltaHold *hold, const uint8 *key,
-									  size_t key_len, std_TupleU64U64_t *result, HostError *error);
+									  size_t key_len, std_TupleU64U64_t *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_table_found(const TxnMemtableTableTreeOps *tree, HostIoIo *io, const HostDeltaHold *hold,
 									 HostSharedRecord owner, const uint8 *key, size_t key_len,
-									 const HostSharedMine *pin, bool *some, TxnMemtableTableAt *result,
-									 HostError *error);
+									 const TxnMemtableTablePin *pin, bool *some, TxnMemtableTableAt *result,
+									 HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_table_handed(const TxnMemtableTableTreeOps *tree, HostIoIo *io, const HostDeltaHold *hold,
 									  const HostSharedMine *mine, HostSharedRecord owner, const uint8 *key,
-									  size_t key_len, bool *some, TxnMemtableTableAt *result, HostError *error);
+									  size_t key_len, bool *some, TxnMemtableTableAt *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_table_Reserve_push(TxnMemtableTableReserve *self, TxnMemtableIndexKeyedOpen *open,
 											const HostDeltaHold *hold, const uint8 *key, size_t key_len,
 											const TxnMemtableVersionChange *change,
-											TxnMemtableVersionHandle *result, HostError *error);
+											TxnMemtableVersionHandle *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_table_Reserve_push_found(TxnMemtableTableReserve *self, TxnMemtableIndexKeyedOpen *open,
 												  const HostDeltaHold *hold, TxnMemtableIndexFound found,
 												  const uint8 *key, size_t key_len,
 												  const TxnMemtableVersionChange *change,
-												  TxnMemtableVersionHandle *result, HostError *error);
+												  TxnMemtableVersionHandle *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern size_t txn_memtable_table_Prepared_target(const TxnMemtableTablePreparedState *self, size_t take);
 extern bool txn_memtable_table_Prepared_aimed(const TxnMemtableTablePreparedState *self, size_t target,
 											  HostSharedRecord *result_0, const TxnMemtableTableTreeOps **result_1,
 											  HostError *error);
 extern bool txn_memtable_table_Prepared_tuple(TxnMemtableTablePreparedState *self, const HostDeltaHold **result_0,
 											  HostSharedRecord *result_1, TxnMemtableTableReservation *result_2,
-											  HostError *error);
+											  HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 
 /*
  * TXN_MEMTABLE_TABLE_WHOLE is the most aims a prepare readies as one group at
@@ -355,7 +458,8 @@ extern bool txn_memtable_table_prepared(HostIoIo *io, const TxnMemtableTableAim 
 extern bool txn_memtable_table_refused(HostIoIo *io, HostDeltaFull full, TxnMemtableTableRefusal *refused,
 									   bool *result, HostError *error);
 extern bool txn_memtable_table_kept(HostIoTakesShort io, TxnMemtableTablePreparedState *prepared,
-									const size_t *indices, size_t len, HostError *error);
+									const size_t *indices, size_t len, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern TxnMemtableTableKept *txn_memtable_table_keeps(TxnMemtableTablePreparedState *prepared, size_t index);
 extern void txn_memtable_table_unkept(TxnMemtableTablePreparedState *prepared);
 extern bool txn_memtable_table_within(HostIoTakesShort io, TxnMemtableTablePreparedState *prepared, size_t index,
@@ -363,7 +467,8 @@ extern bool txn_memtable_table_within(HostIoTakesShort io, TxnMemtableTablePrepa
 									  bool (*step) (void *captures, TxnMemtableIndexKeyedOpen *open,
 													const HostDeltaHold *hold, const uint8 *key, size_t key_len,
 													TxnMemtableTableReserve *reserve, HostError *error),
-									  void *captures, HostError *error);
+									  void *captures, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_table_settled(const TxnMemtableTableTreeOps *tree, HostIoIo *io, HostSharedRecord owner,
 									   TxnMemtableTableAt at, bool has_seen, const TxnMemtableSplitSeen *seen,
 									   HostError *error);
@@ -387,19 +492,30 @@ extern bool txn_memtable_table_readied(HostIoIo *io, bool has_rows, HostSharedRe
 																   HostError *error), void *inside_captures,
 									   void (*inside_drop) (void *captures), TxnMemtableTableRefusal *refused,
 									   HostError *error);
+extern bool txn_memtable_table_readied_paired(HostIoIo *io, HostSharedRecord state,
+											  const txn_TupleRefSliceU8Usize_t *rows, const size_t *after,
+											  size_t rows_len, const TxnMemtableMapTake *takes, size_t takes_len,
+											  bool (*inside) (void *captures, HostIoIo *io,
+															  TxnMemtableTablePreparedState *prepared,
+															  HostError *error),
+											  void *inside_captures, void (*inside_drop) (void *captures),
+											  HostError *error);
 extern bool txn_memtable_table_pushed(HostIoTakesShort io, TxnMemtableTablePreparedState *prepared, size_t index,
 									  const TxnMemtableVersionChange *change, bool has_roomed,
-									  TxnStatusRoomed roomed, TxnMemtableVersionHandle *result, HostError *error);
+									  TxnStatusRoomed roomed, TxnMemtableVersionHandle *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_table_finished(HostIoTakesShort io, TxnMemtableTablePreparedState *prepared, size_t index,
 										const TxnMemtableVersionChange *change, bool has_roomed, TxnStatusRoomed roomed,
 										TxnMemtableVersionHandle *result,
-										HostError *error);
+										HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_table_lent(const TxnMemtableTableTreeOps *tree, HostIoIo *io, const HostDeltaHold *hold,
 									HostSharedRecord owner, const uint8 *key, size_t key_len,
 									bool (*reading) (void *captures,
 													 const HostDeltaHold *hold, TxnMemtableTableAt at,
 													 const HostSharedGuard *guard, HostError *error),
-									void *captures, bool *some, HostError *error);
+									void *captures, bool *some, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_table_read(const TxnMemtableTableTreeOps *tree, HostIoIo *io, HostSharedRecord owner,
 									const uint8 *key, size_t key_len, bool (*reading) (void *captures,
 																					   const HostDeltaHold *hold,
@@ -417,9 +533,19 @@ extern bool txn_memtable_table_alone(const TxnMemtableTableTreeOps *tree, HostIo
 extern bool txn_memtable_table_removed_all(const TxnMemtableTableTreeOps *tree, HostIoIo *io, HostSharedRecord owner,
 										   const TxnMemtableTableRemoving *keys, size_t keys_len, StdVec *result,
 										   HostError *error);
+extern bool txn_memtable_table_prepared_removal(const TxnMemtableTableTreeOps *tree, HostIoIo *io,
+												HostSharedRecord owner, const TxnMemtableTableRemoving *keys,
+												size_t keys_len, StdVec *given, TxnMemtableTableRemoval *result,
+												HostError *error);
+extern bool txn_memtable_table_Removal_take(TxnMemtableTableRemoval *self, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
+extern bool txn_memtable_table_Removal_tidied(TxnMemtableTableRemoval *self, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
+extern void txn_memtable_table_Removal_drop(TxnMemtableTableRemoval *self);
 extern bool txn_memtable_table_chain(const TxnMemtableTableTreeOps *tree, HostIoIo *io, const HostDeltaHold *hold,
 									 HostSharedRecord owner, const uint8 *key, size_t key_len, StdVec *result,
-									 HostError *error);
+									 HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_table_copied(const TxnMemtableTableTreeOps *tree, HostIoIo *io, HostSharedRecord owner,
 									  bool killed, bool (*each) (void *captures, HostIoIo *io, const uint8 *key,
 																 size_t key_len, const StdVec *records,
@@ -435,10 +561,12 @@ extern bool txn_memtable_table_stepped(const TxnMemtableTableTreeOps *tree, Host
 														const HostSharedGuard *guard, bool has_stop,
 														const uint8 *stop, size_t stop_len, HostError *error),
 									   void *captures, bool *some, bool *has_stop,
-									   StdVec *stop, HostError *error);
+									   StdVec *stop, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_table_unlist(const TxnMemtableTableTreeOps *tree, TxnMemtableIndexOpen open,
 									  const HostDeltaHold *hold, uint64 entry, uint64 memtable, bool *result,
-									  HostError *error);
+									  HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_table_retired(const TxnMemtableTableTreeOps *tree, HostIoIo *io, HostSharedRecord owner,
 									   HostError *error);
 
@@ -448,9 +576,11 @@ extern const StdIteratorOps TXN_MEMTABLE_TABLE_RETIRING_ITERATOR_OPS;
 extern bool txn_memtable_table_filled(const HostDeltaMade *made, const HostSharedShapeOps *shape, size_t list,
 									  uint64 entry, HostError *error);
 extern bool txn_memtable_table_unlisted(const TxnMemtableTableTreeOps *tree, HostIoIo *io, const HostDeltaHold *hold,
-										HostSharedRecord owner, TxnMemtableTableAt at, HostError *error);
+										HostSharedRecord owner, TxnMemtableTableAt at, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_memtable_table_closed_names(StdVec *names, const HostDeltaListClosed *closed,
-											const HostDeltaHold *hold, HostError *error);
+											const HostDeltaHold *hold, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 
 #ifdef DOLTGRES_TEST_TXN
 extern void test_txn_memtable_table_tests_ranges_never_outnumber_pages_through_splits_and_removals(void);
@@ -530,6 +660,9 @@ extern bool txn_memtable_table_tests_collecting(void *captures, HostIoIo *io, co
 extern void test_txn_memtable_table_tests_a_prepare_with_no_tuple_slot_leaves_its_unstored_slot_as_it_was(void);
 extern void test_txn_memtable_table_tests_a_moved_only_page_stays_for_an_older_hold_and_takes_later_writes(void);
 extern void test_txn_memtable_table_tests_a_step_with_no_memtable_answers_no_stop(void);
+extern void test_txn_memtable_table_tests_a_shared_page_a_half_compacted_is_sealed_by_that_halfs_split(void);
+extern void test_txn_memtable_table_tests_a_take_out_names_its_tuple_id_gone_from_its_lsn(void);
+extern void test_txn_memtable_table_tests_a_split_prepare_never_parts_a_pair(void);
 #endif
 
 #endif							/* DOLTGRES_TXN_MEMTABLE_TABLE_H */

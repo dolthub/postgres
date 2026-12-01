@@ -329,7 +329,7 @@ host_delta_directory_take_all(HostDeltaDirectoryDirectory directory, const HostD
 					host_Error_drop((HostError *) &g_error);
 				std_unwind_resume(&unwind);
 			}
-			if (!ok)
+			if (g_error_live)
 			{
 				*error = *(HostError *) &g_error;
 				return false;

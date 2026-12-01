@@ -1,0 +1,5 @@
+error[E0277]: the trait bound `chunks::thread::Io: Clone` is not satisfied
+  --> tests/ui/io_cloned.rs:20:19
+   |
+20 |     let second = <chunks::thread::Io as Clone>::clone(io);
+   |                   ^^^^^^^^^^^^^^^^^^ the trait `Clone` is not implemented for `chunks::thread::Io`

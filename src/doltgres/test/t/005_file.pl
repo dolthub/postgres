@@ -386,8 +386,7 @@ my $version = $node->safe_psql('postgres',
 );
 my $default = $node->safe_psql('postgres',
 	"SELECT oid FROM pg_tablespace WHERE spcname = 'pg_default'");
-(my $dirs = $node->safe_psql('postgres', 'SELECT doltgres_test_file(30)')) =~
-  s{\\}{/}g;
+my $dirs = $node->safe_psql('postgres', 'SELECT doltgres_test_file(30)');
 is( $dirs,
 	"$default;pg_versioned/5;pg_tblspc/16400/$version/pg_versioned/5",
 	"a database's versioned files are in pg_versioned in the data directory and in a tablespace's version directory"

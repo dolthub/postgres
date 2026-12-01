@@ -158,30 +158,31 @@ doltgres_warn_kept_wal(XLogRecPtr from, XLogRecPtr to, TimeLineID timeline, XLog
  * doltgres_next_fork_record reads the first record of the fork's two resource
  * managers whose kind, its info's high four bits, 15 more under the second, is
  * in a mask, starting at a record's end and
+ * up to a position on a timeline when its caller gives one, else
  * up to the replayed WAL in recovery, or the received WAL when asked and it is
  * further, a record the WAL receiver has received only part of ending the
  * read, or otherwise the WAL to its last inserted record's end, which it
  * flushes first, since the flushed position may fall inside a record. It
- * writes the record's kind, its end, its data's length, and its data into the
- * buffer when they fit, and returns the bytes they need, or 0 when no such
- * record starts before the position; the reader is freed whatever its read
- * raises.
+ * writes the record's kind, its end, its data's length, its start, and its
+ * data into the buffer when they fit, and returns the bytes they need, or 0
+ * when no such record starts before the position; the reader is freed
+ * whatever its read raises.
  */
 uint64
-doltgres_next_fork_record(XLogRecPtr from, RmgrId rmid, RmgrId second, uint32 kinds, bool received, char *data,
-						  size_t len)
+doltgres_next_fork_record(XLogRecPtr from, XLogRecPtr upto, TimeLineID timeline, RmgrId rmid, RmgrId second,
+						  uint32 kinds, bool received, char *data, size_t len)
 {
-	KeptRead	kept = {0};
+	KeptRead	kept = {.timeline = timeline, .upto = upto};
 	XLogReaderState *reader;
 	uint64		needed = 0;
 
-	if (RecoveryInProgress())
+	if (upto == InvalidXLogRecPtr && RecoveryInProgress())
 	{
 		kept.upto = GetXLogReplayRecPtr(&kept.timeline);
 		if (received)
 			kept.upto = Max(kept.upto, GetWalRcvFlushRecPtr(NULL, NULL));
 	}
-	else
+	else if (upto == InvalidXLogRecPtr)
 	{
 		kept.upto = GetXLogInsertEndRecPtr();
 		XLogFlush(kept.upto);
@@ -222,13 +223,14 @@ doltgres_next_fork_record(XLogRecPtr from, RmgrId rmid, RmgrId second, uint32 ki
 			if ((kinds & (1U << kind)) == 0)
 				continue;
 			length = XLogRecGetDataLen(reader);
-			needed = 1 + 2 * sizeof(uint64) + length;
+			needed = 1 + 3 * sizeof(uint64) + length;
 			if (len >= needed)
 			{
 				data[0] = (char) kind;
 				memcpy(data + 1, &reader->EndRecPtr, sizeof(uint64));
 				memcpy(data + 1 + sizeof(uint64), &length, sizeof(uint64));
-				memcpy(data + 1 + 2 * sizeof(uint64), XLogRecGetData(reader), length);
+				memcpy(data + 1 + 2 * sizeof(uint64), &reader->ReadRecPtr, sizeof(uint64));
+				memcpy(data + 1 + 3 * sizeof(uint64), XLogRecGetData(reader), length);
 			}
 			break;
 		}
@@ -259,8 +261,9 @@ wal_outcome(uint64 *pairs, size_t cap, size_t *count, TransactionId xid, XLogRec
 
 /*
  * doltgres_wal_outcomes reads, in recovery, the transaction records that
- * start between two positions on replay's timeline, ahead of replay, the WAL
- * up to the second being on disk, and writes into a buffer of pairs while
+ * start between two positions on a timeline, replay's when given 0, ahead of
+ * replay, the WAL up to the second being on disk, and writes into a buffer of
+ * pairs while
  * they fit each outcome they hold: every xid a COMMIT or COMMIT PREPARED
  * record committed, its subtransactions' included, with the record's end, and
  * every xid an ABORT or ABORT PREPARED record aborted with the record's end,
@@ -269,13 +272,14 @@ wal_outcome(uint64 *pairs, size_t cap, size_t *count, TransactionId xid, XLogRec
  * read raises.
  */
 size_t
-doltgres_wal_outcomes(XLogRecPtr from, XLogRecPtr to, uint64 *pairs, size_t cap)
+doltgres_wal_outcomes(XLogRecPtr from, XLogRecPtr to, TimeLineID timeline, uint64 *pairs, size_t cap)
 {
-	KeptRead	kept = {.upto = to};
+	KeptRead	kept = {.timeline = timeline, .upto = to};
 	XLogReaderState *reader;
 	size_t		count = 0;
 
-	(void) GetXLogReplayRecPtr(&kept.timeline);
+	if (timeline == 0)
+		(void) GetXLogReplayRecPtr(&kept.timeline);
 	reader = XLogReaderAllocate(wal_segment_size, NULL,
 								XL_ROUTINE(.page_read = &kept_page_read,
 										   .segment_open = &wal_segment_open,

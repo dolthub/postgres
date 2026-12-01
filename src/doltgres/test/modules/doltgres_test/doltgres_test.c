@@ -158,6 +158,7 @@ extern bool doltgres_test_mapped(Relation target);
 extern bool doltgres_test_rolling(Relation target);
 extern Datum doltgres_test_identity(int32 kind, Oid number, int32 attnum);
 extern Datum doltgres_test_epochs(void);
+extern int64 doltgres_test_owned_entered(void);
 
 /* The table routine's entries, which entries.list lists and postgres exports. */
 extern bool doltgres_table_am_routine(Relation relation, const TableAmRoutine **routine);
@@ -289,6 +290,7 @@ PG_FUNCTION_INFO_V1(dg_stamps_decoded);
 PG_FUNCTION_INFO_V1(dg_bases_decoded);
 PG_FUNCTION_INFO_V1(dg_spill_reads);
 PG_FUNCTION_INFO_V1(dg_rolling);
+PG_FUNCTION_INFO_V1(dg_owned_entered);
 
 /* dg_store writes the shared area's root record under the fork's lock. */
 Datum
@@ -2943,4 +2945,11 @@ Datum
 dg_spill_reads(PG_FUNCTION_ARGS)
 {
 	PG_RETURN_INT64(doltgres_test_spill_reads(PG_GETARG_INT32(0)));
+}
+
+/* dg_owned_entered returns how many calls the backend has lent an owned record, as doltgres_test_owned_entered does. */
+Datum
+dg_owned_entered(PG_FUNCTION_ARGS)
+{
+	PG_RETURN_INT64(doltgres_test_owned_entered());
 }

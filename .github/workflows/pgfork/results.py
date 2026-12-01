@@ -22,7 +22,8 @@ other meson test once under its meson name (`<suite>/<test>`), a check under `ch
 `bats:<test>`, and a cargo test under `<test binary>:<test>`. A pg_regress test whose every difference from one of its
 expected files is an order its statement leaves undefined passes, as Postgres' regression chapter's "Row Ordering
 Differences" says: rows with no ORDER BY, rows tied under one, and the rows a LIMIT or OFFSET cuts from a tied run, as
-Doltgrust's regression runner decides them. Each meson test, bats run, and test binary is marked
+Doltgrust's regression runner decides them. So does a difference only in the plan the planner chose for an EXPLAIN,
+since the fork's planner costs its own storage. Each meson test, bats run, and test binary is marked
 complete when it ran to its end (a failed meson test that printed no pg_regress results never did), so a comparison
 can tell a test the branch removed from one a crash or a timeout never reached; --incomplete marks the whole run as
 stopped before its end. --not-run records a run whose tree, by pgfork/targets.sh, builds no server, so its suites
@@ -117,6 +118,33 @@ COPY_OPTION = r"\b{}\b(?!\s*(?:=\s*)?(?:false|off|0)\b)"
 # index whose expression is the key, as Postgres looks up a bare name in ORDER BY.
 ANY, DEFINED = "any", "defined"
 
+# The parentheses EXPLAIN adds to a plan node's line: its costs, its estimated and actual rows, and its loops.
+PLAN_COSTS = re.compile(r"\s*\((?:cost=|actual |rows=|never executed)[^()]*\)")
+
+# The names EXPLAIN gives plan nodes (explain.c's pname, and a custom scan's start), each of which may follow a
+# `Parallel`, `Async`, `Partial`, or `Finalize` and starts a node's line in a text plan.
+PLAN_NODES = (
+    "Aggregate", "Append", "Bitmap Heap Scan", "Bitmap Index Scan", "BitmapAnd", "BitmapOr", "CTE Scan", "Custom Scan",
+    "Delete", "Foreign Delete", "Foreign Insert", "Foreign Scan", "Foreign Update", "Function Scan", "Gather",
+    "Gather Merge", "Group", "GroupAggregate", "Hash", "HashAggregate", "HashSetOp", "Incremental Sort",
+    "Index Only Scan", "Index Scan", "Insert", "Limit", "LockRows", "Materialize", "Memoize", "Merge", "Merge Append",
+    "MixedAggregate", "Named Tuplestore Scan", "Nested Loop", "ProjectSet", "Recursive Union", "Result", "Sample Scan",
+    "Seq Scan", "SetOp", "Sort", "Subquery Scan", "Table Function Scan", "Tid Range Scan", "Tid Scan", "Unique",
+    "Update", "Values Scan", "WindowAgg", "WorkTable Scan")
+PLAN_NODE = re.compile(r"(?:(?:Parallel|Async|Partial|Finalize) )*(?:" + "|".join(map(re.escape, PLAN_NODES))
+                       + r")(?:$|[ (])")
+
+# The rows a plan node returned when EXPLAIN ran its statement.
+ACTUAL_ROWS = re.compile(r"actual rows=([^ )]+)")
+
+# A function a script creates, with its body between dollar quotes; an EXPLAIN in a text; a format other than text in
+# an EXPLAIN's options; and a body's EXECUTE of its own argument, as `explain_filter` runs the EXPLAIN it is given.
+PLAN_FUNCTION = re.compile(r"\bcreate\s+(?:or\s+replace\s+)?function\s+(?:\w+\.)?(\w+)\s*\(.*?\$(\w*)\$(.*?)\$\2\$",
+                           re.IGNORECASE | re.DOTALL)
+PLAN_TEXT = re.compile(r"\bexplain\b", re.IGNORECASE)
+PLAN_FORMAT = re.compile(r"\bformat\s*'*\s*(?:json|xml|yaml)\b", re.IGNORECASE)
+EXECUTE_ARGUMENT = re.compile(r"\bexecute\s+\$\d+", re.IGNORECASE)
+
 # The NOTICEs that functions of the regression tests raise once per row they read, each in a `notices` check: f_leak's,
 # snoop's, and tattle's, a PL/pgSQL loop's rows, test_encoding's lines, and merge's row triggers, whose rows fire their
 # BEFORE triggers and then their AFTER triggers in one order.
@@ -143,8 +171,10 @@ INT8_TBL = [("123", "456"), ("123", "4567890123456789"), ("4567890123456789", "1
 # takes a column's values as an aggregate without ORDER BY builds them, the same elements in any order (or, given a
 # list, as many different ones of it as Postgres' value holds), as `gathered` checks; and `cursor` takes the fetches
 # from a cursor over rows in no defined order, its rows (each time its DECLARE comes, the rows its query has then, and
-# how many of them it returns) taken in one order, as `Cursors` checks; and `either` takes a column whose value compares
-# results in no defined order, so that any of its listed values is right, every other value equal.
+# how many of them it returns) taken in one order, as `Cursors` checks; `either` takes a column whose value compares
+# results in no defined order, so that any of its listed values is right, every other value equal; and `outputs` takes
+# any of its listed outputs, each what stock Postgres prints under another order of the rows, for a value the order
+# chooses that the fork's order doesn't fix from run to run, so no recording can.
 EXCEPTIONS = [
     ("with", "WITH t AS (\n    UPDATE y SET a = a * 100 RETURNING *\n)\nSELECT * FROM t LIMIT 10;",
      ("some_of", ["1100", "1200", "1300", "1400", "1500", "4200", "0", "-100", "-200", "-300", "-400", "-500", "-600",
@@ -251,6 +281,16 @@ EXCEPTIONS = [
     ("gin", "  lateral execute_text_query_heap($$select string_agg((i, j)::text, ' ') from t_gin_test_tbl where $$ "
      "|| query) res_heap;", ("either", "match", ["t", "f"])),
     ("transactions", "DECLARE ok CURSOR FOR SELECT * FROM int8_tbl;", ("cursor", "ok", [(INT8_TBL, 5)])),
+    ("subselect", "SELECT * FROM (SELECT DISTINCT a FROM pdt) s WHERE a *= ROW(1.0)::t_rec;",
+     ("outputs", [["   a   ", "-------", " (1.0)", "(1 row)", ""]])),
+    ("subselect", "SELECT * FROM (SELECT a FROM u1 UNION SELECT a FROM u2) s\nWHERE a *= ROW(1.0)::t_rec;",
+     ("outputs", [["   a   ", "-------", " (1.0)", "(1 row)", ""]])),
+    ("subselect", "SELECT * FROM (SELECT a FROM u1 INTERSECT SELECT a FROM u2) s\nWHERE a *= ROW(1.0)::t_rec;",
+     ("outputs", [["   a   ", "-------", " (1.0)", "(1 row)", ""]])),
+    ("subselect", "SELECT * FROM (SELECT a FROM u1 INTERSECT ALL SELECT a FROM u2) s\nWHERE a *= ROW(1.0)::t_rec;",
+     ("outputs", [["   a   ", "-------", " (1.0)", "(1 row)", ""]])),
+    ("subselect", "SELECT * FROM (\n  (SELECT a FROM u1 UNION SELECT a FROM u2)\n  UNION ALL\n  SELECT a FROM u2\n) s\n"
+     "WHERE a *= ROW(1.0)::t_rec;", ("outputs", [["   a   ", "-------", " (1.0)", " (1.0)", "(2 rows)", ""]])),
 ]
 
 
@@ -403,11 +443,15 @@ def continues(separator, line):
     return any(p > 0 and line[p - 1:p + 1] == "+|" for p, c in enumerate(separator) if c == "+")
 
 
+def separates(line):
+    """Returns whether a line is the separator psql draws under a table's column names."""
+    return all(part and set(part) == {"-"} for part in line.split("+"))
+
+
 def table(lines):
     """Returns an output's lines through the table header's separator, the lines of each row, and its lines from the
     row count on, or None when it holds no table."""
-    separator = next((i for i, line in enumerate(lines)
-                      if all(part and set(part) == {"-"} for part in line.split("+"))), None)
+    separator = next((i for i, line in enumerate(lines) if separates(line)), None)
     if not separator:
         return None
     count = next((i for i in range(separator + 1, len(lines)) if row_count(lines[i])), None)
@@ -802,8 +846,8 @@ class Cursors:
 
 def excepted(test, script, expected, received, order=DEFINED):
     """Returns whether a unit of a test, whose statement returns rows in an order, is one of `EXCEPTIONS` and passes its
-    check: `notices` by `noticed`, and every other check only when the received table has the expected table's columns
-    and number of rows."""
+    check: `notices` by `noticed`, `outputs` by its list, and every other check only when the received table has the
+    expected table's columns and number of rows."""
     query = "\n".join(script)
     check = next((valid for name, text, valid in EXCEPTIONS
                   if name == test and valid[0] != "cursor" and query.endswith(text)), None)
@@ -811,6 +855,8 @@ def excepted(test, script, expected, received, order=DEFINED):
         return noticed(check[1], order, expected, received)
     if check and check[0] == "elements":
         return gathered(check, expected, received)
+    if check and check[0] == "outputs":
+        return received in check[1]
     if check and check[0] == "either":
         mine, theirs = table(expected), table(received)
         if not mine or not theirs or mine[0] != theirs[0] or mine[2] != theirs[2] or len(mine[1]) != len(theirs[1]):
@@ -869,12 +915,75 @@ def units(script, output):
     return found
 
 
+def explainers(script):
+    """Returns the functions a script creates whose body runs a query it is given or an EXPLAIN, by name, each with its
+    body's text."""
+    return {m.group(1).lower(): m.group(3) for m in PLAN_FUNCTION.finditer("\n".join(script))
+            if PLAN_TEXT.search(m.group(3)) or EXECUTE_ARGUMENT.search(m.group(3))}
+
+
+def text_plan(stmt, functions):
+    """Returns whether a statement is an EXPLAIN whose plan comes as text, or a SELECT of one of the functions
+    `explainers` finds whose body or string arguments run an EXPLAIN and ask for no other format."""
+    if isinstance(stmt, ast.ExplainStmt):
+        return all(option.defname != "format" or option.arg.sval == "text" for option in stmt.options or ())
+    if not (isinstance(stmt, ast.SelectStmt) and stmt.targetList and len(stmt.targetList) == 1
+            and isinstance(stmt.targetList[0].val, ast.FuncCall)
+            and stmt.targetList[0].val.funcname[-1].sval.lower() in functions):
+        return False
+    call = stmt.targetList[0].val
+    texts = [functions[call.funcname[-1].sval.lower()]] + [
+        arg.val.sval for arg in call.args or () if isinstance(arg, ast.A_Const) and isinstance(arg.val, ast.String)]
+    return any(PLAN_TEXT.search(text) for text in texts) and not any(PLAN_FORMAT.search(text) for text in texts)
+
+
+def choices(rows):
+    """Returns what the planner chose in a text plan: each node, the line that starts the plan or an arrow, without the
+    arrow and the parentheses EXPLAIN adds to it, and each node's planned workers, which the planner sizes from the
+    tables; None when a node's line names no plan node, so that the rows are no plan."""
+    found = []
+    for i, line in enumerate(line for row in rows for line in row):
+        stripped = line.strip()
+        if i == 0 or stripped.startswith("->"):
+            node = PLAN_COSTS.sub("", stripped.removeprefix("->").strip())
+            if not PLAN_NODE.match(node):
+                return None
+            found.append(node)
+        elif stripped.startswith("Workers Planned: "):
+            found.append(stripped)
+    return found
+
+
+def planned(script, expected, received, functions):
+    """Returns whether a unit's outputs differ only in the plan the planner chose, which the fork costs to its own
+    storage: its last statement returns a text plan, as `text_plan` decides; both outputs end in one plan, their last
+    table, under the same column name, with the same lines before it and nothing but blank lines after it, so that
+    every other output of the unit compares whole; the plan's first node returned as many rows when EXPLAIN ran the
+    statement; and both are plans whose choices differ, since a difference under the same choices is not one of
+    plans."""
+    text = "\n".join("" if line.lstrip().startswith("\\") else line for line in script)
+    try:
+        stmts = parse_sql(text[parser.split(text, with_parser=False, only_slices=True)[-1]])
+    except Exception:
+        return False
+    last = lambda lines: max((i for i, line in enumerate(lines) if i and separates(line)), default=1) - 1
+    before, after = last(expected), last(received)
+    mine, theirs = table(expected[before:]), table(received[after:])
+    return bool(stmts and text_plan(stmts[-1].stmt, functions) and mine and theirs and len(mine[0]) == 2
+                and len(theirs[0]) == 2 and "|" not in mine[0][0] and expected[:before] == received[:after]
+                and mine[0][0].strip() == theirs[0][0].strip()
+                and not any(line.strip() for line in mine[2][1:] + theirs[2][1:])
+                and mine[1] and theirs[1] and ACTUAL_ROWS.findall(mine[1][0][0]) == ACTUAL_ROWS.findall(theirs[1][0][0])
+                and None not in (choices(mine[1]), choices(theirs[1])) and choices(mine[1]) != choices(theirs[1]))
+
+
 def same(test, script, expected, received):
-    """Returns whether a test's results differ from an expected output only in orders its statements leave undefined."""
+    """Returns whether a test's results differ from an expected output only in orders its statements leave undefined
+    and in the plans its EXPLAINs show."""
     mine, theirs = units(script, expected), units(script, received)
     if [lines for lines, _ in mine] != [lines for lines, _ in theirs]:
         return False
-    statements, cursors = Statements(), Cursors(test)
+    statements, cursors, functions = Statements(), Cursors(test), explainers(script)
     for (lines, out), (_, other) in zip(mine, theirs):
         order = statements.order(lines)
         fetched = cursors.fetched(lines, out, other)
@@ -887,7 +996,8 @@ def same(test, script, expected, received):
         if isinstance(order, tuple) and order[0] == "copy":
             if not copied(order, out, other):
                 return False
-        elif not (valid(order, out, other) or excepted(test, lines, out, other, order)):
+        elif not (valid(order, out, other) or excepted(test, lines, out, other, order)
+                  or planned(lines, out, other, functions)):
             return False
     return True
 
@@ -899,8 +1009,8 @@ def read(path):
 
 
 def reordered(build, name):
-    """Returns the pg_regress tests of a meson test whose results differ from one of their expected files only in
-    orders their statements leave undefined, read from the diffs it left."""
+    """Returns the pg_regress tests of a meson test whose results differ from one of their expected files only as
+    `same` allows, read from the diffs it left."""
     diffs = os.path.join(build, "testrun", *name.split("/"), "regression.diffs")
     if not os.path.exists(diffs):
         return set()

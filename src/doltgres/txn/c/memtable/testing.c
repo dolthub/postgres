@@ -62,7 +62,7 @@ txn_memtable_testing_Holder_reclaim(HostIoIo *io, bool *result, HostError *error
 /* TXN_MEMTABLE_TESTING_HOLDER_POOL_OPS is Holder's Shape and Pool: a test's pooled shape, whose atomic names its range's record. */
 const HostSharedPoolOps TXN_MEMTABLE_TESTING_HOLDER_POOL_OPS = {
 	.shape = {.id = UINT64CONST(0x7e571de0), .atomics = 1},
-	.name = {"holder", 6},
+	.hint = {"A test pool holds a fixed count of records.", 44},
 	.count = txn_memtable_testing_Holder_count,
 	.reclaim = txn_memtable_testing_Holder_reclaim,
 };
@@ -204,6 +204,7 @@ txn_memtable_testing_pushed_pad_0(void *frame_)
 	}
 	if (frame->hold_live)
 	{
+		host_delta_Hold_held(&frame->hold);
 		frame->hold_live = false;
 		host_delta_Hold_drop(&frame->hold);
 	}
@@ -235,20 +236,22 @@ txn_memtable_testing_pushed_pad_0(void *frame_)
 static bool
 txn_memtable_testing_locked(txn_memtable_testing_pushed_frame_0_t *frame, bool exclusive)
 {
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	bool		locked;
 
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return false;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	if (!host_delta_Hold_record(&frame->hold, &TXN_MEMTABLE_TESTING_KEYS_AGED_OPS, frame->keys, &record,
 								frame->error))
 		return false;
 	locked = exclusive ?
-		host_shared_Record_lock(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_TESTING_KEYS_LOCK,
-								&frame->guard, frame->error) :
-		host_shared_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_TESTING_KEYS_LOCK,
-									   &frame->guard, frame->error);
+		host_delta_Record_lock(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_TESTING_KEYS_LOCK,
+							   &frame->guard, frame->error) :
+		host_delta_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_TESTING_KEYS_LOCK,
+									  &frame->guard, frame->error);
 	frame->guard_live = locked;
 	return locked;
 }
@@ -272,6 +275,7 @@ txn_memtable_testing_pushed_body_0(void *frame_)
 		txn_memtable_testing_pushed_pad_0(frame);
 		return;
 	}
+	host_delta_Hold_held(&frame->hold);
 	list = host_delta_list_Guard_list(&frame->guard, &TXN_MEMTABLE_TESTING_KEYS_AGED_OPS.shape,
 									  TXN_MEMTABLE_INDEX_PAGES);
 	wants = host_delta_list_ListView_wants(&list);
@@ -301,6 +305,7 @@ txn_memtable_testing_pushed_body_0(void *frame_)
 		txn_memtable_testing_pushed_pad_0(frame);
 		return;
 	}
+	host_delta_Hold_held(&frame->hold);
 	if (!txn_memtable_index_keyed_open(&TXN_MEMTABLE_TESTING_KEYS_KEYED_OPS, &frame->guard, &open))
 	{
 		*frame->error = txn_memtable_testing_failed("a test's record is closed");
@@ -475,6 +480,7 @@ txn_memtable_testing_ranged_locks(txn_memtable_testing_ranged_frame_0_t *frame)
 	}
 	if (frame->hold_live)
 	{
+		host_delta_Hold_held(&frame->hold);
 		frame->hold_live = false;
 		host_delta_Hold_drop(&frame->hold);
 	}
@@ -522,19 +528,21 @@ txn_memtable_testing_ranged_pad_0(void *frame_)
 static bool
 txn_memtable_testing_ranged_memtable(txn_memtable_testing_ranged_frame_0_t *frame, uint64 location, bool exclusive)
 {
-	HostSharedRecord memtable;
+	HostDeltaRecord memtable;
 
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return false;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	if (!host_delta_Hold_record(&frame->hold, &TXN_MEMTABLE_RANGE_MEMTABLE_AGED_OPS, location, &memtable,
 								frame->error))
 		return false;
 	if (!(exclusive ?
-		  host_shared_Record_lock(memtable, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_RANGE_MEMTABLE_LOCK,
-								  &frame->guard, frame->error) :
-		  host_shared_Record_lock_shared(memtable, HOST_IO_IO_TAKES_SHORT(frame->io),
-										 TXN_MEMTABLE_RANGE_MEMTABLE_LOCK, &frame->guard, frame->error)))
+		  host_delta_Record_lock(memtable, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_RANGE_MEMTABLE_LOCK,
+								 &frame->guard, frame->error) :
+		  host_delta_Record_lock_shared(memtable, HOST_IO_IO_TAKES_SHORT(frame->io),
+										TXN_MEMTABLE_RANGE_MEMTABLE_LOCK, &frame->guard, frame->error)))
 		return false;
 	frame->guard_live = true;
 	return true;
@@ -600,6 +608,7 @@ txn_memtable_testing_ranged_key(txn_memtable_testing_ranged_frame_0_t *frame, ui
 		return false;
 	if (!txn_memtable_testing_ranged_memtable(frame, location, true))
 		return false;
+	host_delta_Hold_held(&frame->hold);
 	list = host_delta_list_GuardExclusive_list_mut(&frame->guard, &TXN_MEMTABLE_RANGE_MEMTABLE_AGED_OPS.shape,
 												   TXN_MEMTABLE_RANGE_MEMTABLE_LOCK, TXN_MEMTABLE_RANGE_RANGES);
 	if (!host_delta_list_ListMut_push(&list, &frame->hold, 0, &frame->pages, frame->error))
@@ -639,6 +648,7 @@ txn_memtable_testing_ranged_body_0(void *frame_)
 		txn_memtable_testing_ranged_pad_0(frame);
 		return;
 	}
+	host_delta_Hold_held(&frame->hold);
 	list = host_delta_list_Guard_list(&frame->guard, &TXN_MEMTABLE_RANGE_MEMTABLE_AGED_OPS.shape,
 									  TXN_MEMTABLE_RANGE_RANGES);
 	got = host_delta_list_ListView_get(&list, &frame->hold, 0, &first, frame->error);

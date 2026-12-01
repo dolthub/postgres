@@ -153,6 +153,7 @@ extern bool std_arc_into_inner(StdArcInner *self, size_t size, size_t align, voi
 extern void test_std_sync_tests_an_arc_whose_allocation_fails_drops_its_value(void);
 extern void test_std_sync_tests_an_over_aligned_arc_value_stays_aligned(void);
 extern void test_std_sync_tests_an_arcs_into_inner_takes_its_value_only_from_the_last_strong_arc(void);
+extern void test_std_sync_tests_a_guard_poisons_its_lock_only_when_dropped_by_a_panic_it_was_taken_before(void);
 #endif
 
 #endif							/* DOLTGRES_STD_SYNC_H */

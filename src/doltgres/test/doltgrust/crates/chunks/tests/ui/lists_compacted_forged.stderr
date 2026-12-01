@@ -1,0 +1,12 @@
+error[E0423]: cannot initialize a tuple struct which contains private fields
+  --> tests/ui/lists_compacted_forged.rs:18:21
+   |
+18 |     let _ = chunks::ListsCompacted(());
+   |                     ^^^^^^^^^^^^^^
+   |
+   = note: a struct named `chunks::ListsCompacted` exists in another namespace
+note: constructor is not visible here due to private fields
+  --> src/packs.rs
+   |
+   | pub struct ListsCompacted<'a>(std::marker::PhantomData<&'a Packs>);
+   |                               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ private field

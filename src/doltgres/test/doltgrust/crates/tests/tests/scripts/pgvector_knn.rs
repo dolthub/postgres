@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! The fork's replacement, without the assertions of Doltgrust's own plans, which Postgres' EXPLAIN doesn't show,
+//! for Doltgrust's crates/tests/tests/scripts/pgvector_knn.rs at 1cc06b328cd9.
+
 use harness::oid::*;
 use harness::pgx::Time;
 use harness::plan::PlanFact;
@@ -44,11 +47,6 @@ fn test_pgvector_knn() {
                 "CREATE INDEX idx_l1 ON knn USING hnsw (v vector_l1_ops);",
             ],
             assertions: &[
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT id FROM knn ORDER BY v <-> '[1.5,1,2]' LIMIT 4;",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "knn", columns: &["v"], ranges: "" }, PlanFact::NoSort]),
-                    ..A
-                },
                 ScriptTestAssertion {
                     query: "SELECT id FROM knn ORDER BY v <-> '[1.5,1,2]' LIMIT 10;",
                     expected: Expected::Rows {
@@ -211,11 +209,6 @@ fn test_pgvector_knn() {
             ],
             assertions: &[
                 ScriptTestAssertion {
-                    query: "EXPLAIN SELECT id FROM knn ORDER BY h <-> '[1.5,1,2]' LIMIT 4;",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "knn", columns: &["h"], ranges: "" }, PlanFact::NoSort]),
-                    ..A
-                },
-                ScriptTestAssertion {
                     query: "SELECT id FROM knn ORDER BY h <-> '[1.5,1,2]' LIMIT 10;",
                     expected: Expected::Rows {
                         columns: &[Column("id", INT4)],
@@ -318,11 +311,6 @@ fn test_pgvector_knn() {
             ],
             assertions: &[
                 ScriptTestAssertion {
-                    query: "EXPLAIN SELECT id FROM knn ORDER BY v <-> '[1.5,1,2]' LIMIT 4;",
-                    expected: Expected::Plan(&[PlanFact::IndexScan { table: "knn", columns: &["v"], ranges: "" }, PlanFact::NoSort]),
-                    ..A
-                },
-                ScriptTestAssertion {
                     query: "SELECT id FROM knn ORDER BY v <-> '[1.5,1,2]' LIMIT 4;",
                     expected: Expected::Rows {
                         columns: &[Column("id", INT4)],
@@ -384,11 +372,6 @@ fn test_pgvector_knn() {
                         ],
                         tag: "SELECT 4",
                     },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT id FROM knn ORDER BY l2_distance(v, '[1.5,1,2]') LIMIT 4;",
-                    expected: Expected::Plan(&[PlanFact::Sort, PlanFact::FullScan { table: "knn" }]),
                     ..A
                 },
                 ScriptTestAssertion {

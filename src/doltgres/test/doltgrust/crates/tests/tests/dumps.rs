@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! The fork's replacement, which leaves out none of a dump's statements, for
+//! Doltgrust's crates/tests/tests/dumps.rs at 1cc06b328cd9.
+
 use harness::dumps::{ImportTest, run_import_test};
 
 #[test]
@@ -21,7 +24,7 @@ fn scrubbed_1() {
         name: "Scrubbed-1",
         set_up_script: &["CREATE USER behfjgnf WITH SUPERUSER PASSWORD 'password';"],
         sql_filename: "scrubbed-1.sql",
-        skip_queries: &["CREATE UNIQUE INDEX dawkmezfehakyikllr"],
+        skip_queries: &[],
     });
 }
 

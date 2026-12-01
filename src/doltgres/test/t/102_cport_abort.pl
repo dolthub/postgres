@@ -106,5 +106,31 @@ like(
 );
 like($log, $aborted, 'a failed allocation in host\'s tests aborts');
 
+# A panic that can't unwind under the fork's panic hook writes its location
+# and message to the server log before the abort, which no entry reports
+# otherwise: a fold worker's at an injection point, before the postmaster's
+# line about the worker's death (bugs row 554).
+SKIP:
+{
+	skip 'Injection points not supported by this build', 1
+	  if $ENV{enable_injection_points} ne 'yes';
+	$node->safe_psql('postgres',
+		'CREATE EXTENSION injection_points; CREATE TABLE folded (n int PRIMARY KEY); INSERT INTO folded SELECT generate_series(1, 10)'
+	);
+	my $offset = -s $node->logfile;
+	$node->safe_psql('postgres',
+		"SELECT injection_points_attach('doltgres-fold-worker-panic', 'notice')"
+	);
+	$node->psql('postgres', 'CHECKPOINT');
+	$node->wait_for_log(qr/"fold worker" \(PID \d+\) was terminated by/,
+		$offset);
+	$node->poll_query_until('postgres', 'SELECT 1');
+	like(
+		slurp_file($node->logfile, $offset),
+		qr/panicked at [^\n]+:\d+:\d+:\na fold worker panicked at its injection point\n.*"fold worker" \(PID \d+\) was terminated by/s,
+		"a fold worker's panic that can't unwind logs its location before the postmaster reports its death"
+	);
+}
+
 $node->stop;
 done_testing();

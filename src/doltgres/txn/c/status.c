@@ -53,6 +53,12 @@
  */
 #define TXN_STATUS_LSNS (UINT64CONST(1) << 62)
 
+/*
+ * TXN_STATUS_ABORTED is the bit of an outcome word, and of a process's slot's
+ * end, that marks an abort record's end (bugs row 484).
+ */
+#define TXN_STATUS_ABORTED (UINT64CONST(1) << 63)
+
 /* TXN_STATUS_SLOTS_PER_SEGMENT is the count of entries a slot segment holds. */
 #define TXN_STATUS_SLOTS_PER_SEGMENT UINT64CONST(2048)
 
@@ -143,17 +149,28 @@ txn_status_Outcome_word(TxnStatusOutcome self, uint64 *result)
 		case TXN_STATUS_OUTCOME_PENDING_IN:
 			*result = TXN_STATUS_LSNS | self.u.pending_in;
 			return true;
+		case TXN_STATUS_OUTCOME_ABORTED:
+			*result = TXN_STATUS_ABORTED | self.u.aborted;
+			return self.u.aborted != 0 && self.u.aborted < TXN_STATUS_LSNS;
 	}
 	pg_unreachable();
 }
 
-/* txn_status_Outcome_of returns what an outcome word says: from LSNS on, the process its low 32 bits number. */
+/*
+ * txn_status_Outcome_of returns what an outcome word says: with ABORTED, an
+ * abort record's end; else from LSNS on, the process its low 32 bits number.
+ */
 TxnStatusOutcome
 txn_status_Outcome_of(uint64 word)
 {
 	TxnStatusOutcome outcome = {.tag = TXN_STATUS_OUTCOME_UNOWNED};
 
-	if (word != 0 && word < TXN_STATUS_LSNS)
+	if ((word & TXN_STATUS_ABORTED) != 0)
+	{
+		outcome.tag = TXN_STATUS_OUTCOME_ABORTED;
+		outcome.u.aborted = word & ~TXN_STATUS_ABORTED;
+	}
+	else if (word != 0 && word < TXN_STATUS_LSNS)
 	{
 		outcome.tag = TXN_STATUS_OUTCOME_COMMITTED;
 		outcome.u.committed = word;
@@ -176,6 +193,8 @@ txn_status_Outcome_PartialEq_eq(const TxnStatusOutcome *self, const TxnStatusOut
 		return self->u.committed == other->u.committed;
 	if (self->tag == TXN_STATUS_OUTCOME_PENDING_IN)
 		return self->u.pending_in == other->u.pending_in;
+	if (self->tag == TXN_STATUS_OUTCOME_ABORTED)
+		return self->u.aborted == other->u.aborted;
 	return true;
 }
 
@@ -197,6 +216,10 @@ txn_status_Outcome_Debug_fmt(const void *value, StdFormatter *f)
 		case TXN_STATUS_OUTCOME_PENDING_IN:
 			t = std_fmt_debug_tuple(f, "PendingIn", 9);
 			std_DebugTuple_field(&t, &self->u.pending_in, std_u32_Debug_fmt);
+			return std_DebugTuple_finish(&t);
+		case TXN_STATUS_OUTCOME_ABORTED:
+			t = std_fmt_debug_tuple(f, "Aborted", 7);
+			std_DebugTuple_field(&t, &self->u.aborted, std_u64_Debug_fmt);
 			return std_DebugTuple_finish(&t);
 	}
 	pg_unreachable();
@@ -358,6 +381,7 @@ txn_status_load(HostSharedRecord root, size_t atomic)
 static bool
 txn_status_page(const HostDeltaHold *hold, HostSharedRecord root, size_t run, HostDeltaPageRef *page,
 				HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	uint64		name;
 	HostDeltaPagePage named;
@@ -372,6 +396,7 @@ txn_status_page(const HostDeltaHold *hold, HostSharedRecord root, size_t run, Ho
 static bool
 txn_status_slotted(const HostDeltaHold *hold, HostSharedRecord root, uint64 slot, HostDeltaPageRef *page,
 				   uint64 *at, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	*at = (slot % TXN_STATUS_SLOTS_PER_SEGMENT) * TXN_STATUS_SLOT_WORDS;
 	return txn_status_page(hold, root, txn_status_slot_word(slot / TXN_STATUS_SLOTS_PER_SEGMENT), page, error);
@@ -381,6 +406,7 @@ txn_status_slotted(const HostDeltaHold *hold, HostSharedRecord root, uint64 slot
 static bool
 txn_status_located(const HostDeltaHold *hold, HostSharedRecord root, uint64 place, HostDeltaPageRef *page,
 				   uint64 *at, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	*at = (place % TXN_STATUS_PLACES) * TXN_STATUS_PLACE_WORDS;
 	return txn_status_page(hold, root, txn_status_index_word(place / TXN_STATUS_PLACES), page, error);
@@ -389,6 +415,7 @@ txn_status_located(const HostDeltaHold *hold, HostSharedRecord root, uint64 plac
 /* txn_status_word reads a word of a page. */
 static bool
 txn_status_word(const HostDeltaPageRef *page, uint64 index, HostDeltaWord *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	return host_delta_PageRef_word(page, index, result, error);
 }
@@ -396,6 +423,7 @@ txn_status_word(const HostDeltaPageRef *page, uint64 index, HostDeltaWord *resul
 /* txn_status_word_load loads a word of a page. */
 static bool
 txn_status_word_load(const HostDeltaPageRef *page, uint64 index, uint64 *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostDeltaWord word;
 
@@ -408,6 +436,7 @@ txn_status_word_load(const HostDeltaPageRef *page, uint64 index, uint64 *result,
 /* txn_status_word_store stores into a word of a page. */
 static bool
 txn_status_word_store(const HostDeltaPageRef *page, uint64 index, uint64 value, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostDeltaWord word;
 
@@ -425,6 +454,7 @@ txn_status_word_store(const HostDeltaPageRef *page, uint64 index, uint64 value, 
 static bool
 txn_status_found(const HostDeltaHold *hold, HostSharedRecord root, uint64 key, uint64 capacity, bool *some,
 				 uint64 *slot, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	uint64		place = txn_status_first(key, capacity);
 
@@ -481,7 +511,10 @@ txn_status_release(TxnStatusScope *scope)
 		host_shared_Guard_drop(&scope->guard);
 	scope->guard_live = false;
 	if (scope->hold_live)
+	{
+		host_delta_Hold_held(&scope->hold);
 		host_delta_Hold_drop(&scope->hold);
+	}
 	scope->hold_live = false;
 }
 
@@ -506,6 +539,7 @@ txn_status_run(void *frame, void (*body) (void *frame))
 /* txn_status_hold takes the scope's delta hold. */
 static bool
 txn_status_hold(TxnStatusScope *scope)
+STD_TRY_ACQUIRE_SHARED(true, HOST_DELTA_HOLDING)
 {
 	if (!host_delta_hold(scope->io, &scope->hold, scope->error))
 		return false;
@@ -580,7 +614,11 @@ txn_status_entered(void *frame_)
 		scope->ok = true;
 		return;
 	}
-	if (!txn_status_hold(scope) || !txn_status_root(scope) || !txn_status_lock(scope, false))
+	if (!txn_status_hold(scope))
+		return;
+	host_delta_Hold_keep(&scope->hold);
+	host_delta_Hold_held(&scope->hold);
+	if (!txn_status_root(scope) || !txn_status_lock(scope, false))
 		return;
 	capacity = txn_status_load(scope->root, TXN_STATUS_CAPACITY);
 	if (capacity == 0)
@@ -622,6 +660,77 @@ txn_status_entered(void *frame_)
 	}
 	frame->some = true;
 	scope->ok = true;
+}
+
+/* txn_status_oldest_frame_t is oldest's state: its scope and the oldest xid it found. */
+typedef struct txn_status_oldest_frame_t
+{
+	TxnStatusScope scope;
+	bool		some;
+	uint64		oldest;
+} txn_status_oldest_frame_t;
+
+/* txn_status_oldest_body reads every entry's xid word and count under the lock shared, keeping the oldest a version names. */
+static void
+txn_status_oldest_body(void *frame_)
+{
+	txn_status_oldest_frame_t *frame = frame_;
+	TxnStatusScope *scope = &frame->scope;
+	uint64		capacity;
+
+	if (!txn_status_hold(scope))
+		return;
+	host_delta_Hold_keep(&scope->hold);
+	host_delta_Hold_held(&scope->hold);
+	if (!txn_status_root(scope) || !txn_status_lock(scope, false))
+		return;
+	capacity = txn_status_load(scope->root, TXN_STATUS_CAPACITY);
+	for (uint64 place = 0; place < capacity; place++)
+	{
+		HostDeltaPageRef page;
+		uint64		at;
+		uint64		xid;
+		uint64		stored;
+		HostDeltaPageRef slots;
+		uint64		slot_at;
+		uint64		count;
+
+		if (!txn_status_located(&scope->hold, scope->root, place, &page, &at, scope->error) ||
+			!txn_status_word_load(&page, at, &xid, scope->error) ||
+			!txn_status_word_load(&page, at + 1, &stored, scope->error))
+			return;
+		if (stored == 0 || xid == TXN_STATUS_FREE || xid == TXN_STATUS_REMOVED)
+			continue;
+		if (!txn_status_slotted(&scope->hold, scope->root, stored - 1, &slots, &slot_at, scope->error) ||
+			!txn_status_word_load(&slots, slot_at + 2, &count, scope->error))
+			return;
+		if (count == 0)
+			continue;
+		if (!frame->some || xid < frame->oldest)
+		{
+			frame->some = true;
+			frame->oldest = xid;
+		}
+	}
+	scope->ok = true;
+}
+
+/*
+ * txn_status_oldest returns the oldest xid the table holds an entry of that a
+ * version names, its count above zero, or false for none: every unfolded
+ * version's top-level writer keeps its entry counted, so the commit log keeps
+ * every status from it on (H4; bugs row 104).
+ */
+bool
+txn_status_oldest(HostIoIo *io, bool *has_result, uint64 *result, HostError *error)
+{
+	txn_status_oldest_frame_t frame = {.scope = {.io = io, .error = error}};
+
+	if (!txn_status_run(&frame, txn_status_oldest_body))
+		return false;
+	*has_result = frame.some;
+	*result = frame.oldest;
+	return true;
 }
 
 /* txn_status_lookup returns an xid's entry, or false for an xid without one. */
@@ -684,6 +793,7 @@ txn_status_settled(HostIoIo *io, HostXid xid, TxnStatusOutcome from, TxnStatusOu
 /* txn_status_freed pushes a slot onto the free list under the table's lock shared, its xid word cleared first. */
 static bool
 txn_status_freed(HostSharedRecord root, const HostDeltaPageRef *page, uint64 at, uint64 slot, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	if (!txn_status_word_store(page, at, TXN_STATUS_FREE, error))
 		return false;
@@ -706,6 +816,7 @@ txn_status_freed(HostSharedRecord root, const HostDeltaPageRef *page, uint64 at,
  */
 static bool
 txn_status_claimed(const HostDeltaHold *hold, HostSharedRecord root, bool *some, uint64 *slot, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	*some = false;
 	for (;;)
@@ -904,7 +1015,11 @@ txn_status_take_body(void *frame_)
 		scope->ok = true;
 		return;
 	}
-	if (!txn_status_hold(scope) || !txn_status_lock(scope, false))
+	if (!txn_status_hold(scope))
+		return;
+	host_delta_Hold_keep(&scope->hold);
+	host_delta_Hold_held(&scope->hold);
+	if (!txn_status_lock(scope, false))
 		return;
 	scope->ok = true;
 	frame->took = TXN_STATUS_TOOK_AGAIN;
@@ -989,7 +1104,8 @@ txn_status_take_body(void *frame_)
  * txn_status_take takes room for an xid's entry with an outcome and a count
  * of zero, growing the index first when it is at its load factor and linking
  * a slot segment when every slot is taken, and returns the entry's slot, with
- * whether the xid had an entry already, which it leaves as it is.
+ * whether the xid had an entry already, which it leaves as it is; each round
+ * after the first checks for a pending interrupt (bugs row 570).
  */
 bool
 txn_status_take(HostIoIo *io, HostXid xid, TxnStatusOutcome outcome, TxnStatusRoomed *result_0, bool *result_1,
@@ -1008,11 +1124,11 @@ txn_status_take(HostIoIo *io, HostXid xid, TxnStatusOutcome outcome, TxnStatusRo
 		*error = txn_status_internal("a status table outcome is out of range");
 		return false;
 	}
-	for (;;)
+	for (bool first = true;; first = false)
 	{
 		txn_status_take_frame_t frame = {.scope = {.io = io, .error = error}, .key = key, .word = word};
 
-		if (!txn_status_run(&frame, txn_status_take_body))
+		if ((!first && !host_io_Io_check(io, error)) || !txn_status_run(&frame, txn_status_take_body))
 			return false;
 		switch (frame.took)
 		{
@@ -1050,6 +1166,7 @@ typedef struct txn_status_counted_frame_t
 /* txn_status_counted_body adds the amount to the entry's count under the table's lock shared. */
 static void
 txn_status_counted_body(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_status_counted_frame_t *frame = frame_;
 	HostSharedRecord root;
@@ -1122,7 +1239,11 @@ txn_status_remove_body(void *frame_)
 	if (!txn_status_key(frame->xid, &key))
 		return;
 	scope->ok = false;
-	if (!txn_status_hold(scope) || !txn_status_root(scope) || !txn_status_lock(scope, false))
+	if (!txn_status_hold(scope))
+		return;
+	host_delta_Hold_keep(&scope->hold);
+	host_delta_Hold_held(&scope->hold);
+	if (!txn_status_root(scope) || !txn_status_lock(scope, false))
 		return;
 	scope->ok = true;
 	capacity = txn_status_load(scope->root, TXN_STATUS_CAPACITY);
@@ -1262,18 +1383,54 @@ txn_status_prepared_registered(const HostSharedListed *listed, HostLsn end)
 }
 
 /*
+ * txn_status_aborted_registered stores an abort's pair in the process's own
+ * slot as registered stores a commit's, the end marked ABORTED, inside the
+ * abort's critical section, so that a free space map spill of the
+ * transaction passes at the abort's end with no write at the abort (bugs row
+ * 484).
+ */
+void
+txn_status_aborted_registered(const HostSharedListed *listed, HostXid xid, HostLsn end)
+{
+	uint64		roomed;
+
+	if (txn_status_local_existing(&txn_status_ROOMED.local, &roomed) && roomed == xid.f0)
+	{
+		host_shared_store_own(&TXN_STATUS_COMMITS_PROC_SLOTS_OPS, listed, TXN_STATUS_COMMIT_END_INDEX,
+							  TXN_STATUS_ABORTED | end);
+		host_shared_store_own(&TXN_STATUS_COMMITS_PROC_SLOTS_OPS, listed, TXN_STATUS_COMMIT_XID_INDEX, xid.f0);
+	}
+}
+
+/*
+ * txn_status_prepared_aborted is aborted_registered for the prepared
+ * transaction whose abort prepared_committing readied in this backend.
+ */
+void
+txn_status_prepared_aborted(const HostSharedListed *listed, HostLsn end)
+{
+	uint64		prepared;
+
+	if (txn_status_local_existing(&txn_status_PREPARED.local, &prepared))
+	{
+		HostXid		xid = {prepared};
+
+		txn_status_aborted_registered(listed, xid, end);
+	}
+}
+
+/*
  * txn_status_moved moves the pair in the process's own slot into its xid's
  * entry: where the entry is still pending in this process, it stores the end
- * as the entry's outcome and drops the entry when nothing names it; then it
- * clears the slot's xid.
+ * as the entry's outcome, an abort's as ABORTED, and drops the entry when
+ * nothing names it; then it clears the slot's xid.
  */
 static bool
 txn_status_moved(HostIoIo *io, const HostSharedMine *mine, HostError *error)
 {
 	HostXid		xid = {host_shared_Mine_load(mine, TXN_STATUS_COMMIT_XID_INDEX)};
 	TxnStatusOutcome pending = txn_status_pending_here();
-	TxnStatusOutcome committed = {.tag = TXN_STATUS_OUTCOME_COMMITTED,
-	.u.committed = host_shared_Mine_load(mine, TXN_STATUS_COMMIT_END_INDEX)};
+	TxnStatusOutcome ended = txn_status_Outcome_of(host_shared_Mine_load(mine, TXN_STATUS_COMMIT_END_INDEX));
 	bool		some;
 	TxnStatusEntry entry;
 	bool		settled;
@@ -1285,7 +1442,7 @@ txn_status_moved(HostIoIo *io, const HostSharedMine *mine, HostError *error)
 		return false;
 	if (some && txn_status_Outcome_PartialEq_eq(&entry.outcome, &pending))
 	{
-		if (!txn_status_settled(io, xid, pending, committed, &settled, error))
+		if (!txn_status_settled(io, xid, pending, ended, &settled, error))
 			return false;
 		if (settled && entry.count == 0 && !txn_status_remove(io, xid, &removed, error))
 			return false;
@@ -1323,8 +1480,9 @@ txn_status_roomed(HostIoIo *io, HostXid top, TxnStatusRoomed *result, HostError 
 
 /*
  * txn_status_prepared_committing readies the registration of a prepared
- * transaction's commit, ahead of its critical section: it moves the pair in
- * the process's slot, then points the prepared xid's entry at this process.
+ * transaction's commit or abort (bugs row 484), ahead of its critical
+ * section: it moves the pair in the process's slot, then points the prepared
+ * xid's entry at this process.
  */
 bool
 txn_status_prepared_committing(HostIoIo *io, HostXid xid, HostError *error)
@@ -1399,6 +1557,23 @@ txn_status_redo_committed(HostIoIo *io, HostXid xid, HostLsn end, HostError *err
 	bool		settled;
 
 	return txn_status_settled(io, xid, unowned, committed, &settled, error);
+}
+
+/*
+ * txn_status_redo_aborted stores a replayed abort record's end as its
+ * transaction's outcome, ABORTED, where the transaction took room in the
+ * replay, pending in no process, as the primary's abort registered it, so a
+ * standby's folds pass its free space map spills where its primary's do
+ * (bugs row 484).
+ */
+bool
+txn_status_redo_aborted(HostIoIo *io, HostXid xid, HostLsn end, HostError *error)
+{
+	TxnStatusOutcome unowned = {.tag = TXN_STATUS_OUTCOME_UNOWNED};
+	TxnStatusOutcome aborted = {.tag = TXN_STATUS_OUTCOME_ABORTED, .u.aborted = end};
+	bool		settled;
+
+	return txn_status_settled(io, xid, unowned, aborted, &settled, error);
 }
 
 /* txn_status_lowered_frame_t is lowered's state: the processes it reads, while live, and its arguments. */
@@ -1503,13 +1678,16 @@ txn_status_Commit_Debug_fmt(const void *value, StdFormatter *f)
 }
 
 /*
- * txn_status_committed reads a top-level xid's commit from its entry,
- * following an entry pending in a process to that process's slot: once seam 1
- * says the xid committed, the slot's xid, then its end, then the entry again,
- * the end taken when the slot named the xid and the entry was unchanged.
+ * txn_status_ended reads where a top-level xid's commit record ends, or with
+ * aborted its abort record (bugs row 484), from its entry, following an entry
+ * pending in a process to that process's slot: once seam 1 says the xid so
+ * ended, the slot's xid, then its end, then the entry again, the end taken
+ * when the slot named the xid, its end the outcome asked, and the entry was
+ * unchanged. An abort's pair lands after the commit log's abort, so a slot
+ * that doesn't name an aborted xid answers it pending.
  */
-bool
-txn_status_committed(HostIoIo *io, HostXid xid, TxnStatusCommit *result, HostError *error)
+static bool
+txn_status_ended(HostIoIo *io, HostXid xid, bool aborted, TxnStatusCommit *result, HostError *error)
 {
 	for (;;)
 	{
@@ -1528,13 +1706,13 @@ txn_status_committed(HostIoIo *io, HostXid xid, TxnStatusCommit *result, HostErr
 			result->tag = TXN_STATUS_COMMIT_MISSING;
 			return true;
 		}
-		if (entry.outcome.tag == TXN_STATUS_OUTCOME_COMMITTED)
+		if (entry.outcome.tag == (aborted ? TXN_STATUS_OUTCOME_ABORTED : TXN_STATUS_OUTCOME_COMMITTED))
 		{
 			result->tag = TXN_STATUS_COMMIT_AT;
-			result->u.at = entry.outcome.u.committed;
+			result->u.at = aborted ? entry.outcome.u.aborted : entry.outcome.u.committed;
 			return true;
 		}
-		if (entry.outcome.tag == TXN_STATUS_OUTCOME_UNOWNED)
+		if (entry.outcome.tag != TXN_STATUS_OUTCOME_PENDING_IN)
 		{
 			result->tag = TXN_STATUS_COMMIT_PENDING;
 			return true;
@@ -1542,7 +1720,7 @@ txn_status_committed(HostIoIo *io, HostXid xid, TxnStatusCommit *result, HostErr
 		process = entry.outcome.u.pending_in;
 		if (!host_status(HOST_IO_IO_IO_DOORS(io), xid, &status, error))
 			return false;
-		if (status != HOST_STATUS_COMMITTED)
+		if (status != (aborted ? HOST_STATUS_ABORTED : HOST_STATUS_COMMITTED))
 		{
 			result->tag = TXN_STATUS_COMMIT_PENDING;
 			return true;
@@ -1550,17 +1728,40 @@ txn_status_committed(HostIoIo *io, HostXid xid, TxnStatusCommit *result, HostErr
 		if (!host_shared_load(&TXN_STATUS_COMMITS_PROC_SLOTS_OPS, TXN_STATUS_COMMIT_XID_INDEX, process, &named, error) ||
 			!host_shared_load(&TXN_STATUS_COMMITS_PROC_SLOTS_OPS, TXN_STATUS_COMMIT_END_INDEX, process, &end, error))
 			return false;
-		if (named != xid.f0)
-			continue;
+		if (named != xid.f0 || ((end & TXN_STATUS_ABORTED) != 0) != aborted)
+		{
+			if (!aborted)
+				continue;
+			result->tag = TXN_STATUS_COMMIT_PENDING;
+			return true;
+		}
 		if (!txn_status_lookup(io, xid, &some, &again, error))
 			return false;
 		if (some && txn_status_Entry_PartialEq_eq(&again, &entry))
 		{
 			result->tag = TXN_STATUS_COMMIT_AT;
-			result->u.at = end;
+			result->u.at = end & ~TXN_STATUS_ABORTED;
 			return true;
 		}
 	}
+}
+
+/* txn_status_committed reads where a top-level xid's commit record ends, as ended does. */
+bool
+txn_status_committed(HostIoIo *io, HostXid xid, TxnStatusCommit *result, HostError *error)
+{
+	return txn_status_ended(io, xid, false, result, error);
+}
+
+/*
+ * txn_status_aborted_at reads where a top-level xid's abort record ends, as
+ * ended does, at for an abort the entry or its process's slot records and
+ * pending otherwise (bugs row 484).
+ */
+bool
+txn_status_aborted_at(HostIoIo *io, HostXid xid, TxnStatusCommit *result, HostError *error)
+{
+	return txn_status_ended(io, xid, true, result, error);
 }
 
 /* TxnStatusDropped is why a growth's first pass found an entry no longer needed: its xid ended or aborted. */
@@ -1632,8 +1833,9 @@ txn_status_marked_order(const void *a, const void *b)
 
 /*
  * txn_status_grow_frame_t is grow's state across its pad: its scope, the
- * entries its first pass read, the ones it marked, the new segments, and the
- * second pass's vectors, each while live.
+ * entries its first pass read, how many aborted ones it passed over that a
+ * free space map spill still counts, the ones it marked, the new segments,
+ * and the second pass's vectors, each while live.
  */
 typedef struct txn_status_grow_frame_t
 {
@@ -1641,6 +1843,7 @@ typedef struct txn_status_grow_frame_t
 	uint64		capacity;
 	StdVec		entries;
 	bool		entries_live;
+	uint64		held;
 	StdVec		marked;
 	bool		marked_live;
 	StdVec		pages;
@@ -1689,7 +1892,12 @@ txn_status_needed(HostSharedRecord root, uint64 capacity)
 		(capacity == 0 || txn_status_crowded(txn_status_load(root, TXN_STATUS_TAKEN), capacity));
 }
 
-/* txn_status_grow_read is grow's first pass: every entry's xid word and count, read under the lock shared. */
+/*
+ * txn_status_grow_read is grow's first pass: every entry's xid word and count,
+ * read under the lock shared, but an aborted entry's still counted, which a
+ * free space map spill keeps until its fold passes it (bugs row 484) and
+ * which it counts among those the growth keeps (bugs row 570).
+ */
 static bool
 txn_status_grow_read(txn_status_grow_frame_t *frame, bool *needed)
 {
@@ -1700,7 +1908,11 @@ txn_status_grow_read(txn_status_grow_frame_t *frame, bool *needed)
 	*needed = true;
 	if (frame->capacity == 0)
 		return true;
-	if (!txn_status_hold(scope) || !txn_status_root(scope) || !txn_status_lock(scope, false))
+	if (!txn_status_hold(scope))
+		return false;
+	host_delta_Hold_keep(&scope->hold);
+	host_delta_Hold_held(&scope->hold);
+	if (!txn_status_root(scope) || !txn_status_lock(scope, false))
 		return false;
 	*needed = txn_status_needed(scope->root, frame->capacity);
 	for (uint64 place = 0; *needed && place < frame->capacity; place++)
@@ -1711,6 +1923,7 @@ txn_status_grow_read(txn_status_grow_frame_t *frame, bool *needed)
 		uint64		stored;
 		HostDeltaPageRef slots;
 		uint64		slot_at;
+		uint64		outcome;
 
 		if (!txn_status_located(&scope->hold, scope->root, place, &page, &at, scope->error) ||
 			!txn_status_word_load(&page, at, &entry.f0, scope->error) ||
@@ -1719,8 +1932,14 @@ txn_status_grow_read(txn_status_grow_frame_t *frame, bool *needed)
 		if (stored == 0 || entry.f0 == TXN_STATUS_FREE || entry.f0 == TXN_STATUS_REMOVED)
 			continue;
 		if (!txn_status_slotted(&scope->hold, scope->root, stored - 1, &slots, &slot_at, scope->error) ||
+			!txn_status_word_load(&slots, slot_at + 1, &outcome, scope->error) ||
 			!txn_status_word_load(&slots, slot_at + 2, &entry.f1, scope->error))
 			return false;
+		if ((outcome & TXN_STATUS_ABORTED) != 0 && entry.f1 != 0)
+		{
+			frame->held++;
+			continue;
+		}
 		std_vec_push_Checked(&frame->entries, &entry, sizeof(entry), _Alignof(std_TupleU64U64_t));
 	}
 	txn_status_release(scope);
@@ -1789,7 +2008,11 @@ txn_status_grow_copy(txn_status_grow_frame_t *frame, uint64 grown, bool *retire)
 	uint64		name;
 
 	*retire = false;
-	if (!txn_status_hold(scope) || !txn_status_root(scope) || !txn_status_lock(scope, true))
+	if (!txn_status_hold(scope))
+		return false;
+	host_delta_Hold_keep(&scope->hold);
+	host_delta_Hold_held(&scope->hold);
+	if (!txn_status_root(scope) || !txn_status_lock(scope, true))
 		return false;
 	if (!txn_status_needed(scope->root, frame->capacity))
 		return true;
@@ -1927,7 +2150,7 @@ txn_status_grow_body(void *frame_)
 	if (!txn_status_grow_marks(frame) ||
 		!host_pause(HOST_SHARED_IO_PAUSES(scope->io), "doltgres-status-grow-decided", scope->error))
 		return;
-	grown = txn_status_sized((uint64) (frame->entries.len - frame->marked.len));
+	grown = txn_status_sized((uint64) (frame->entries.len - frame->marked.len) + frame->held);
 	segments = (size_t) (grown / TXN_STATUS_PLACES);
 	std_vec_with_capacity_Checked(&sizes, segments, sizeof(HostDeltaPageSize), _Alignof(HostDeltaPageSize));
 	for (size_t i = 0; i < segments; i++)
@@ -1997,8 +2220,15 @@ test_txn_status_tests_a_key_whose_slot_isnt_stored_yet_leaves_its_slot_as_it_was
 	bool		some = true;
 
 	scope.error = &error;
-	if (!txn_status_take(&test_io.io, xid, running, &roomed, &had, &error) || !txn_status_key(xid, &key) ||
-		!txn_status_hold(&scope) || !txn_status_root(&scope) || !txn_status_lock(&scope, true))
+	if (!txn_status_take(&test_io.io, xid, running, &roomed, &had, &error) || !txn_status_key(xid, &key))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 5, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	if (!txn_status_hold(&scope))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 5, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	host_delta_Hold_keep(&scope.hold);
+	host_delta_Hold_held(&scope.hold);
+	if (!txn_status_root(&scope) || !txn_status_lock(&scope, true))
 		STD_RESULT_EXPECT_FAILED(__LINE__, 5, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	capacity = txn_status_load(scope.root, TXN_STATUS_CAPACITY);
@@ -2155,7 +2385,12 @@ txn_status_tests_capacity(HostIoIo *io)
 	uint64		capacity;
 
 	scope.error = &error;
-	if (!txn_status_hold(&scope) || !txn_status_root(&scope))
+	if (!txn_status_hold(&scope))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	host_delta_Hold_keep(&scope.hold);
+	host_delta_Hold_held(&scope.hold);
+	if (!txn_status_root(&scope))
 		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	capacity = txn_status_load(scope.root, TXN_STATUS_CAPACITY);
@@ -2620,8 +2855,10 @@ test_txn_status_tests_a_slot_stays_its_entrys_across_a_growth_and_a_removed_ones
 		txn_status_tests_took(io, xid, unowned);
 		txn_status_tests_added(io, xid, 1, &count);
 	}
-	if (!host_delta_hold(io, &hold, &error) ||
-		!txn_status_counted(HOST_IO_IO_TAKES_SHORT(io), &hold, roomed, 1, &error))
+	if (!host_delta_hold(io, &hold, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	if (!txn_status_counted(HOST_IO_IO_TAKES_SHORT(io), &hold, roomed, 1, &error))
 		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	host_delta_Hold_drop(&hold);
@@ -2693,6 +2930,109 @@ test_txn_status_tests_a_growth_while_the_proc_array_cant_answer_keeps_an_ended_e
 	STD_ASSERT(__LINE__, 0, !txn_status_tests_looked_up(io, aborted, &entry), "lookup(io, aborted).unwrap() == None");
 	txn_status_tests_grown(io);
 	STD_ASSERT(__LINE__, 0, !txn_status_tests_looked_up(io, ended, &entry), "lookup(io, ended).unwrap() == None");
+	simc_TestIo_drop(&test_io);
+}
+
+/* txn_status_tests_aborted_is asserts at a line what aborted_at answers of an xid. */
+static void
+txn_status_tests_aborted_is(uint32 line, HostIoIo *io, HostXid xid, TxnStatusCommit wanted)
+{
+	TxnStatusCommit aborted;
+	HostError	error;
+
+	if (!txn_status_aborted_at(io, xid, &aborted, &error))
+		STD_RESULT_EXPECT_FAILED(line, 0, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	STD_ASSERT_EQ(line, 0, txn_status_Commit_PartialEq_eq(&aborted, &wanted), &aborted, txn_status_Commit_Debug_fmt,
+				  &wanted, txn_status_Commit_Debug_fmt);
+}
+
+/*
+ * An abort's end reaches its entry on a primary and a standby alike (bugs row
+ * 484): a primary's abort answers pending until its pair is registered, then
+ * its registered end, which its move stores in the entry as ABORTED, where it
+ * reads no commit; a standby's entry, pending in no process, takes the same end
+ * from the replayed abort; an aborted entry nothing names is dropped by its
+ * move.
+ */
+void
+test_txn_status_tests_an_aborts_end_reaches_its_entry_on_a_primary_and_a_standby_alike(void)
+{
+	SimcTestIo	test_io = simc_io();
+	HostIoIo   *io = &test_io.io;
+	HostSharedMine mine = txn_status_tests_mine(io);
+	HostXid		primary = simc_begin();
+	HostXid		standby = simc_begin();
+	HostXid		unnamed = simc_begin();
+	TxnStatusCommit pending = {.tag = TXN_STATUS_COMMIT_PENDING};
+	TxnStatusCommit at = {.tag = TXN_STATUS_COMMIT_AT, .u.at = 400};
+	TxnStatusOutcome unowned = {.tag = TXN_STATUS_OUTCOME_UNOWNED};
+	TxnStatusEntry settled = {.outcome = {.tag = TXN_STATUS_OUTCOME_ABORTED, .u.aborted = 400}, .count = 1};
+	TxnStatusEntry entry;
+	TxnStatusRoomed roomed;
+	HostError	error;
+	uint64		count;
+	bool		had;
+
+	txn_status_tests_roomed(io, primary);
+	txn_status_tests_added(io, primary, 1, &count);
+	simc_abort(primary);
+	txn_status_tests_aborted_is(__LINE__, io, primary, pending);
+	txn_status_aborted_registered(&TXN_STATUS_TESTS_LISTED, primary, 400);
+	txn_status_tests_aborted_is(__LINE__, io, primary, at);
+	txn_status_tests_commit_is(__LINE__, io, primary, pending);
+	txn_status_tests_moved(io, &mine);
+	STD_ASSERT(__LINE__, 0, txn_status_tests_looked_up(io, primary, &entry) &&
+			   txn_status_Entry_PartialEq_eq(&entry, &settled), "the move stores the abort's end as ABORTED");
+	txn_status_tests_aborted_is(__LINE__, io, primary, at);
+	if (!txn_status_take(io, standby, unowned, &roomed, &had, &error) ||
+		!txn_status_add(io, standby, 1, &had, &count, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	simc_abort(standby);
+	if (!txn_status_redo_aborted(io, standby, 400, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	txn_status_tests_aborted_is(__LINE__, io, standby, at);
+	STD_ASSERT(__LINE__, 0, txn_status_tests_looked_up(io, standby, &entry) &&
+			   txn_status_Entry_PartialEq_eq(&entry, &settled), "the replayed abort stores the same end");
+	txn_status_tests_roomed(io, unnamed);
+	simc_abort(unnamed);
+	txn_status_aborted_registered(&TXN_STATUS_TESTS_LISTED, unnamed, 500);
+	txn_status_tests_moved(io, &mine);
+	STD_ASSERT(__LINE__, 0, !txn_status_tests_looked_up(io, unnamed, &entry), "an aborted entry nothing names goes");
+	simc_TestIo_drop(&test_io);
+}
+
+/*
+ * Bugs row 570: a growth counts the aborted entries a free space map spill
+ * still counts among those it keeps. With the table crowded by aborted
+ * entries of a count of one alone, one growth makes room for them, so the
+ * next take finds a free place rather than growing again forever.
+ */
+void
+test_txn_status_tests_a_growth_makes_room_for_the_aborted_entries_it_keeps(void)
+{
+	SimcTestIo	test_io = simc_io();
+	HostIoIo   *io = &test_io.io;
+	TxnStatusOutcome aborted = {.tag = TXN_STATUS_OUTCOME_ABORTED, .u.aborted = 1};
+	uint64		crowding = TXN_STATUS_PLACES * 3 / 4;
+	uint64		count;
+	HostError	error;
+
+	for (uint64 k = 0; k < crowding; k++)
+	{
+		HostXid		xid = simc_begin();
+
+		txn_status_tests_took(io, xid, aborted);
+		txn_status_tests_added(io, xid, 1, &count);
+		simc_abort(xid);
+	}
+	STD_ASSERT_EQ_U64(__LINE__, 0, txn_status_tests_capacity(io), TXN_STATUS_PLACES);
+	if (!txn_status_grow(io, TXN_STATUS_PLACES, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	STD_ASSERT_EQ_U64(__LINE__, 0, txn_status_tests_capacity(io), 2 * TXN_STATUS_PLACES);
 	simc_TestIo_drop(&test_io);
 }
 

@@ -405,6 +405,9 @@ HOST_OWNED_WITH_NAME(HostOwnedTable *self, HostIoIo *io, HostOwnedHandle handle,
 	volatile HostLockLockedRwLockWriteGuard records;
 	StdUnwind	unwind;
 
+#ifdef USE_INJECTION_POINTS
+	host_owned_entered++;
+#endif
 	STD_UNWIND_PUSH(&unwind);
 	if (sigsetjmp(unwind.jump, 0) == 0)
 	{

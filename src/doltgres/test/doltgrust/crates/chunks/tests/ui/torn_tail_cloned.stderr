@@ -1,0 +1,5 @@
+error[E0599]: no method named `clone` found for struct `TornTail` in the current scope
+  --> tests/ui/torn_tail_cloned.rs:21:21
+   |
+21 |     let kept = tail.clone();
+   |                     ^^^^^ method not found in `TornTail`

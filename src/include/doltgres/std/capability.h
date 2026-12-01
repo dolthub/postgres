@@ -54,12 +54,16 @@
 #define STD_ACQUIRE(...) STD_CAPABILITY_ATTRIBUTE(acquire_capability(__VA_ARGS__))
 #define STD_ACQUIRE_SHARED(...) STD_CAPABILITY_ATTRIBUTE(acquire_shared_capability(__VA_ARGS__))
 
-/* STD_TRY_ACQUIRE marks a function that holds capabilities when it returns a value. */
+/* STD_TRY_ACQUIRE and STD_TRY_ACQUIRE_SHARED mark a function that holds capabilities when it returns a value. */
 #define STD_TRY_ACQUIRE(...) STD_CAPABILITY_ATTRIBUTE(try_acquire_capability(__VA_ARGS__))
+#define STD_TRY_ACQUIRE_SHARED(...) STD_CAPABILITY_ATTRIBUTE(try_acquire_shared_capability(__VA_ARGS__))
 
 /* STD_RELEASE and STD_RELEASE_SHARED mark a function that releases capabilities its caller held. */
 #define STD_RELEASE(...) STD_CAPABILITY_ATTRIBUTE(release_capability(__VA_ARGS__))
 #define STD_RELEASE_SHARED(...) STD_CAPABILITY_ATTRIBUTE(release_shared_capability(__VA_ARGS__))
+
+/* STD_ASSERT_SHARED marks a function after whose call its caller holds capabilities for the rest of its scope. */
+#define STD_ASSERT_SHARED(...) STD_CAPABILITY_ATTRIBUTE(assert_shared_capability(__VA_ARGS__))
 
 /* STD_EXCLUDES marks a function its caller calls only not holding capabilities. */
 #define STD_EXCLUDES(...) STD_CAPABILITY_ATTRIBUTE(locks_excluded(__VA_ARGS__))

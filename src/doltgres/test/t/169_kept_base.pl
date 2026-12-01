@@ -16,6 +16,7 @@
 # fetch decoded and decode no base record for each row they fetch; a fold
 # that installs a base while a fetch is held between its delta read and its
 # check moves the kept base, and the read gives each row once (bugs row 478).
+# A sequential read enters the owned tables four times a row (bugs row 508).
 
 use strict;
 use warnings FATAL => 'all';
@@ -84,6 +85,26 @@ is($held, '1:old,2:old,3:new',
 	'the held read gives the changed row once after the fold moved its base');
 is($node->safe_psql('postgres', $read),
 	$held, 'a read after the fold gives what the held read gave');
+
+# A sequential read of a folded table enters the owned tables four times a
+# row, not six: the scan's turn answers whether the scan is parallel and
+# whether its layout is still to be checked, so neither is asked of the scan
+# for each row (bugs row 508).
+$node->safe_psql('postgres',
+	"CREATE TABLE entered (k int4 PRIMARY KEY, v text); INSERT INTO entered SELECT g, 'v' FROM generate_series(1, 300) g; SELECT doltgres_test_fold('entered')"
+);
+my %entered;
+foreach my $limit (100, 200)
+{
+	my ($before, $count, $after) = split /\n/,
+	  $node->safe_psql('postgres',
+		"SET max_parallel_workers_per_gather = 0; SET enable_indexscan = off; SET enable_bitmapscan = off; SET enable_indexonlyscan = off; SELECT doltgres_test_owned_entered(); SELECT count(*) FROM (SELECT k FROM entered LIMIT $limit) s; SELECT doltgres_test_owned_entered()"
+	  );
+	is($count, $limit, "the sequential read reads $limit rows");
+	$entered{$limit} = $after - $before;
+}
+is($entered{200} - $entered{100},
+	400, 'a sequential read enters the owned tables four times a row');
 
 $node->stop;
 

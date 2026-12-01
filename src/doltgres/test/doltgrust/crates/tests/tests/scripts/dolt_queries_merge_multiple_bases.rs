@@ -13,6 +13,9 @@
 // limitations under the License.
 
 //! Dolt's go/libraries/doltcore/sqle/enginetest/dolt_queries_merge_multiple_bases.go, ported at Dolt 614771d742.
+//!
+//! The fork's replacement, without the scripts of MySQL's own features, which Postgres doesn't have, for
+//! Doltgrust's crates/tests/tests/scripts/dolt_queries_merge_multiple_bases.rs at 1cc06b328cd9.
 
 use harness::oid::*;
 use harness::script::Cell::{Any, Null, Text as T};
@@ -1875,71 +1878,6 @@ fn test_merge_multiple_bases_scripts() {
                     ..A
                 },
             ],
-            ..S
-        },
-        ScriptTest {
-            name: "conflicting merge bases, resolved the same way, then a column move: merge y into x",
-            intent: "A tip that moves the resolved column to another position still merges cleanly by column identity.",
-            set_up_script: &[
-                "BEGIN;",
-                "CREATE TABLE t (id int PRIMARY KEY, a VARCHAR(100), b VARCHAR(100));",
-                "INSERT INTO t (id, a, b) VALUES (1, 'seed', 'seed'), (2, 'seed', 'seed');",
-                "SELECT dolt_commit('-Am', 'c1');",
-                "SELECT dolt_branch('x');",
-                "SELECT dolt_branch('y');",
-                "SELECT * FROM dolt_checkout('x');",
-                "UPDATE t SET a = 'x';",
-                "SELECT dolt_commit('-Am', 'x1');",
-                "SELECT dolt_branch('x1');",
-                "SELECT * FROM dolt_checkout('y');",
-                "UPDATE t SET a = 'y' WHERE id = 1;",
-                "UPDATE t SET b = 'y' WHERE id = 2;",
-                "SELECT dolt_commit('-Am', 'y1');",
-                "SELECT dolt_branch('y1');",
-                "SELECT * FROM dolt_checkout('y');",
-                "SELECT * FROM dolt_merge('x1', '--no-commit');",
-                "SELECT dolt_conflicts_resolve('--ours', 't');",
-                "UPDATE t SET a = 'resolved' WHERE id = 1;",
-                "SELECT dolt_commit('-Am', 'y2');",
-                "SELECT dolt_branch('y2');",
-                "SELECT * FROM dolt_checkout('x');",
-                "SELECT * FROM dolt_merge('y1', '--no-commit');",
-                "SELECT dolt_conflicts_resolve('--ours', 't');",
-                "UPDATE t SET a = 'resolved' WHERE id = 1;",
-                "SELECT dolt_commit('-Am', 'x2');",
-                "SELECT dolt_branch('x2');",
-                "SELECT * FROM dolt_checkout('x');",
-                "SELECT * FROM dolt_checkout('y');",
-                "ALTER TABLE t ALTER COLUMN a TYPE VARCHAR(100) AFTER b;",
-                "SELECT dolt_commit('-am', 'y3');",
-                "SELECT * FROM dolt_checkout('x');",
-            ],
-            assertions: &[
-                ScriptTestAssertion {
-                    query: "SELECT * FROM dolt_merge('y', '-m', 'merge y');",
-                    expected: Expected::Rows {
-                        columns: &[Column("hash", TEXT), Column("fast_forward", INT8), Column("conflicts", INT8), Column("message", TEXT)],
-                        rows: &[
-                            &[Any, T("0"), T("0"), T("merge successful")],
-                        ],
-                        tag: "SELECT 1",
-                    },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "SELECT id, a, b FROM t ORDER BY id;",
-                    expected: Expected::Rows {
-                        columns: &[Column("id", INT4), Column("a", VARCHAR), Column("b", VARCHAR)],
-                        rows: &[
-                            &[T("1"), T("resolved"), T("seed")],
-                            &[T("2"), T("x"), T("y")],
-                        ],
-                        tag: "SELECT 2",
-                    },
-                    ..A
-                },
-            ],
-            skip: Some("MySQL-only: Postgres can't move a column to another position"),
             ..S
         },
         ScriptTest {

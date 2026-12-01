@@ -130,6 +130,7 @@ std_vec_current_memory_checks(const StdVec *v, size_t size, size_t align)
 #endif
 }
 
+#ifdef USE_ASSERT_CHECKING
 /* std_vec_allocated_checks is Global's checks of a block it got: NonNull::new's and cast_slice's new_unchecked. */
 static void
 std_vec_allocated_checks(const void *ptr)
@@ -137,6 +138,7 @@ std_vec_allocated_checks(const void *ptr)
 	std_NonNull_new_unchecked_check(ptr, STD_PTR_NON_NULL_FILE, 282, 27);
 	std_NonNull_new_unchecked_check(ptr, STD_PTR_NON_NULL_FILE, 1395, 18);
 }
+#endif
 
 /* Vec's growth as the crates' code runs it, checked, and as std's own code does. */
 #define STD_VEC_DEFINE

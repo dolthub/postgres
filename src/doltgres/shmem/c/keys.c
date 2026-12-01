@@ -261,6 +261,18 @@ shmem_keys_exit(void)
 		shmem_keys_release(at);
 }
 
+/* shmem_keys_holding reports whether the running process holds any stripe's hold-back flag. */
+bool
+shmem_keys_holding(void)
+{
+	if (pg_calls_keys_base() == NULL)
+		return false;
+	for (uint32 at = 0, at_end = (uint32) SHMEM_KEYS_STRIPES; at < at_end; at = std_forward_unchecked_u32_Checked(at, 1))
+		if (shmem_keys_holder(at) == shmem_keys_me())
+			return true;
+	return false;
+}
+
 /* shmem_keys_count reads a stripe's push count. */
 uint64
 shmem_keys_count(uint32 at)

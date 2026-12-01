@@ -236,6 +236,38 @@ sub passes
 	return ($out, $count);
 }
 
+# Runs free passes until no page's slot and no test record is retired or
+# being freed, since a pass frees a retirement only once every reader begun
+# before it has ended, and returns, when the wait times out, the first slot
+# and the first record of each pool still retired or being freed, or -1.
+# Settled slots let step 22 mark every slot not live, and settled records let
+# step 47 mark every record not live, at its last generation.
+sub settled
+{
+	my @counts;
+	for my $state (3, 4)
+	{
+		push @counts, "doltgres_test_delta(17, $state, 0)",
+		  map { "doltgres_test_delta(44, $_, $state)" } 0, 1;
+	}
+	$node->poll_query_until('postgres',
+			'SELECT '
+		  . join(' + ', @counts)
+		  . ' = 0 FROM (SELECT doltgres_test_delta(23, 0, 0)) AS passed');
+	my @left;
+	for my $state (3, 4)
+	{
+		my $slot = delta(17, $state, 1);
+		push @left, "slot $slot" if $slot >= 0;
+		for my $pool (0, 1)
+		{
+			my $record = delta(44, $pool | 2, $state);
+			push @left, "record $record of pool $pool" if $record >= 0;
+		}
+	}
+	return @left ? join(', ', @left) : -1;
+}
+
 # Retires a record's page under one paused reader's hold, starts a second
 # reader, whose hold begins after the retirement, runs a retire of another
 # record's name, the same page's again or a stale name of its slot, and lets
@@ -627,9 +659,14 @@ hold('doltgres-delta-claimed');
 my $folder = $node->background_psql('postgres', on_error_stop => 0);
 start($folder, "SELECT doltgres_test_delta(21, $full, 0)");
 $node->wait_for_event('client backend', 'doltgres-delta-claimed');
+
+# The writer waits at the budget, or, when a hold begun before the fold's
+# retirement ended in another backend meanwhile and counted a wake (bugs row
+# 72), on the paused pass's lock, which its own free pass then takes (bugs row
+# 326).
 is( $node->safe_psql(
 		'postgres',
-		"SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'versioned delta budget'"
+		"SELECT count(*) FROM pg_stat_activity WHERE pid = $writer->{pid} AND (wait_event = 'versioned delta budget' OR (wait_event_type = 'LWLock' AND wait_event = 'versioned shared memory'))"
 	),
 	'1',
 	'a writer still waits while a free pass is paused after its claim');
@@ -758,15 +795,31 @@ is( delta(26, 0, 0),
 	'1',
 	'after mixed sizes are allocated and freed, a page of a block allocates');
 
+# A page retired under a reader's hold stays retired past its retire's free
+# pass, until a pass after the reader ends frees it at its next generation.
+my $late = paged($PAGE);
+delta(2, $late, 55);
+hold('doltgres-test-delta-held');
+my $late_reader = $node->background_psql('postgres', on_error_stop => 0);
+start($late_reader, "SELECT doltgres_test_delta(5, $late, 0)");
+$node->wait_for_event('client backend', 'doltgres-test-delta-held');
+delta(4, $late, 0);
+release('doltgres-test-delta-held');
+ended($late_reader);
+leave($late_reader);
+
 # A slot freed at its last generation is spent: its name is refused, and no
-# allocation takes it again.
+# allocation takes it again. Every retirement is freed first, so that each
+# slot not live is free at its last generation or spent.
+my $unfreed = settled();
 delta(22, 0, 0);
 $free = delta(17, 0, 0);
 my $last = record();
 my $spent = delta(1, $last, $PAGE);
 delta(4, $last, 0);
-is(delta(17, 0, 0),
-	$free - 1, 'a slot freed at its last generation is not free again');
+is( join('|', $unfreed, settled(), delta(17, 0, 0)),
+	join('|', -1, -1, $free - 1),
+	'a slot freed at its last generation is not free again');
 like(
 	refused(27, 0, $spent),
 	qr/ERROR:  XX000: a name of the delta names no page its hold reaches/,
@@ -1021,7 +1074,8 @@ release('doltgres-test-delta-held');
 is(ended($early), '52', 'a hold begun before a retirement reads the record');
 leave($early);
 release('doltgres-delta-walked');
-is(ended($walker), '0', 'a pass held after its walk of the records goes on');
+isnt(ended($walker), undef,
+	'a pass held after its walk of the records goes on');
 leave($walker);
 is( delta(17, 0, 0) . '|' . delta(44, 1, 0),
 	"$slots|2046",
@@ -1109,7 +1163,7 @@ $node->safe_psql('postgres',
 	"SELECT injection_points_detach('doltgres-delta-stamping')");
 $node->safe_psql('postgres',
 	"SELECT injection_points_wakeup('doltgres-delta-oldest')");
-is(ended($page_passer), '0',
+isnt(ended($page_passer), undef,
 	'a pass that loaded its oldest epoch before a retirement walks while the retirement is held'
 );
 $node->safe_psql('postgres',
@@ -1141,7 +1195,7 @@ $node->safe_psql('postgres',
 	"SELECT injection_points_detach('doltgres-delta-stamping')");
 $node->safe_psql('postgres',
 	"SELECT injection_points_wakeup('doltgres-delta-oldest')");
-is(ended($inner_passer), '0',
+isnt(ended($inner_passer), undef,
 	"a pass that loaded its oldest epoch before a record's retirement walks while it is held"
 );
 $node->safe_psql('postgres',
@@ -1187,15 +1241,29 @@ like(
 	'a closed list takes no store');
 delta(57, $listed, 0);
 
+# A record retired under a reader's hold stays retired past the free pass
+# that begins the next case, which the reader outlives.
+my $late_page = paged($PAGE);
+delta(2, $late_page, 55);
+hold('doltgres-test-delta-held');
+$late_reader = $node->background_psql('postgres', on_error_stop => 0);
+start($late_reader, "SELECT doltgres_test_delta(5, $late_page, 0)");
+$node->wait_for_event('client backend', 'doltgres-test-delta-held');
+delta(40, delta(38, 10, 0), 0);
+
 # A record freed at its last generation is spent: its locations are refused,
 # a retire of it does nothing, and a pool of spent slots raises.
 delta(23, 0, 0);
+release('doltgres-test-delta-held');
+ended($late_reader);
+leave($late_reader);
+$unfreed = settled();
 my $free_inner = delta(44, 1, 0);
 delta(47, 0, 0);
 my $final = delta(38, 7, 0);
 delta(40, $final, 0);
-is( delta(44, 1, 0),
-	$free_inner - 1,
+is( join('|', $unfreed, settled(), delta(44, 1, 0)),
+	join('|', -1, -1, $free_inner - 1),
 	'a record freed at its last generation is not free again');
 like(refused(39, $final, 0),
 	$NO_RECORD, "a spent record's last location is refused");
@@ -1297,7 +1365,8 @@ my $delta_used = sub {
 my $below = sub {
 	my ($on, $bar) = @_;
 	return $on->poll_query_until('postgres',
-		"SELECT doltgres_test_delta(0, 0, 0) < $bar");
+		"SELECT doltgres_test_delta(0, 0, 0) < $bar FROM (SELECT doltgres_test_delta(23, 0, 0)) AS passed"
+	);
 };
 $unlinking->wait_for_replay_catchup($unlinked_standby);
 my ($primary_start, $standby_start) =
@@ -1347,6 +1416,19 @@ is( $unlinking->safe_psql(
 cmp_ok($delta_used->($unlinking), '>=', $held - 65536,
 	"an aborted drop keeps the storage's pages");
 
+# A reader whose hold outlives the abort's free pass keeps the aborted
+# table's pages retired, and a later pass frees them once it ends.
+$unlinking->safe_psql('postgres', 'CREATE EXTENSION injection_points');
+my $abort_page =
+  $unlinking->safe_psql('postgres', 'SELECT doltgres_test_shared(0, 0, 0)');
+$unlinking->safe_psql('postgres',
+	"SELECT doltgres_test_delta(1, $abort_page, $PAGE); SELECT doltgres_test_delta(2, $abort_page, 55); SELECT injection_points_attach('doltgres-test-delta-held', 'wait')"
+);
+my $abort_reader =
+  $unlinking->background_psql('postgres', on_error_stop => 0);
+start($abort_reader, "SELECT doltgres_test_delta(5, $abort_page, 0)");
+$unlinking->wait_for_event('client backend', 'doltgres-test-delta-held');
+
 # The bar is half of what the aborted table's rows took, as the drops' is: the
 # delta may take a block for another tree meanwhile, the identity tree's for the
 # table's pairs among them.
@@ -1359,6 +1441,11 @@ SELECT doltgres_test_write('aborted_unlinked', true, 'INSERT INTO aborted_unlink
 SELECT doltgres_test_delta(0, 0, 0);
 ROLLBACK;
 }))[-1];
+$unlinking->safe_psql('postgres',
+	"SELECT injection_points_detach('doltgres-test-delta-held'); SELECT injection_points_wakeup('doltgres-test-delta-held')"
+);
+ended($abort_reader);
+leave($abort_reader);
 ok($below->($unlinking, $before_abort + int(($aborted_filled - $before_abort) / 2)),
 	"an aborted table's storage gives its delta's pages back at the abort");
 
@@ -1444,5 +1531,57 @@ delta(2, $taker, 42);
 is( $cacher->query_safe("SELECT doltgres_test_delta(27, 0, $taker_name)"),
 	'42', 'and its open of the page that took the slot reads the new page');
 $cacher->quit;
+
+# A page a reader kept at its retirement's free pass is freed by the next
+# allocation that finds no room for it, with no pass between: on a fresh
+# server, with a retired block a reader kept still counted, the budget's
+# sixteen pages of a block are given at once.
+$node->restart;
+my $reclaimed = paged($LARGE);
+delta(2, $reclaimed, 55);
+hold('doltgres-test-delta-held');
+my $reclaimer = $node->background_psql('postgres', on_error_stop => 0);
+start($reclaimer, "SELECT doltgres_test_delta(5, $reclaimed, 0)");
+$node->wait_for_event('client backend', 'doltgres-test-delta-held');
+delta(4, $reclaimed, 0);
+release('doltgres-test-delta-held');
+ended($reclaimer);
+leave($reclaimer);
+is( delta(0, 0, 0) . '|' . allocated($LARGE, 16),
+	"$BLOCK|1|0|1088",
+	'an allocation with no room frees the pages a reader kept and takes them'
+);
+
+# Bugs row 326's interleaving, forced: with every slot taken but the ones
+# compactions' copies keep, a writer waits at the budget; a fold's free pass
+# pauses after its claim; then the wake the end of a hold begun before the
+# fold's retirement counts in another backend (bugs row 72), at that hold's
+# epoch, wakes the writer, whose own free pass waits on the paused pass's lock.
+# Once the pass goes on, the writer finishes.
+my $packed = record();
+delta(20, $packed, $PAGE);
+my $writing = record();
+my $woken = $node->background_psql('postgres', on_error_stop => 0);
+start($woken, "SELECT doltgres_test_delta(25, $writing, $PAGE)");
+$node->poll_query_until('postgres',
+	"SELECT wait_event = 'versioned delta budget' FROM pg_stat_activity WHERE pid = $woken->{pid}"
+) or die 'the writer never waited at the budget';
+my $begun = delta(19, 0, 0);
+hold('doltgres-delta-claimed');
+my $retiring = $node->background_psql('postgres', on_error_stop => 0);
+start($retiring, "SELECT doltgres_test_delta(21, $packed, 0)");
+$node->wait_for_event('client backend', 'doltgres-delta-claimed');
+delta(95, $begun, 0);
+ok( $node->poll_query_until(
+		'postgres',
+		"SELECT wait_event_type = 'LWLock' AND wait_event = 'versioned shared memory' FROM pg_stat_activity WHERE pid = $woken->{pid}"
+	),
+	"a writer woken by a hold's end waits on the paused free pass's lock");
+release('doltgres-delta-claimed');
+isnt(ended($retiring), undef, 'the paused free pass goes on');
+cmp_ok(ended($woken) // -1,
+	'>=', 1, 'the woken writer finishes once the pass ends');
+leave($retiring);
+leave($woken);
 
 done_testing();

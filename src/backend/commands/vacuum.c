@@ -42,6 +42,7 @@
 #include "commands/progress.h"
 #include "commands/repack.h"
 #include "commands/vacuum.h"
+#include "doltgres/hooks.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "pgstat.h"
@@ -1953,6 +1954,8 @@ vac_truncate_clog(TransactionId frozenXID,
 		LWLockRelease(WrapLimitsVacuumLock);
 		return;
 	}
+
+	frozenXID = doltgres_clog_bound(frozenXID);
 
 	/*
 	 * Freeze any old transaction IDs in the async notification queue before

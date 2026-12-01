@@ -69,6 +69,7 @@ static StdOnce DOLTGRES_KINDS_BUILT = {STD_ONCE_INCOMPLETE};
 /* DOLTGRES_KINDS_COMMITS is COMMITS: the commits' slots, the table's tenth kind. */
 const HostSharedListed DOLTGRES_KINDS_COMMITS = {9};
 
+#if defined(USE_ASSERT_CHECKING) || defined(DOLTGRES_TEST_DOLTGRES)
 /* doltgres_kinds_listed reports whether the table's kind at COMMITS's position is the commits' slots. */
 static bool
 doltgres_kinds_listed(const HostSharedKind *kinds)
@@ -78,6 +79,7 @@ doltgres_kinds_listed(const HostSharedKind *kinds)
 	return kind->id == TXN_STATUS_COMMITS_PROC_SLOTS_OPS.id && kind->form.tag == HOST_SHARED_FORM_PROCESS &&
 		kind->form.u.process.kept == TXN_STATUS_COMMITS_PROC_SLOTS_OPS.kept;
 }
+#endif
 
 /* doltgres_kinds_build writes the table's lines, in KINDS's order. */
 static void

@@ -263,19 +263,20 @@ typedef struct TxnRecordCarryUnlisted
 
 /*
  * TxnRecordFoldStatuses is FoldStatuses: one of a fold's records, logged
- * before its BaseAdvanced, of the writers the fold answered aborted and the
- * committed writers whose killed versions it answered aborted, at its point
- * in a storage, with its index among the fold's records of them (bugs row
- * 432).
+ * before its BaseAdvanced, of the writers the fold answered aborted, the
+ * committed writers whose killed versions it answered aborted, and the
+ * pruners it answered ended, at its point in a storage, with its index among
+ * the fold's records of them (bugs rows 432 and 545).
  */
 typedef struct TxnRecordFoldStatuses
 {
 	HostStorage storage;
 	uint64		folded;
 	uint64		index;
-	/* aborted and killed are Vec<u64>s, ascending. */
+	/* aborted, killed, and pruned are Vec<u64>s, ascending. */
 	StdVec		aborted;
 	StdVec		killed;
+	StdVec		pruned;
 } TxnRecordFoldStatuses;
 
 /* TxnRecordStorageEmptied is StorageEmptied: a storage emptied in place by a truncate. */
@@ -283,6 +284,17 @@ typedef struct TxnRecordStorageEmptied
 {
 	HostStorage storage;
 } TxnRecordStorageEmptied;
+
+/*
+ * TxnRecordTidsTruncated is TidsTruncated: a logged VACUUM truncation of a
+ * storage's empty tail, the storage and the counter it lowered to, the first
+ * tuple id of the first block it cut (bugs row 590).
+ */
+typedef struct TxnRecordTidsTruncated
+{
+	HostStorage storage;
+	uint64		to;
+} TxnRecordTidsTruncated;
 
 /*
  * TxnRecordTidsFreed is TidsFreed: a logged free of a storage's tuple ids,
@@ -301,7 +313,9 @@ typedef struct TxnRecordTidsFreed
 	/*
 	 * enders is a Vec<u64>: each of runs' tuple ids' stored ender, then each
 	 * of dead's, in tuple id order, which a replayed free's take-out matches
-	 * (bugs row 320).
+	 * (bugs row 320): by writer for OWN, the version that ender ended
+	 * otherwise, and nothing for 0, an incarnation the primary's fold already
+	 * dropped, which the take-out alone doesn't say (bugs row 557).
 	 */
 	StdVec		enders;
 	/* values is the TOAST storage and each value id's count, or none. */
@@ -314,6 +328,12 @@ typedef struct TxnRecordTidsFreed
 	 */
 	bool		has_cleared;
 	uint32		cleared;
+
+	/*
+	 * pruner is the top-level xid of the prune whose markers the dead runs
+	 * are, 0 for none (bugs row 545).
+	 */
+	uint64		pruner;
 } TxnRecordTidsFreed;
 
 /*
@@ -386,6 +406,8 @@ extern bool txn_record_BaseAdvanced_decode(const uint8 *body, size_t body_len, T
 										   HostError *error);
 extern bool txn_record_MapCarried_decode(const uint8 *body, size_t body_len, TxnRecordMapCarried *result,
 										 HostError *error);
+extern bool txn_record_TidsTruncated_decode(const uint8 *body, size_t body_len, TxnRecordTidsTruncated *result,
+											HostError *error);
 extern bool txn_record_StorageEmptied_decode(const uint8 *body, size_t body_len, TxnRecordStorageEmptied *result,
 											 HostError *error);
 extern bool txn_record_TidsFreed_decode(const uint8 *body, size_t body_len, uint16 most, uint64 page,
@@ -405,6 +427,7 @@ extern void txn_record_ChunkWrite_encode(const TxnRecordChunkWrite *self, StdVec
 extern bool txn_record_ChunkWrite_pieces(TxnRecordChunkWrite *self, StdVec *result, HostError *error);
 extern void txn_record_BaseAdvanced_encode(const TxnRecordBaseAdvanced *self, StdVec *result);
 extern void txn_record_StorageEmptied_encode(const TxnRecordStorageEmptied *self, StdVec *result);
+extern void txn_record_TidsTruncated_encode(const TxnRecordTidsTruncated *self, StdVec *result);
 extern void txn_record_CarryUnlisted_encode(const TxnRecordCarryUnlisted *self, StdVec *result);
 extern bool txn_record_CarryUnlisted_decode(const uint8 *body, size_t body_len, TxnRecordCarryUnlisted *result,
 											HostError *error);
@@ -436,6 +459,7 @@ extern void test_txn_record_tests_a_frees_taken_down_values_read_back_and_refuse
 extern void test_txn_record_tests_an_index_entrys_change_reads_back_and_refuses_every_field_its_op_doesnt_carry(void);
 extern void test_txn_record_tests_a_built_nodes_key_names_its_base_and_its_fields_come_together(void);
 extern void test_txn_record_tests_a_frees_cleared_block_reads_back_and_refuses_every_other_form(void);
+extern void test_txn_record_tests_truncations_read_back_and_refuse_a_counter_past_a_blocks_first_tuple_id(void);
 #endif
 
 #endif							/* DOLTGRES_TXN_RECORD_H */

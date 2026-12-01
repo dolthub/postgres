@@ -17,9 +17,9 @@
 /*
  * The C port of txn's memtable/pins.rs: a memtable's pins, a word of each
  * process's slot for each kind of memtable, naming the memtable one past its
- * location from a prepare's hand-off to its settle, so that no close takes
- * the memtable's first range away from a finish; a process's exit zeroes its
- * words.
+ * location from a prepare's hand-off to its settle, and one for a spill's
+ * take-out, so that no close takes the memtable's first range away from a
+ * finish or a take-out; a process's exit zeroes its words.
  */
 #ifndef FRONTEND
 #include "postgres.h"
@@ -35,10 +35,10 @@
 
 #define RUST_FILE "txn" STD_SEP "src" STD_SEP "memtable" STD_SEP "pins.rs"
 
-/* TXN_MEMTABLE_PINS_PINS_PROC_SLOTS_OPS is Pins' ProcSlots: each process's slot of pins, a word for each kind of memtable. */
+/* TXN_MEMTABLE_PINS_PINS_PROC_SLOTS_OPS is Pins' ProcSlots: each process's slot of pins, a word for each kind of memtable and the take-out's. */
 const HostSharedProcSlotsOps TXN_MEMTABLE_PINS_PINS_PROC_SLOTS_OPS = {
 	.id = UINT64CONST(0x74786e000012),
-	.words = 5,
+	.words = 6,
 };
 
 /* txn_memtable_pins_pinned_frame_0_t is pinned's state across its pad: the processes' list, while live. */
@@ -80,13 +80,17 @@ txn_memtable_pins_pinned_body_0(void *frame_)
 	{
 		uint64		pinned;
 
+		uint64		taking;
+
 		if (!host_shared_load(&TXN_MEMTABLE_PINS_PINS_PROC_SLOTS_OPS, frame->word,
-							  STD_VEC_AT(&frame->processes, uint32, k), &pinned, frame->error))
+							  STD_VEC_AT(&frame->processes, uint32, k), &pinned, frame->error) ||
+			!host_shared_load(&TXN_MEMTABLE_PINS_PINS_PROC_SLOTS_OPS, TXN_MEMTABLE_PINS_TAKE_PIN,
+							  STD_VEC_AT(&frame->processes, uint32, k), &taking, frame->error))
 		{
 			txn_memtable_pins_pinned_pad_0(frame);
 			return;
 		}
-		if (pinned == STD_ADD(u64, frame->memtable, 1, 69, 49))
+		if (pinned == STD_ADD(u64, frame->memtable, 1, 69, 49) || taking == STD_ADD(u64, frame->memtable, 1, 69, 49))
 		{
 			*frame->result = true;
 			break;
@@ -97,9 +101,9 @@ txn_memtable_pins_pinned_body_0(void *frame_)
 }
 
 /*
- * txn_memtable_pins_pinned reports whether any process's pin of a kind names
- * a memtable, read word by word, for a closer that holds the lock a pin's
- * prepare checks after its store.
+ * txn_memtable_pins_pinned reports whether any process's pin of a kind, or
+ * its take-out's pin, names a memtable, read word by word, for a closer that
+ * holds the lock a pin's prepare checks after its store.
  */
 bool
 txn_memtable_pins_pinned(size_t word, uint64 memtable, bool *result, HostError *error)

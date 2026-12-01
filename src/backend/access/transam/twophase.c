@@ -2495,6 +2495,8 @@ RecordTransactionAbortPrepared(TransactionId xid,
 		elog(PANIC, "cannot abort transaction %u, it was already committed",
 			 xid);
 
+	doltgres_prepared_committing(xid);
+
 	START_CRIT_SECTION();
 
 	/*
@@ -2521,6 +2523,8 @@ RecordTransactionAbortPrepared(TransactionId xid,
 								nstats, stats,
 								MyXactFlags | XACT_FLAGS_ACQUIREDACCESSEXCLUSIVELOCK,
 								xid, gid);
+
+	doltgres_prepared_aborted();
 
 	if (replorigin)
 		/* Move LSNs forward for this replication origin */

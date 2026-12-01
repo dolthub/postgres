@@ -367,6 +367,7 @@ typedef struct txn_entry_pushed_frame_t
 /* txn_entry_pushed_body appends each logged change's record and pushes its version, in one window. */
 static void
 txn_entry_pushed_body(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_entry_pushed_frame_t *frame = frame_;
 	static const char *const pauses[] = {TXN_ENTRY_LOGGED};
@@ -437,6 +438,7 @@ txn_entry_pushed_pad(void *frame_)
 static bool
 txn_entry_pushed(HostIoTakesShort io, HostSharedPauses pauses, TxnMemtableTablePreparedState *prepared,
 				 const TxnEntryFormed *formed, txn_entry_encodings_t *encodings, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_entry_pushed_frame_t frame = {.io = io, .pauses = pauses, .prepared = prepared, .formed = formed,
 	.encodings = encodings, .error = error};
@@ -474,6 +476,7 @@ typedef struct txn_entry_change_closure_2_captures_t
 /* txn_entry_change_closure_2 is change's prepare's closure: the entry's pushes. */
 static bool
 txn_entry_change_closure_2(void *captures, HostIoIo *io, TxnMemtableTablePreparedState *prepared, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_entry_change_closure_2_captures_t *inside = captures;
 
@@ -762,6 +765,7 @@ txn_entry_decided(const StdVec *decided, uint64 tuple, bool *live)
 /* txn_entry_copies_body decides each copy by its versions and then by the base's stamps. */
 static void
 txn_entry_copies_body(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_entry_copies_frame_t *frame = frame_;
 	bool		has_wait = false;
@@ -908,6 +912,7 @@ static bool
 txn_entry_copies(HostIoIo *io, TxnMemtableVersionVersion *versions, size_t versions_len,
 				 const ChunksTrailerStamp *stamps, size_t stamps_len, StdBytes based, HostRow row,
 				 TxnEntryCopies *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_entry_copies_frame_t frame = {.io = io, .versions = versions, .versions_len = versions_len, .stamps = stamps,
 	.stamps_len = stamps_len, .based = based, .row = row, .result = result, .error = error};
@@ -1012,6 +1017,7 @@ txn_entry_unique_closure_2_versions_drop(txn_entry_unique_closure_2_frame_t *fra
  */
 static void
 txn_entry_unique_closure_2_body(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_entry_unique_closure_2_frame_t *frame = frame_;
 	txn_entry_unique_frame_t *unique = frame->inside->unique;
@@ -1118,6 +1124,7 @@ txn_entry_unique_closure_2_pad(void *frame_)
 static bool
 txn_entry_unique_closure_2(void *captures, HostIoIo *io, TxnMemtableTablePreparedState *prepared,
 						   HostIoStriping striping, TxnEntryStep *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_entry_unique_closure_2_frame_t frame = {.inside = captures, .io = io, .prepared = prepared,
 	.striping = striping, .result = result, .error = error};
@@ -1324,8 +1331,9 @@ txn_entry_tests_shown(HostIoIo *io, const HostSharedHeld *held, const uint8 *key
 	StdVec		shown;
 	HostError	error;
 
-	txn_entry_tests_ok(host_delta_hold(io, &hold, &error) &&
-					   txn_memtable_table_versions(io, &hold, host_shared_Held_record(held), key, key_len, &versions,
+	if (!host_delta_hold(io, &hold, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 0, TXN_ENTRY_TESTS_UNWRAP, &error, host_Error_Debug_fmt);
+	txn_entry_tests_ok(txn_memtable_table_versions(io, &hold, host_shared_Held_record(held), key, key_len, &versions,
 												   &error), &error, __LINE__);
 	std_vec_new(&shown, sizeof(txn_entry_tests_shown_t), _Alignof(txn_entry_tests_shown_t));
 	for (size_t k = 0; k < versions.len; k++)

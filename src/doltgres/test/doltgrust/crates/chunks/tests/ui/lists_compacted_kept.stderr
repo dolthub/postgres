@@ -1,0 +1,11 @@
+error[E0597]: `packs` does not live long enough
+  --> tests/ui/lists_compacted_kept.rs:24:9
+   |
+22 |     let kept = {
+   |         ---- borrow later stored here
+23 |         let packs = chunks::Packs::open(io, &dir, &[]).unwrap();
+   |             ----- binding `packs` declared here
+24 |         packs.compact_lists(io).unwrap()
+   |         ^^^^^ borrowed value does not live long enough
+25 |     };
+   |     - `packs` dropped here while still borrowed

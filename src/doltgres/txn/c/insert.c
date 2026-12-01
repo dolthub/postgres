@@ -485,6 +485,8 @@ txn_insert_based_body(void *frame_)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	for (;;)
 	{
 		bool		found;
@@ -542,7 +544,10 @@ txn_insert_based_pad(void *frame_)
 		txn_memtable_version_versions_drop(&frame->next.f1, 0);
 	}
 	if (frame->hold_live)
+	{
+		host_delta_Hold_held(&frame->hold);
 		host_delta_Hold_drop(&frame->hold);
+	}
 	if (frame->has_after)
 		std_vec_free_Checked(&frame->after, 1, 1);
 	if (frame->keys_live)
@@ -615,6 +620,7 @@ txn_insert_based_bytes(bool has, const StdVec *value)
 /* txn_insert_resolving_body resolves the key's own versions and then each other key equal to it. */
 static void
 txn_insert_resolving_body(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_insert_resolving_frame_t *frame = frame_;
 	const TxnInsertUnique *read = frame->read;
@@ -1722,6 +1728,7 @@ txn_insert_put(TxnMemtableOp *op)
 			return &op->u.add_row;
 		case TXN_MEMTABLE_OP_UPDATE_ROW:
 			return &op->u.update_row.f1;
+		case TXN_MEMTABLE_OP_TAKE_OUT:
 		default:
 			return NULL;
 	}
@@ -1876,6 +1883,7 @@ txn_insert_turn_closure_9_spent(txn_insert_turn_closure_9_frame_t *frame, HostIo
 static bool
 txn_insert_turn_closure_9_took(txn_insert_turn_closure_9_frame_t *frame, HostIoTakesShort io, bool has_lsn,
 							   HostLsn lsn)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnInsertWriting *w = frame->turn->w;
 
@@ -1889,6 +1897,7 @@ txn_insert_turn_closure_9_took(txn_insert_turn_closure_9_frame_t *frame, HostIoT
 /* txn_insert_turn_closure_9_body reads under the prepare's hold, rechecks under the stripes, and runs the window. */
 static void
 txn_insert_turn_closure_9_body(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_insert_turn_closure_9_frame_t *frame = frame_;
 	txn_insert_turn_frame_t *turn = frame->turn;
@@ -2383,6 +2392,7 @@ txn_insert_turn_closure_9_pad(void *frame_)
 static bool
 txn_insert_turn_closure_9(void *captures, HostIoIo *io, TxnMemtableTablePreparedState *prepared,
 						  HostIoStriping striping, TxnInsertTurn *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_insert_turn_closure_9_frame_t frame = {.turn = captures, .io = io, .prepared = prepared,
 	.striping = striping, .result = result, .error = error};
@@ -2826,7 +2836,9 @@ txn_insert_pass(txn_insert_written_frame_t *frame)
 		TxnInsertPage page = {.bytes = room->page, .most = room->most};
 
 		if (!txn_vacuum_pruned(frame->io, frame->store, frame->held, w->change.storage, w->logged, &page, preferred,
-							   room->reserve, frame->prune, frame->error))
+							   room->reserve,
+							   w->change.writer.has_top ? w->change.writer.top : w->change.writer.xid,
+							   frame->prune, frame->error))
 			return TXN_INSERT_TRIED_FAILED;
 	}
 	if (has_preferred)
@@ -3223,6 +3235,7 @@ typedef struct txn_insert_jump_closure_0_captures_t
 static bool
 txn_insert_jump_closure_0(void *captures, HostIoIo *io, TxnMemtableTablePreparedState *prepared,
 						  TxnMemtableMapTaken *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_insert_jump_closure_0_captures_t *inside = captures;
 	TxnMemtableMapRead read = txn_insert_Seen_read(inside->seen, inside->base);
@@ -3820,7 +3833,10 @@ txn_insert_run_out_pad(void *frame_)
 	if (frame->versions_live)
 		txn_memtable_version_versions_drop(&frame->versions, 0);
 	if (frame->hold_live)
+	{
+		host_delta_Hold_held(&frame->hold);
 		host_delta_Hold_drop(&frame->hold);
+	}
 	if (frame->guard_live)
 		host_lock_LockedRwLockWriteGuard_drop(&frame->guard);
 	if (frame->local_live)
@@ -3830,22 +3846,26 @@ txn_insert_run_out_pad(void *frame_)
 
 /*
  * txn_insert_run_seen judges each of a key's loaded versions by the fold's
- * own test at the run's point, asking the WAL ahead for a writer the commit
- * log still shows open, and ends the run at the first the point neither
- * applies nor saw abort.
+ * own test at the run's point, asking the WAL ahead for a writer, or a
+ * prune's marker's pruner, the commit log still shows open, and ends the run
+ * at the first the point neither applies nor saw abort.
  */
 static bool
 txn_insert_run_seen(txn_insert_run_out_frame_t *frame, StdVec *versions, bool *ended)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	for (size_t i = 0; i < versions->len && !*ended; i++)
 	{
 		TxnMemtableVersionVersion *version = &STD_VEC_AT(versions, TxnMemtableVersionVersion, i);
 		TxnMemtableVersionRecord record = txn_memtable_version_Version_record(version);
 		TxnMemtableVersionWriter writer = txn_memtable_version_Record_writer(&record);
+		TxnMemtableVersionOpRef op = txn_memtable_version_Record_op(&record);
 		uint64		top = writer.has_top ? writer.top : writer.xid;
 		TxnFoldApplied applied;
 		bool		ended_by = false;
 
+		if (top < TXN_STATUS_FIRST_NORMAL && op.tag == TXN_MEMTABLE_VERSION_OP_REF_PUT && op.u.put.has_carried)
+			top = op.u.put.carried;
 		if (!txn_fold_map_applied(frame->io, version, frame->run->point, &applied, frame->error))
 			return false;
 		if (applied.tag == TXN_FOLD_APPLIED_STAYS && top >= TXN_STATUS_FIRST_NORMAL &&
@@ -3890,6 +3910,8 @@ txn_insert_run_out_body(void *frame_)
 		if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 			return;
 		frame->hold_live = true;
+		host_delta_Hold_keep(&frame->hold);
+		host_delta_Hold_held(&frame->hold);
 		if (!txn_memtable_map_versions(frame->map == TXN_MEMTABLE_MAP_MAP_FREE ? &TXN_MEMTABLE_MAP_FREE_TREE_OPS :
 									   &TXN_MEMTABLE_MAP_VALUES_TREE_OPS, frame->io, &frame->hold, record, frame->key,
 									   &frame->versions, frame->error))
@@ -3986,14 +4008,24 @@ typedef struct txn_insert_redo_spent_closure_0_captures_t
 	TxnMemtableMapTaken taken;
 } txn_insert_redo_spent_closure_0_captures_t;
 
-/* txn_insert_redo_spent_moved is redo_spent's take's then: the counter moved past a tuple id at or past it. */
+/*
+ * txn_insert_raised_past raises a state's counter past a tuple id a version
+ * holds, so no insert takes it again: redo's take of the version's place, and
+ * a carry before or inside the window of the version's record (bugs row 594).
+ */
+void
+txn_insert_raised_past(HostSharedRecord record, uint64 tid)
+{
+	txn_state_raised(record, STD_ADD(u64, tid, 1, 1479, 55));
+}
+
+/* txn_insert_redo_spent_raised is redo_spent's take's then: the counter raised past the tuple id taken. */
 static void
-txn_insert_redo_spent_moved(void *captures)
+txn_insert_redo_spent_raised(void *captures)
 {
 	const txn_insert_ReplayStep_t *step = captures;
 
-	if (step->tid >= step->counter)
-		txn_state_moved(step->record, step->counter, STD_ADD(u64, step->tid, 1, 1479, 55));
+	txn_insert_raised_past(step->record, step->tid);
 }
 
 /*
@@ -4004,6 +4036,7 @@ txn_insert_redo_spent_moved(void *captures)
 static bool
 txn_insert_redo_spent_closure_0(void *captures, HostIoIo *io, TxnMemtableTablePreparedState *prepared,
 								HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_insert_redo_spent_closure_0_captures_t *inside = captures;
 	HostRow		unclaimed = {0};
@@ -4014,14 +4047,14 @@ txn_insert_redo_spent_closure_0(void *captures, HostIoIo *io, TxnMemtableTablePr
 		inside->taken = txn_state_counter(inside->step->record) == inside->step->counter ?
 			TXN_MEMTABLE_MAP_TAKEN_TOOK : TXN_MEMTABLE_MAP_TAKEN_MOVED;
 		if (inside->taken == TXN_MEMTABLE_MAP_TAKEN_TOOK)
-			txn_insert_redo_spent_moved(inside->step);
+			txn_insert_redo_spent_raised(inside->step);
 		return true;
 	}
 	return txn_memtable_map_took_Unit(HOST_IO_IO_TAKES_SHORT(io), prepared, 0, inside->writer, inside->has_roomed,
-									  inside->roomed, true, inside->end, false, unclaimed, 0, inside->seen->has_below,
+									  inside->roomed, true, inside->end, false, unclaimed, 0, 0, inside->seen->has_below,
 									  inside->seen->below.ptr, inside->seen->below.len, &read, txn_insert_replayed,
 									  inside->step, NULL, txn_insert_replayed_tuple, inside->step, NULL,
-									  txn_insert_redo_spent_moved, inside->step, NULL, &inside->taken, error);
+									  txn_insert_redo_spent_raised, inside->step, NULL, &inside->taken, error);
 }
 
 /* txn_insert_redo_spent_frame_t is redo_spent's state across its pad: the block's entries it read. */
@@ -4159,6 +4192,8 @@ txn_insert_complete_body(void *frame_)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	if (!txn_memtable_table_versions(frame->io, &frame->hold, host_shared_Held_record(frame->held),
 									 completion->key.ptr, completion->key.len, &frame->versions, frame->error))
 		return;
@@ -4205,7 +4240,10 @@ txn_insert_complete_pad(void *frame_)
 	if (frame->versions_live)
 		txn_memtable_version_versions_drop(&frame->versions, 0);
 	if (frame->hold_live)
+	{
+		host_delta_Hold_held(&frame->hold);
 		host_delta_Hold_drop(&frame->hold);
+	}
 	frame->body_live = frame->versions_live = frame->hold_live = false;
 }
 
@@ -4312,6 +4350,7 @@ txn_insert_redo_refuse(void *captures, bool has_current, const uint8 *current, s
 /* txn_insert_redo_closure_9 is redo's prepare's closure: the take, the map's changes, the version, and the slot. */
 static bool
 txn_insert_redo_closure_9(void *captures, HostIoIo *io_, TxnMemtableTablePreparedState *prepared, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_insert_redo_frame_t *frame = captures;
 	const TxnRecordRowChange *change = frame->change;
@@ -4333,7 +4372,7 @@ txn_insert_redo_closure_9(void *captures, HostIoIo *io_, TxnMemtableTablePrepare
 	if (frame->left)
 		txn_insert_replayed_moved(&step);
 	else if (!txn_memtable_map_took_Unit(io, prepared, 0, change->writer, frame->has_roomed, frame->roomed, true,
-										 frame->lsn, false, unclaimed, 0, frame->seen.has_below, frame->seen.below.ptr,
+										 frame->lsn, false, unclaimed, 0, 0, frame->seen.has_below, frame->seen.below.ptr,
 										 frame->seen.below.len, &read, txn_insert_replayed, &step, NULL,
 										 txn_insert_replayed_tuple, &step, NULL, txn_insert_replayed_moved, &step,
 										 NULL, &taken, error))
@@ -6389,6 +6428,7 @@ txn_insert_tests_left_then(void *captures)
 static bool
 txn_insert_tests_left_inside(void *captures, HostIoIo *io, TxnMemtableTablePreparedState *prepared,
 							 TxnMemtableMapTaken *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnStatusRoomed unroomed = {0};
 
@@ -7127,7 +7167,7 @@ test_txn_insert_tests_an_aborted_inserts_versions_and_takes_stay_until_a_fold(vo
 	txn_insert_tests_mapped_drop(&mapped);
 	free = txn_insert_tests_newest(io, host_shared_Held_record(&held), TXN_MEMTABLE_MAP_MAP_FREE, 0, 2514, 65);
 	simc_abort(aborted);
-	if (!txn_written_aborted(io, 0, &error))
+	if (!txn_written_aborted(io, &error))
 		TXN_INSERT_TESTS_UNWRAP_FAILED(2516, 30, &error);
 	mapped = txn_insert_tests_newest(io, host_shared_Held_record(&toast), TXN_MEMTABLE_MAP_MAP_VALUES, 16401,
 									 2517, 72);
@@ -7244,6 +7284,12 @@ txn_insert_tests_ops(HostIoIo *io, HostSharedRecord record, const uint8 *key, si
 				{
 					"delete row", op.u.delete_row.f0.f0 << 32 |
 						txn_insert_tests_named(op.u.delete_row.has_f1, &op.u.delete_row.f1)
+				};
+				break;
+			case TXN_MEMTABLE_VERSION_OP_REF_TAKE_OUT:
+				one = (txn_insert_tests_op_t)
+				{
+					"take out", op.u.take_out.f0
 				};
 				break;
 			default:
@@ -7898,6 +7944,7 @@ test_txn_insert_tests_an_updates_combo_command_shows_on_the_row_it_ends(void)
 static void
 txn_insert_tests_token_is(uint32 line, uint32 col, const StdVec *versions, uint32 index_line, uint32 index_col,
 						  bool has_want, uint32 want)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	uint32		token = 0;
 	bool		has;
@@ -8137,7 +8184,7 @@ test_txn_insert_tests_an_aborted_updates_new_row_and_end_stay_until_a_fold(void)
 		std_vec_free_Checked(&ops, sizeof(txn_insert_tests_op_t), _Alignof(txn_insert_tests_op_t));
 	}
 	simc_abort(aborted);
-	if (!txn_written_aborted(io, 0, &error))
+	if (!txn_written_aborted(io, &error))
 		TXN_INSERT_TESTS_UNWRAP_FAILED(2801, 30, &error);
 	{
 		txn_insert_tests_op_t ended[] = {{"move", 0}, {"put", first}};

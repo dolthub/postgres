@@ -206,6 +206,7 @@ txn_memtable_Op_drop(TxnMemtableOp *self)
 		case TXN_MEMTABLE_OP_EMPTIED:
 		case TXN_MEMTABLE_OP_LOCK:
 		case TXN_MEMTABLE_OP_LOCK_ROW:
+		case TXN_MEMTABLE_OP_TAKE_OUT:
 			break;
 	}
 }
@@ -249,6 +250,8 @@ txn_memtable_Op_PartialEq_eq(const TxnMemtableOp *self, const TxnMemtableOp *oth
 		case TXN_MEMTABLE_OP_LOCK_ROW:
 			return host_Row_PartialEq_eq(&self->u.lock_row.f0, &other->u.lock_row.f0) &&
 				self->u.lock_row.f1 == other->u.lock_row.f1;
+		case TXN_MEMTABLE_OP_TAKE_OUT:
+			return host_Row_PartialEq_eq(&self->u.take_out, &other->u.take_out);
 	}
 	return false;
 }
@@ -258,7 +261,7 @@ bool
 txn_memtable_Op_Debug_fmt(const void *value, StdFormatter *f)
 {
 	static const char *const names[] = {"Put", "Delete", "Emptied", "Named", "Move", "Add", "Remove", "Lock",
-	"AddRow", "UpdateRow", "DeleteRow", "LockRow"};
+	"AddRow", "UpdateRow", "DeleteRow", "LockRow", "TakeOut"};
 	const TxnMemtableOp *self = value;
 	const char *name = names[self->tag];
 	StdDebugTuple t;
@@ -312,6 +315,9 @@ txn_memtable_Op_Debug_fmt(const void *value, StdFormatter *f)
 		case TXN_MEMTABLE_OP_LOCK_ROW:
 			std_DebugTuple_field(&t, &self->u.lock_row.f0, host_Row_Debug_fmt);
 			std_DebugTuple_field(&t, &self->u.lock_row.f1, txn_memtable_LockMode_Debug_fmt);
+			break;
+		case TXN_MEMTABLE_OP_TAKE_OUT:
+			std_DebugTuple_field(&t, &self->u.take_out, host_Row_Debug_fmt);
 			break;
 		case TXN_MEMTABLE_OP_DELETE:
 			break;

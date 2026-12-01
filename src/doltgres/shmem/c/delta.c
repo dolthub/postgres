@@ -100,6 +100,13 @@ typedef struct ShmemDeltaHeader
 	pg_atomic_uint64 asked;
 
 	/*
+	 * served is the count of asks the fold launcher has served, every worker
+	 * it started for them ended, which only it writes and a make waiting on a
+	 * pool full of dirty states reads after asked (bugs row 582).
+	 */
+	pg_atomic_uint64 served;
+
+	/*
 	 * launcher is the fold launcher's process number plus one, 0 before it
 	 * starts, whose latch an ask sets.
 	 */
@@ -308,6 +315,7 @@ shmem_delta_initialize(const PgMayRaise *raise, size_t slots, size_t blocks, PgP
 		 word = std_forward_unchecked_usize_Checked(word, 1))
 		pg_calls_atomic_init_u64((pg_atomic_uint64 *) STD_PTR_AT(header->region, word, sizeof(pg_atomic_uint64)), 0);
 	pg_calls_atomic_init_u64(&header->asked, 0);
+	pg_calls_atomic_init_u64(&header->served, 0);
 	pg_calls_atomic_init_u64(&header->launcher, 0);
 	pg_calls_atomic_init_u64(&header->refused, 0);
 	pg_calls_atomic_init_u64(&header->retired, 0);
@@ -693,6 +701,20 @@ uint64
 shmem_delta_fold_asked(void)
 {
 	return pg_calls_atomic_read_u64(&shmem_delta_header()->asked);
+}
+
+/* shmem_delta_fold_served returns the count of asks the fold launcher has served, its workers for them ended. */
+uint64
+shmem_delta_fold_served(void)
+{
+	return pg_calls_atomic_read_u64(&shmem_delta_header()->served);
+}
+
+/* shmem_delta_fold_served_set publishes the count of asks the fold launcher has served, which only it writes. */
+void
+shmem_delta_fold_served_set(uint64 served)
+{
+	pg_calls_atomic_write_u64(&shmem_delta_header()->served, served);
 }
 
 /* shmem_delta_launcher_started records the running process as the fold launcher, whose latch an ask sets. */

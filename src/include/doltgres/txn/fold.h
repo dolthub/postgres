@@ -160,7 +160,8 @@ typedef struct TxnFoldKeyFold
 
 /*
  * TxnFoldPendingRow is one of PendingRows: a tuple id a fold makes pending,
- * its ender's xid, heap bytes, and value ids.
+ * its ender's xid, heap bytes, and value ids, and whether a dead free's
+ * marker took it, which gave its bytes back.
  */
 typedef struct TxnFoldPendingRow
 {
@@ -169,6 +170,7 @@ typedef struct TxnFoldPendingRow
 	uint32		bytes;
 	/* ids is a Vec<u32>. */
 	StdVec		ids;
+	bool		given;
 } TxnFoldPendingRow;
 
 /*
@@ -208,15 +210,28 @@ typedef enum TxnFoldCaught
 
 /*
  * TxnFoldStatuses is a fold's statuses read back from its records: the
- * writers it answered aborted and the committed writers whose killed versions
- * it answered aborted, each a Vec<u64>, ascending, both empty under the empty
- * rule (bugs row 432).
+ * writers it answered aborted, the committed writers whose killed versions it
+ * answered aborted, and the pruners it answered ended, each a Vec<u64>,
+ * ascending, all empty under the empty rule (bugs rows 432 and 545).
  */
 typedef struct TxnFoldStatuses
 {
 	StdVec		aborted;
 	StdVec		killed;
+	StdVec		pruned;
 } TxnFoldStatuses;
+
+/*
+ * TxnFoldPoint is a fold point fold_point chose: the point, the WAL position
+ * it was chosen at before any lowering, and the count of finished prepared
+ * transactions read before either (bugs row 576).
+ */
+typedef struct TxnFoldPoint
+{
+	HostLsn		point;
+	HostLsn		position;
+	uint64		finishes;
+} TxnFoldPoint;
 
 /*
  * TxnFoldReached is Reached: the base a standby's fold checks against, the
@@ -323,7 +338,8 @@ extern bool txn_fold_folded_key(HostIoIo *io, TreesStoreNodeStore store, bool ha
 								const TreesKeyOrder *order, bool keyless, bool index, TxnVisibleRule rule,
 								const uint8 *key, size_t key_len, TxnMemtableVersionVersion *versions,
 								size_t versions_len, bool *has_result, TxnFoldKeyFold *result, uint64 *max_ended,
-								StdVec *gone, HostError *error);
+								StdVec *gone, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern void txn_fold_FoldedRows_drop(TxnFoldFoldedRows *self);
 extern bool txn_fold_folded_rows(HostIoIo *io, TreesStoreNodeStore store, const HostSharedHeld *held, bool has_base,
 								 TreesStoreTree base, bool has_tuple_ids, TreesStoreTree tuple_ids,
@@ -333,16 +349,18 @@ extern bool txn_fold_folded(HostIoIo *io, const RepoRepo *repo, const HostShared
 							const HostSharedHeld *held, const TreesKeyOrder *order, bool keyless, HostLsn point,
 							const TxnInsertPage *page, TxnFoldReform *reform, TxnFoldReached *reached,
 							bool rolled_back, bool *result, HostError *error);
-extern bool txn_fold_caught_up(HostIoIo *io, const HostSharedHeld *held, const TxnInsertPage *page, uint64 upto,
-							   TxnFoldCaught *result, HostError *error);
+extern bool txn_fold_caught_up(HostIoIo *io, const HostSharedHeld *held, uint64 upto, TxnFoldCaught *result,
+							   HostError *error);
 extern bool txn_fold_Applied_PartialEq_eq(const TxnFoldApplied *self, const TxnFoldApplied *other);
 extern bool txn_fold_Applied_Debug_fmt(const void *value, StdFormatter *f);
 extern bool txn_fold_applied(HostIoIo *io, TxnMemtableVersionVersion *version, HostLsn point,
-							 TxnFoldApplied *result, HostError *error);
+							 TxnFoldApplied *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_fold_applied_by(HostIoIo *io, TxnMemtableVersionWriter writer, bool has_lsn, uint64 lsn,
 								HostStatus status, HostLsn point, TxnFoldApplied *result, HostError *error);
 extern bool txn_fold_map_applied(HostIoIo *io, TxnMemtableVersionVersion *version, HostLsn point,
-								 TxnFoldApplied *result, HostError *error);
+								 TxnFoldApplied *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 extern bool txn_fold_whole(HostIoIo *io, const RepoRepo *repo, const HostSharedReader *reading,
 						   const HostSharedHeld *held, TreesStoreBrandedWriter *writer, const bool *has_roots,
 						   const size_t *roots, TxnBaseBase *base, HostLsn point, HostLsn read, uint64 generation,
@@ -368,15 +386,18 @@ extern bool txn_fold_copied(HostIoIo *io, const RepoRepo *repo, const HostShared
 extern void txn_fold_Copies_drop(TxnFoldCopies *self);
 extern bool txn_fold_fold_now(HostIoIo *io, const RepoRepo *repo, const HostSharedReader *reading,
 							  const HostSharedHeld *held, const TreesKeyOrder *order, bool keyless, bool has_point,
-							  HostLsn point, uint64 horizon, StdVec *warned, const TxnInsertPage *page,
+							  const TxnFoldPoint *point, uint64 horizon, StdVec *warned, const TxnInsertPage *page,
 							  TxnFoldReform *reform, bool rolled_back, bool *result, HostError *error);
 extern bool txn_fold_kept_out(HostIoIo *io, uint64 top, uint64 horizon, HostLsn *bound, HostError *error);
-extern bool txn_fold_point(HostIoIo *io, bool *has_result, HostLsn *result, HostError *error);
+extern bool txn_fold_oldest(HostIoIo *io, const HostSharedHeld *held, bool *has_result, uint64 *result,
+							HostError *error);
+extern bool txn_fold_point(HostIoIo *io, bool *has_result, TxnFoldPoint *result, HostError *error);
 extern bool txn_fold_recount(HostIoIo *io, TreesStoreNodeStore store, const HostSharedHeld *held,
 							 const TreesKeyOrder *order, bool keyless, bool *has_result, TxnBaseSizes *result,
 							 HostError *error);
 extern void txn_fold_statuses_redone(const TxnRecordFoldStatuses *statuses, uint64 start);
 extern void txn_fold_Statuses_drop(TxnFoldStatuses *self);
+extern void txn_fold_replaying(HostLsn upto, uint32 timeline);
 extern bool txn_fold_statuses_replayed(HostIoIo *io, const TxnRecordBaseAdvanced *advanced, uint64 start, uint64 end,
 									   uint64 *from, TxnFoldStatuses *result, HostError *error);
 extern bool txn_fold_redo(HostIoIo *io, const RepoRepo *repo, const HostSharedReader *reading,

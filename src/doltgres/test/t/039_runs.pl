@@ -25,6 +25,7 @@ use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
+use Time::HiRes qw(usleep);
 
 my $node = PostgreSQL::Test::Cluster->new('runs');
 $node->init(allows_streaming => 1);
@@ -170,10 +171,26 @@ sub restored
 	close($out);
 }
 
-# A database whose newest manifest is damaged is warned of once at the start,
-# its runs left as they are, while the other database's runs load; its
-# manifest made whole under the running server, its storages are refused until
-# the server restarts, and the next start loads its runs.
+# skipped damages both generations of a manifest, so a start skips its
+# database rather than reading the previous one (bugs row 556), and returns
+# their bytes as they were; unskipped writes them back.
+sub skipped
+{
+	my ($path) = @_;
+	return [ damaged($path), damaged("$path.prev") ];
+}
+
+sub unskipped
+{
+	my ($path, $whole) = @_;
+	restored($path, $whole->[0]);
+	restored("$path.prev", $whole->[1]);
+}
+
+# A database both of whose manifest generations are damaged is warned of once
+# at the start, its runs left as they are, while the other database's runs
+# load; its manifest made whole under the running server, its storages are
+# refused until the server restarts, and the next start loads its runs.
 $node->safe_psql('postgres', 'CREATE DATABASE other');
 my $other = $node->safe_psql('postgres',
 	"SELECT oid FROM pg_database WHERE datname = 'other'");
@@ -187,7 +204,7 @@ SELECT doltgres_test_insert('logged', 'source_three', false, 0);
 });
 $node->stop;
 my $manifest = $node->data_dir . "/pg_versioned/$other/manifest";
-my $whole = damaged($manifest);
+my $whole = skipped($manifest);
 my $offset = -s $node->logfile;
 $node->start;
 my $log = slurp_file($node->logfile, $offset);
@@ -198,7 +215,7 @@ like($log, qr/WARNING:  /, 'as a warning');
 is(inserted('logged', 'source_three'),
 	"(0,22)\n(0,23)\n(0,24)",
 	"the other database's runs load past the skipped one");
-restored($manifest, $whole);
+unskipped($manifest, $whole);
 my ($code, $stdout, $stderr) = $node->psql('other',
 	"SELECT doltgres_test_insert('logged', 'source_three', false, 0)");
 like(
@@ -290,13 +307,13 @@ $marking->init_from_backup($node, 'mark_backup', has_streaming => 1);
 $marking->start;
 $node->wait_for_replay_catchup($marking);
 $marking->stop;
-damaged($marking->data_dir . "/pg_versioned/$marked/manifest");
+skipped($marking->data_dir . "/pg_versioned/$marked/manifest");
 $marking->start;
 $node->stop;
 my $marked_manifest = $node->data_dir . "/pg_versioned/$marked/manifest";
-my $marked_whole = damaged($marked_manifest);
+my $marked_whole = skipped($marked_manifest);
 $node->start;
-restored($marked_manifest, $marked_whole);
+unskipped($marked_manifest, $marked_whole);
 ($code, $stdout, $stderr) = $node->psql('marked',
 	"SELECT doltgres_test_insert('logged', 'source_three', false, 0)");
 like(
@@ -319,6 +336,103 @@ is( $marking->safe_psql(
 	"a standby's redo of the drop frees its own mark, so the database made again is used after its promotion"
 );
 $marking->stop;
+
+# A standby whose copy of a database's manifest is damaged in both generations
+# skips the database at its start, writing its behind record at the start's redo point,
+# passes over the records naming its storages that its primary writes
+# meanwhile, and refuses its queries; the record keeps the WAL from its
+# position through a restartpoint, so the start after the manifest is whole
+# again replays those records from its own pg_wal, and the next restartpoint
+# removes the record (bugs row 549). The slot is only for the standby's
+# streaming catch-up after each restart, as stock would need, since the
+# primary's checkpoints recycle its WAL.
+remade('deferred');
+my $deferred = $node->safe_psql('postgres',
+	"SELECT oid FROM pg_database WHERE datname = 'deferred'");
+$node->safe_psql('postgres', 'CHECKPOINT');
+$node->safe_psql('postgres',
+	"SELECT pg_create_physical_replication_slot('deferring', true)");
+$node->backup('defer_backup');
+my $deferring = PostgreSQL::Test::Cluster->new('runs_deferring');
+$deferring->init_from_backup($node, 'defer_backup', has_streaming => 1);
+$deferring->append_conf('postgresql.conf', "primary_slot_name = 'deferring'");
+$deferring->start;
+$node->wait_for_replay_catchup($deferring);
+$deferring->stop;
+my $deferred_manifest =
+  $deferring->data_dir . "/pg_versioned/$deferred/manifest";
+my $deferred_whole = skipped($deferred_manifest);
+$deferring->start;
+my $deferred_behind = $deferring->data_dir . "/pg_versioned/$deferred/behind";
+ok(-f $deferred_behind,
+	'a standby that skips a database writes its behind record');
+$node->safe_psql('deferred',
+	"SELECT doltgres_test_insert('logged', 'source_three', false, 0); SELECT doltgres_test_fold('logged')"
+);
+$node->wait_for_replay_catchup($deferring);
+($code, $stdout, $stderr) = $deferring->psql('deferred',
+	"SELECT doltgres_test_standing('logged', 'SELECT count(*) FROM logged')");
+like(
+	$stderr,
+	qr/ERROR:  pg_versioned\/$deferred\/manifest and its previous generation are damaged/,
+	'a standby refuses a database it skipped while it passes over the records naming it'
+);
+$node->safe_psql('postgres',
+	'SELECT pg_switch_wal(); CHECKPOINT; SELECT pg_switch_wal(); CHECKPOINT');
+$node->wait_for_replay_catchup($deferring);
+$deferring->safe_psql('postgres', 'CHECKPOINT');
+$deferring->stop;
+my $deferred_segment;
+{
+	open(my $in, '<:raw', $deferred_behind)
+	  or die "could not read $deferred_behind: $!";
+	local $/;
+	my $position = unpack('Q<', substr(<$in>, 0, 8));
+	close($in);
+	my $size = 16 * 1024 * 1024;
+	my $number = int($position / $size);
+	my $per = 4294967296 / $size;
+	$deferred_segment =
+	  sprintf('%08X%08X%08X', 1, int($number / $per), $number % $per);
+}
+ok( -f $deferring->data_dir . "/pg_wal/$deferred_segment",
+	"the standby's pg_wal still holds the segment of its behind record's position after a restartpoint"
+);
+unskipped($deferred_manifest, $deferred_whole);
+$deferring->start;
+$node->wait_for_replay_catchup($deferring);
+is( $deferring->safe_psql(
+		'deferred',
+		"SELECT doltgres_test_standing('logged', 'SELECT count(*) FROM logged')"
+	),
+	'6',
+	'the start after the manifest is whole again replays the records the start that skipped the database passed over'
+);
+ok(-f $deferred_behind,
+	'the behind record stays until a restartpoint saves the database');
+$node->safe_psql('postgres', 'SELECT pg_switch_wal(); CHECKPOINT');
+$node->wait_for_replay_catchup($deferring);
+my $primary_redo = $node->safe_psql('postgres',
+	'SELECT redo_lsn FROM pg_control_checkpoint()');
+my $restarted = 0;
+
+foreach (1 .. 10 * $PostgreSQL::Test::Utils::timeout_default)
+{
+	$deferring->safe_psql('postgres', 'CHECKPOINT');
+	$restarted =
+	  $deferring->safe_psql('postgres',
+		"SELECT redo_lsn >= '$primary_redo' FROM pg_control_checkpoint()") eq
+	  't';
+	last if $restarted;
+	usleep(100_000);
+}
+ok($restarted,
+	'a restartpoint passes the replayed fold point once a fold worker installs it'
+);
+ok(!-f $deferred_behind,
+	'the restartpoint after the replay removes the behind record');
+$deferring->stop;
+$node->safe_psql('postgres', "SELECT pg_drop_replication_slot('deferring')");
 
 $node->stop;
 done_testing();

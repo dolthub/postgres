@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! The fork's replacement, without the assertions of Doltgrust's own plans, which Postgres' EXPLAIN doesn't show,
+//! for Doltgrust's crates/tests/tests/scripts/explain.rs at 1cc06b328cd9.
+
 use harness::oid::*;
 use harness::pgx::Time;
 use harness::plan::PlanFact;
@@ -223,11 +226,6 @@ fn test_planned_joins() {
                     ..A
                 },
                 ScriptTestAssertion {
-                    query: "EXPLAIN SELECT s.id, b.id FROM lj_small s JOIN lj_big b ON b.k = s.k;",
-                    expected: Expected::Plan(&[PlanFact::Join { kind: "HashJoin", left: "lj_small", right: "lj_big" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
                     query: "SELECT count(*) FROM lj_small s JOIN lj_big b ON b.k = s.k;",
                     expected: Expected::Rows {
                         columns: &[Column("count", INT8)],
@@ -275,11 +273,6 @@ fn test_planned_joins() {
                         ],
                         tag: "SELECT 3",
                     },
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT id FROM ex_a WHERE EXISTS (SELECT 1 FROM ex_b WHERE ex_b.x = ex_a.x);",
-                    expected: Expected::Plan(&[PlanFact::Join { kind: "HashJoin", left: "ex_a", right: "ex_b" }]),
                     ..A
                 },
                 ScriptTestAssertion {
@@ -533,16 +526,6 @@ fn test_limited_joins() {
                 ScriptTestAssertion {
                     query: "INSERT INTO lim_b SELECT i, 5001 - i FROM generate_series(1, 5000) i;",
                     expected: Expected::Tag("INSERT 0 5000"),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT a.id, a.v FROM lim_a a, lim_a b WHERE a.id = b.id LIMIT 50;",
-                    expected: Expected::Plan(&[PlanFact::FullScan { table: "lim_a" }]),
-                    ..A
-                },
-                ScriptTestAssertion {
-                    query: "EXPLAIN SELECT a.id, b.id FROM lim_a a, lim_b b WHERE a.id = b.a_id LIMIT 50;",
-                    expected: Expected::Plan(&[PlanFact::Join { kind: "LookupJoin", left: "lim_b", right: "lim_a" }]),
                     ..A
                 },
                 ScriptTestAssertion {

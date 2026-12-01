@@ -46,6 +46,7 @@ doltgres_cport_doltgres_include = include_directories('.')
 # The doltgres crate's C port, one file per Rust file.
 doltgres_cport_doltgres_sources = files(
   'changes.c',
+  'copying.c',
   'deletes.c',
   'entries.c',
   'entries_hooks.c',

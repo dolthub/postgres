@@ -1,0 +1,21 @@
+error[E0277]: the trait bound `ShortIo<'_>: TakesShort` is not satisfied
+  --> tests/ui/short_lender_under_a_short_lender.rs:21:21
+   |
+21 |     drop(inner.lock(guard.io()));
+   |                ---- ^^^^^^^^^^ the trait `TakesShort` is not implemented for `ShortIo<'_>`
+   |                |
+   |                required by a bound introduced by this call
+   |
+help: the following other types implement trait `TakesShort`
+  --> src/thread.rs
+   |
+   | impl TakesShort for Io {}
+   | ^^^^^^^^^^^^^^^^^^^^^^ `chunks::thread::Io`
+...
+   | impl TakesShort for EndIo<'_> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `EndIo<'_>`
+note: required by a bound in `ShortMutex::<T>::lock`
+  --> src/lock.rs
+   |
+   |     pub fn lock<'a>(&'a self, io: &'a mut impl TakesShort) -> Short<'a, MutexGuard<'a, T>> {
+   |                                                ^^^^^^^^^^ required by this bound in `ShortMutex::<T>::lock`

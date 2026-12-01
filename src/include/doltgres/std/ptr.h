@@ -98,7 +98,7 @@ extern void std_ptr_swap_nonoverlapping(void *x, void *y, size_t count, size_t s
 										const char *file, uint32 line, uint32 col);
 extern void std_slice_from_raw_parts_check(const void *data, size_t len, size_t size, size_t align,
 										   const char *file, uint32 line, uint32 col);
-extern void std_slice_from_raw_parts_mut_check(const void *data, size_t len, size_t size, size_t align,
+extern void std_slice_from_raw_parts_mut_check(void *data, size_t len, size_t size, size_t align,
 											   const char *file, uint32 line, uint32 col);
 pg_noreturn extern void std_hint_unreachable_unchecked(const char *file, uint32 line, uint32 col);
 extern void std_NonNull_new_unchecked_check(const void *ptr, const char *file, uint32 line, uint32 col);

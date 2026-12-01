@@ -351,6 +351,9 @@ typedef struct store_open_evened_frame_0_t
 	bool		ok;
 	StdVec		bytes;
 	bool		bytes_live;
+	/* path is the manifest's generation the bytes came from. */
+	StdPathBuf	path;
+	bool		path_live;
 	RepoManifest manifest;
 	bool		manifest_live;
 	StdVec		previous;
@@ -380,6 +383,11 @@ store_open_evened_pad_0(void *frame_)
 		frame->manifest_live = false;
 		repo_Manifest_drop(&frame->manifest);
 	}
+	if (frame->path_live)
+	{
+		frame->path_live = false;
+		std_vec_free_Checked(&frame->path.bytes, 1, 1);
+	}
 	if (frame->bytes_live)
 	{
 		frame->bytes_live = false;
@@ -387,7 +395,7 @@ store_open_evened_pad_0(void *frame_)
 	}
 }
 
-/* store_open_evened_body_0 is evened's body: the newest manifest written once more, or both generations kept and the WAL their fallback replays read through. */
+/* store_open_evened_body_0 is evened's body: the newest manifest written once more, or both generations kept, the previous one read in place of a newest not whole (bugs row 556), and the WAL their fallback replays read through. */
 static void
 store_open_evened_body_0(void *frame_)
 {
@@ -397,6 +405,8 @@ store_open_evened_body_0(void *frame_)
 	HostError	failure;
 	bool		has;
 	bool		has_fallback;
+	StdPathBuf	dir;
+	ChunksErrorWhere where;
 
 	frame->ok = false;
 	if (!chunks_packs_backend_Packs_read_kept(frame->packs, frame->io, CHUNKS_PACKS_BACKEND_KEPT_MANIFEST, &has,
@@ -408,7 +418,19 @@ store_open_evened_body_0(void *frame_)
 		goto done;
 	}
 	frame->bytes_live = true;
-	if (!repo_Manifest_decode(frame->bytes.ptr, frame->bytes.len, trees_published_RepoId_of(frame->packs),
+	dir = host_tablespace_dir((uint32) frame->packs->repository, frame->packs->own);
+	std_path_join(dir.bytes.ptr, dir.bytes.len, CHUNKS_PACKS_MANIFEST, strlen(CHUNKS_PACKS_MANIFEST), &frame->path);
+	std_vec_free_Checked(&dir.bytes, 1, 1);
+	frame->path_live = true;
+	if (has_fallback)
+	{
+		StdPathBuf	previous = chunks_file_previous(frame->path.bytes.ptr, frame->path.bytes.len);
+
+		std_vec_free_Checked(&frame->path.bytes, 1, 1);
+		frame->path = previous;
+	}
+	where = chunks_error_Where_file(frame->path.bytes.ptr, frame->path.bytes.len, frame->bytes.ptr, 0);
+	if (!repo_Manifest_decode(&where, frame->bytes.ptr, frame->bytes.len, trees_published_RepoId_of(frame->packs),
 							  &frame->manifest, &failed))
 		goto raised;
 	frame->manifest_live = true;
@@ -418,6 +440,7 @@ store_open_evened_body_0(void *frame_)
 			"its newest manifest is not whole, so both generations are kept for the fallback of redo";
 		StdString	said;
 
+		chunks_packs_backend_Packs_fell_back(frame->packs);
 		std_string_from_Checked(&said, message, sizeof(message) - 1);
 		failure = host_Error_fork((const uint8 *) "XX001", &said);
 		frame->ok = host_warn(HOST_IO_IO_IO_DOORS(frame->io), &failure, frame->context->ptr, frame->error) &&
@@ -1135,7 +1158,8 @@ store_open_tests_root_damaged(uint32 number, bool identity, uint32 first, const 
 
 	store_fixtures_made(io, number);
 	newest = store_open_tests_newest(io, number, first + 1, 66, 75);
-	store_open_tests_chunks_ok(repo_Manifest_decode(newest.ptr, newest.len, trees_published_RepoId_unique(), &manifest,
+	store_open_tests_chunks_ok(repo_Manifest_decode(CHUNKS_ERROR_IN_MEMORY("a test's manifest", newest.ptr), newest.ptr,
+													newest.len, trees_published_RepoId_unique(), &manifest,
 													&failed), &failed, first + 3, 57);
 	if (!(identity ? manifest.has_identity : manifest.has_bases))
 		std_option_unwrap_failed(RUST_FILE, first + 3, identity ? 102 : 99);

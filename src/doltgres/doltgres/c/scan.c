@@ -164,6 +164,8 @@ typedef enum DoltgresScanTurnTag
 	DOLTGRES_SCAN_TURN_RUN,
 	DOLTGRES_SCAN_TURN_COMPARE,
 	DOLTGRES_SCAN_TURN_MOVED,
+	DOLTGRES_SCAN_TURN_UNCHECKED,
+	DOLTGRES_SCAN_TURN_PARALLEL,
 } DoltgresScanTurnTag;
 
 /*
@@ -172,7 +174,8 @@ typedef enum DoltgresScanTurnTag
  * by its order, two candidates to compare by it, or an install's move of the
  * storage's base during the turn's read of the delta, which changed nothing
  * in the record: the scan moves to the newest base (reseated) and takes the
- * turn again.
+ * turn again; a slot's read is first answered a scan whose layout is still
+ * to be checked, or whose rows a parallel read gives.
  */
 typedef struct DoltgresScanTurn
 {
@@ -657,6 +660,7 @@ doltgres_scan_Epochs_transform(DoltgresScanEpochs *self, uint32 epoch, StdVec *r
 static bool
 doltgres_scan_Epochs_of_version(DoltgresScanEpochs *self, HostIoIo *io, TxnMemtableVersionVersion *version,
 								StdVec *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	uint32		epoch;
 
@@ -789,6 +793,8 @@ doltgres_scan_Turn_drop(DoltgresScanTurn *self)
 		case DOLTGRES_SCAN_TURN_AGAIN:
 		case DOLTGRES_SCAN_TURN_END:
 		case DOLTGRES_SCAN_TURN_MOVED:
+		case DOLTGRES_SCAN_TURN_UNCHECKED:
+		case DOLTGRES_SCAN_TURN_PARALLEL:
 			break;
 	}
 }
@@ -1038,7 +1044,7 @@ typedef struct doltgres_scan_OptionRow_t
 #define HOST_OWNED_WITH_T uint64
 #include "doltgres/host/owned_template.h"
 
-/* Scan's Table's with at bool, for tid_valid, unchecked, and is_parallel. */
+/* Scan's Table's with at bool, for tid_valid. */
 #define HOST_OWNED_SCOPE static
 #define HOST_OWNED_DECLARE
 #define HOST_OWNED_DEFINE
@@ -1417,7 +1423,8 @@ static bool doltgres_scan_base_next(HostIoIo *io, TreesStoreNodeStore store, boo
 									DoltgresScanCopies *result_copies, HostError *error);
 static bool doltgres_scan_grouped(HostIoIo *io, const DoltgresScanUnder *under, DoltgresScanEpochs *epochs,
 								  StdVec *key, bool has_copies, DoltgresScanCopies *copies, StdVec *versions,
-								  DoltgresScanGroup *result, HostError *error);
+								  DoltgresScanGroup *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 static bool doltgres_scan_run(HostIoIo *io, const DoltgresScanUnder *under, const TreesKeyOrder *order,
 							  StdVec *result, HostError *error);
 static bool doltgres_scan_split(HostIoIo *io, const StdVec *keys, const uint8 *from, size_t from_len,
@@ -1782,7 +1789,10 @@ doltgres_scan_advance_pad(void *frame_)
 
 	doltgres_scan_delta_drop(&frame->has_delta, &frame->delta);
 	if (frame->hold_live)
+	{
+		host_delta_Hold_held(&frame->hold);
 		host_delta_Hold_drop(&frame->hold);
+	}
 	frame->hold_live = false;
 	doltgres_scan_entry_drop(&frame->entry);
 }
@@ -1816,6 +1826,8 @@ doltgres_scan_advance_body(void *frame_)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	if (scan->seek.has)
 	{
 		if (!txn_visible_versions(frame->io, &frame->hold, frame->under->state, scan->seek.v.ptr, scan->seek.v.len,
@@ -1965,7 +1977,10 @@ doltgres_scan_chosen_pad(void *frame_)
 	doltgres_scan_chosen_frame_t *frame = frame_;
 
 	if (frame->hold_live)
+	{
+		host_delta_Hold_held(&frame->hold);
 		host_delta_Hold_drop(&frame->hold);
+	}
 	frame->hold_live = false;
 	if (frame->has_copies)
 		doltgres_scan_Copies_drop(&frame->copies);
@@ -1991,6 +2006,8 @@ doltgres_scan_chosen_body(void *frame_)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	if (frame->delta_key)
 	{
 		if (!txn_visible_versions(frame->io, &frame->hold, frame->under->state, frame->key.ptr, frame->key.len,
@@ -2305,21 +2322,67 @@ doltgres_scan_generation_closure_0(void *captures, HostIoIo *io, DoltgresScanSca
 	return true;
 }
 
-/* doltgres_scan_turn_t is a read's turn's captures: the store's source, what the read is under, and its way. */
+/*
+ * doltgres_scan_turn_t is a read's turn's captures: the store's source, what
+ * the read is under, its way, whether it is a slot's, and whether that slot
+ * checks its layout.
+ */
 typedef struct doltgres_scan_turn_t
 {
 	const DoltgresScanStores *stores;
 	const DoltgresScanUnder *under;
 	DoltgresScanDirection way;
+	bool		slot;
+	bool		checking;
 } doltgres_scan_turn_t;
 
-/* doltgres_scan_next_closure_0 is next's turn in the record: the group's next row, or else an advance or a gather. */
+/*
+ * doltgres_scan_slot_facts answers what a slot's read learns of its scan in
+ * the record before it reads: whether the scan's layout is still to be
+ * checked, for a slot that checks it, and whether it reads a parallel scan's
+ * units, refusing a backward read of one.
+ */
+static bool
+doltgres_scan_slot_facts(const DoltgresScanScan *scan, DoltgresScanDirection way, bool checking, bool *unchecked,
+						 bool *parallel, HostError *error)
+{
+	if (scan->has_parallel && way == DOLTGRES_SCAN_DIRECTION_BACKWARD)
+	{
+		static const char text[] = "a parallel scan was asked to read backward";
+		StdString	message;
+
+		std_string_from_Checked(&message, text, sizeof(text) - 1);
+		*error = host_Error_fork((const uint8 *) "XX000", &message);
+		return false;
+	}
+	*unchecked = checking && !scan->epochs.checked;
+	*parallel = scan->has_parallel;
+	return true;
+}
+
+/*
+ * doltgres_scan_next_closure_0 is next's turn in the record: for a slot's
+ * read, a scan still to check or a parallel one first, then the group's next
+ * row, or else an advance or a gather.
+ */
 static bool
 doltgres_scan_next_closure_0(void *captures, HostIoIo *io, DoltgresScanScan *scan, DoltgresScanTurn *result,
 							 HostError *error)
 {
 	doltgres_scan_turn_t *turn = captures;
+	bool		unchecked;
+	bool		parallel;
 
+	if (turn->slot)
+	{
+		if (!doltgres_scan_slot_facts(scan, turn->way, turn->checking, &unchecked, &parallel, error))
+			return false;
+		if (unchecked || parallel)
+		{
+			result->tag = unchecked ? DOLTGRES_SCAN_TURN_UNCHECKED : DOLTGRES_SCAN_TURN_PARALLEL;
+			return true;
+		}
+	}
 	if (doltgres_scan_given(scan, turn->way, &result->u.row))
 	{
 		result->tag = DOLTGRES_SCAN_TURN_ROW;
@@ -2425,7 +2488,9 @@ typedef struct doltgres_scan_next_frame_t
 	StdVec		keys;
 	bool		keys_live;
 	doltgres_OptionVecU8_t from;
-	bool	   *has_result;
+	bool		slot;
+	bool		checking;
+	DoltgresScanRead *read;
 	DoltgresScanRow *result;
 	HostError  *error;
 	bool		ok;
@@ -2454,7 +2519,7 @@ static void
 doltgres_scan_next_body(void *frame_)
 {
 	doltgres_scan_next_frame_t *frame = frame_;
-	doltgres_scan_turn_t turn = {frame->stores, frame->under, frame->way};
+	doltgres_scan_turn_t turn = {frame->stores, frame->under, frame->way, frame->slot, frame->checking};
 
 	for (;;)
 	{
@@ -2464,10 +2529,13 @@ doltgres_scan_next_body(void *frame_)
 													   doltgres_scan_next_closure_0, &turn, NULL, &step,
 													   frame->error))
 			return;
-		if (step.tag == DOLTGRES_SCAN_TURN_ROW || step.tag == DOLTGRES_SCAN_TURN_END)
+		if (step.tag == DOLTGRES_SCAN_TURN_ROW || step.tag == DOLTGRES_SCAN_TURN_END ||
+			step.tag == DOLTGRES_SCAN_TURN_UNCHECKED || step.tag == DOLTGRES_SCAN_TURN_PARALLEL)
 		{
-			*frame->has_result = step.tag == DOLTGRES_SCAN_TURN_ROW;
-			if (*frame->has_result)
+			*frame->read = step.tag == DOLTGRES_SCAN_TURN_ROW ? DOLTGRES_SCAN_READ_ROW :
+				step.tag == DOLTGRES_SCAN_TURN_UNCHECKED ? DOLTGRES_SCAN_READ_UNCHECKED :
+				step.tag == DOLTGRES_SCAN_TURN_PARALLEL ? DOLTGRES_SCAN_READ_PARALLEL : DOLTGRES_SCAN_READ_END;
+			if (step.tag == DOLTGRES_SCAN_TURN_ROW)
 				*frame->result = step.u.row;
 			frame->ok = true;
 			return;
@@ -2559,8 +2627,30 @@ doltgres_scan_next(HostIoIo *io, const DoltgresScanStores *stores, const Doltgre
 				   HostOwnedHandle handle, DoltgresScanDirection way, bool *has_result, DoltgresScanRow *result,
 				   HostError *error)
 {
+	DoltgresScanRead read;
 	doltgres_scan_next_frame_t frame = {.io = io, .stores = stores, .under = under, .handle = handle, .way = way,
-	.has_result = has_result, .result = result, .error = error};
+	.read = &read, .result = result, .error = error};
+
+	std_landing(&frame, doltgres_scan_next_body, doltgres_scan_next_pad);
+	doltgres_scan_next_pad(&frame);
+	*has_result = frame.ok && read == DOLTGRES_SCAN_READ_ROW;
+	return frame.ok;
+}
+
+/*
+ * doltgres_scan_slot is next for a table scan's slot, refusing a backward
+ * read of a parallel scan: it answers a row or the end as next does, or,
+ * before reading, a scan whose layout is still to be checked, when the slot
+ * checks it, or one whose rows a parallel read gives, from the record its
+ * turn holds (bugs row 508).
+ */
+bool
+doltgres_scan_slot(HostIoIo *io, const DoltgresScanStores *stores, const DoltgresScanUnder *under,
+				   HostOwnedHandle handle, DoltgresScanDirection way, bool checking, DoltgresScanRead *read,
+				   DoltgresScanRow *result, HostError *error)
+{
+	doltgres_scan_next_frame_t frame = {.io = io, .stores = stores, .under = under, .handle = handle, .way = way,
+	.slot = true, .checking = checking, .read = read, .result = result, .error = error};
 
 	std_landing(&frame, doltgres_scan_next_body, doltgres_scan_next_pad);
 	doltgres_scan_next_pad(&frame);
@@ -2609,7 +2699,10 @@ doltgres_scan_run_pad(void *frame_)
 		std_vec_free_Checked(&frame->positions, sizeof(size_t), _Alignof(size_t));
 	frame->positions_live = false;
 	if (frame->hold_live)
+	{
+		host_delta_Hold_held(&frame->hold);
 		host_delta_Hold_drop(&frame->hold);
+	}
 	frame->hold_live = false;
 	if (frame->result_live)
 		doltgres_scan_vecs_drop(frame->result);
@@ -2639,6 +2732,8 @@ doltgres_scan_run_body(void *frame_)
 		if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 			return;
 		frame->hold_live = true;
+		host_delta_Hold_keep(&frame->hold);
+		host_delta_Hold_held(&frame->hold);
 		if (!txn_memtable_table_next(frame->io, &frame->hold, frame->under->state, after != NULL,
 									 after == NULL ? NULL : after->ptr, after == NULL ? 0 : after->len,
 									 TXN_MEMTABLE_TABLE_DIRECTION_FORWARD, &some, &next, frame->error))
@@ -3001,6 +3096,7 @@ doltgres_scan_base_next(HostIoIo *io, TreesStoreNodeStore store, bool has_tree, 
 static bool
 doltgres_scan_stamped(TxnMemtableVersionVersion *changer, TxnMemtableVersionVersion *commander,
 					  DoltgresScanChanger *result)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableVersionRecord record;
 	TxnMemtableVersionOpRef op;
@@ -3065,6 +3161,7 @@ doltgres_scan_value_bytes(const uint32 *ids, size_t len, StdVec *result)
 static bool
 doltgres_scan_found(HostIoIo *io, DoltgresScanEpochs *epochs, const TxnVisibleSeenRow *seen,
 					DoltgresScanFound *result, int *made, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableVersionRecord record = txn_memtable_version_Version_record(seen->row.version);
 	TxnMemtableVersionWriter writer = txn_memtable_version_Record_writer(&record);
@@ -3182,6 +3279,7 @@ doltgres_scan_conflicts_push(const DoltgresScanUnder *under, HostXid xid)
 /* doltgres_scan_grouped_body sees the key's versions and makes its group's rows, the base's copies first. */
 static void
 doltgres_scan_grouped_body(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	doltgres_scan_grouped_frame_t *frame = frame_;
 	const DoltgresScanUnder *under = frame->under;
@@ -4864,7 +4962,10 @@ doltgres_scan_fetch_pad(void *frame_)
 		txn_memtable_version_versions_drop(&frame->versions, 0);
 	frame->versions_live = false;
 	if (frame->hold_live)
+	{
+		host_delta_Hold_held(&frame->hold);
 		host_delta_Hold_drop(&frame->hold);
+	}
 	frame->hold_live = false;
 	doltgres_scan_option_drop(&frame->paired);
 	doltgres_scan_option_drop(&frame->written);
@@ -4893,6 +4994,8 @@ doltgres_scan_fetch_body(void *frame_)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	for (;;)
 	{
 		if (!txn_memtable_tuples_get(frame->io, under->state, tuple, &frame->written.has, &frame->written.v,
@@ -5150,7 +5253,10 @@ doltgres_scan_fetch_key_pad(void *frame_)
 		doltgres_scan_Group_drop(&frame->group);
 	frame->group_live = false;
 	if (frame->hold_live)
+	{
+		host_delta_Hold_held(&frame->hold);
 		host_delta_Hold_drop(&frame->hold);
+	}
 	frame->hold_live = false;
 	if (frame->copied.has)
 		doltgres_scan_Copies_drop(&frame->copied.v);
@@ -5172,6 +5278,8 @@ doltgres_scan_fetch_key_body(void *frame_)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	for (;;)
 	{
 		if (frame->trees.has_root)
@@ -5418,26 +5526,24 @@ doltgres_scan_end_before(HostIoIo *io, HostOwnedHandle handle, uint64 xid, uint3
 													 doltgres_scan_end_before_closure_0, &captures, NULL, error);
 }
 
-/* doltgres_scan_unchecked_closure_0 is unchecked's call: whether the layout was unchecked, marking it checked. */
+/* doltgres_scan_checked_closure_0 is checked's call: the layout marked checked. */
 static bool
-doltgres_scan_unchecked_closure_0(void *captures, HostIoIo *io, DoltgresScanScan *scan, bool *result,
-								  HostError *error)
+doltgres_scan_checked_closure_0(void *captures, HostIoIo *io, DoltgresScanScan *scan, HostError *error)
 {
-	*result = !scan->epochs.checked;
 	scan->epochs.checked = true;
 	return true;
 }
 
 /*
- * doltgres_scan_unchecked reports whether a scan's slot's layout is still to
- * be checked against the transforms its transaction chained, once, marking
- * it checked.
+ * doltgres_scan_checked marks a scan's slot's layout checked against the
+ * transforms its transaction chained, which a slot's read answered was still
+ * to be checked (doltgres_scan_slot).
  */
 bool
-doltgres_scan_unchecked(HostIoIo *io, HostOwnedHandle handle, bool *result, HostError *error)
+doltgres_scan_checked(HostIoIo *io, HostOwnedHandle handle, HostError *error)
 {
-	return host_owned_TableDoltgresScanScan_withBool(&DOLTGRES_SCAN_SCANS, io, handle,
-													 doltgres_scan_unchecked_closure_0, NULL, NULL, result, error);
+	return host_owned_TableDoltgresScanScan_withUnit(&DOLTGRES_SCAN_SCANS, io, handle, doltgres_scan_checked_closure_0,
+													 NULL, NULL, error);
 }
 
 /* doltgres_scan_set_range_closure_0 is set_range's call: the range set and the read started over. */
@@ -5574,7 +5680,10 @@ doltgres_scan_written_pad(void *frame_)
 
 	doltgres_scan_delta_drop(&frame->has_next, &frame->next);
 	if (frame->hold_live)
+	{
+		host_delta_Hold_held(&frame->hold);
 		host_delta_Hold_drop(&frame->hold);
+	}
 	frame->hold_live = false;
 	doltgres_scan_option_drop(&frame->after);
 	if (frame->result_live)
@@ -5595,6 +5704,8 @@ doltgres_scan_written_body(void *frame_)
 		if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 			return;
 		frame->hold_live = true;
+		host_delta_Hold_keep(&frame->hold);
+		host_delta_Hold_held(&frame->hold);
 		if (!txn_visible_next(frame->io, &frame->hold, frame->under->state, frame->after.has, frame->after.v.ptr,
 							  frame->after.has ? frame->after.v.len : 0, TXN_MEMTABLE_TABLE_DIRECTION_FORWARD,
 							  frame->folded, &frame->has_next, &frame->next, frame->error))
@@ -5814,12 +5925,16 @@ doltgres_scan_delta_tid(const uint64 *written, size_t written_len, bool has_give
  * it chooses again. The tuple ids it chooses from are the base's and the
  * delta's from before any newer base's drop, so none is missed; each fetch
  * reads its row from the newest base (fetch), and a read whose fetch found a
- * newer base moves to it once, so its later fetches start there.
+ * newer base moves to it once, so its later fetches start there. A slot's
+ * read is first answered whether the scan's layout is still to be checked,
+ * and then whether it reads a parallel scan's units.
  */
 typedef struct doltgres_scan_OptionChosen_t
 {
 	bool		has;
 	bool		moved;
+	bool		unchecked;
+	bool		parallel;
 	uint64		tuple_id;
 	DoltgresScanTrees trees;
 	DoltgresScanLayout layout;
@@ -5853,17 +5968,24 @@ typedef struct doltgres_scan_OptionChosen_t
 #define HOST_OWNED_WITH_T_DROP(place) DOLTGRES_SCAN_CHOSEN_DROP(place)
 #include "doltgres/host/owned_template.h"
 
-/* doltgres_scan_in_range_t is next_in_range's captures: the store, what the read is under, and its way. */
+/*
+ * doltgres_scan_in_range_t is next_in_range's captures: the store, what the
+ * read is under, its way, whether it is a slot's, and whether that slot
+ * checks its layout.
+ */
 typedef struct doltgres_scan_in_range_t
 {
 	TreesStoreNodeStore store;
 	const DoltgresScanUnder *under;
 	DoltgresScanDirection way;
+	bool		slot;
+	bool		checking;
 } doltgres_scan_in_range_t;
 
 /*
  * doltgres_scan_next_in_range_closure_0 is next_in_range's choice in the
- * record: the nearest tuple id past the last read's.
+ * record: for a slot's read, a scan still to check first, then the nearest
+ * tuple id past the last read's.
  */
 static bool
 doltgres_scan_next_in_range_closure_0(void *captures, HostIoIo *io, DoltgresScanScan *scan,
@@ -5877,7 +5999,14 @@ doltgres_scan_next_in_range_closure_0(void *captures, HostIoIo *io, DoltgresScan
 	bool		has_delta;
 	uint64		delta = 0;
 
-	result->has = result->moved = false;
+	result->has = result->moved = result->unchecked = result->parallel = false;
+	if (read->slot)
+	{
+		if (!doltgres_scan_slot_facts(scan, read->way, read->checking, &result->unchecked, &result->parallel, error))
+			return false;
+		if (result->unchecked)
+			return true;
+	}
 	if (!has_range)
 		return true;
 	if (!scan->has_written)
@@ -5941,7 +6070,9 @@ typedef struct doltgres_scan_next_in_range_frame_t
 	bool		epochs_live;
 	bool		has_row;
 	DoltgresScanRow row;
-	bool	   *has_result;
+	bool		slot;
+	bool		checking;
+	DoltgresScanRead *read;
 	DoltgresScanRow *result;
 	HostError  *error;
 	bool		ok;
@@ -5989,7 +6120,7 @@ static void
 doltgres_scan_next_in_range_body(void *frame_)
 {
 	doltgres_scan_next_in_range_frame_t *frame = frame_;
-	doltgres_scan_in_range_t read = {frame->store, frame->under, frame->way};
+	doltgres_scan_in_range_t read = {frame->store, frame->under, frame->way, frame->slot, frame->checking};
 
 	for (;;)
 	{
@@ -6007,9 +6138,10 @@ doltgres_scan_next_in_range_body(void *frame_)
 			doltgres_scan_Rebased_drop(&rebasing);
 			continue;
 		}
-		if (!chosen.has)
+		if (chosen.unchecked || !chosen.has)
 		{
-			*frame->has_result = false;
+			*frame->read = chosen.unchecked ? DOLTGRES_SCAN_READ_UNCHECKED :
+				chosen.parallel ? DOLTGRES_SCAN_READ_UNIT : DOLTGRES_SCAN_READ_END;
 			frame->ok = true;
 			return;
 		}
@@ -6032,7 +6164,7 @@ doltgres_scan_next_in_range_body(void *frame_)
 		}
 		if (frame->has_row)
 		{
-			*frame->has_result = true;
+			*frame->read = DOLTGRES_SCAN_READ_ROW;
 			*frame->result = frame->row;
 			frame->has_row = false;
 			frame->ok = true;
@@ -6055,8 +6187,30 @@ doltgres_scan_next_in_range(HostIoIo *io, TreesStoreNodeStore store, const Doltg
 							HostOwnedHandle handle, DoltgresScanDirection way, bool *has_result,
 							DoltgresScanRow *result, HostError *error)
 {
+	DoltgresScanRead read;
 	doltgres_scan_next_in_range_frame_t frame = {.io = io, .store = store, .under = under, .handle = handle,
-	.way = way, .has_result = has_result, .result = result, .error = error};
+	.way = way, .read = &read, .result = result, .error = error};
+
+	std_landing(&frame, doltgres_scan_next_in_range_body, doltgres_scan_next_in_range_pad);
+	doltgres_scan_next_in_range_pad(&frame);
+	*has_result = frame.ok && read == DOLTGRES_SCAN_READ_ROW;
+	return frame.ok;
+}
+
+/*
+ * doltgres_scan_slot_in_range is next_in_range for a table scan's slot,
+ * refusing a backward read of a parallel scan: it answers a row, the end, or
+ * a parallel scan's need of its next unit, or, before reading, a scan whose
+ * layout is still to be checked, when the slot checks it, from the record its
+ * choice holds (bugs row 508).
+ */
+bool
+doltgres_scan_slot_in_range(HostIoIo *io, TreesStoreNodeStore store, const DoltgresScanUnder *under,
+							HostOwnedHandle handle, DoltgresScanDirection way, bool checking, DoltgresScanRead *read,
+							DoltgresScanRow *result, HostError *error)
+{
+	doltgres_scan_next_in_range_frame_t frame = {.io = io, .store = store, .under = under, .handle = handle,
+	.way = way, .slot = true, .checking = checking, .read = read, .result = result, .error = error};
 
 	std_landing(&frame, doltgres_scan_next_in_range_body, doltgres_scan_next_in_range_pad);
 	doltgres_scan_next_in_range_pad(&frame);
@@ -6285,23 +6439,6 @@ doltgres_scan_begin_parallel(HostIoIo *io, DoltgresScanShared *shared, uint64 ge
 	std_landing(&frame, doltgres_scan_begin_parallel_body, doltgres_scan_begin_parallel_pad);
 	doltgres_scan_begin_parallel_pad(&frame);
 	return frame.ok;
-}
-
-/* doltgres_scan_is_parallel_closure_0 is is_parallel's call: whether the scan has a parallel part. */
-static bool
-doltgres_scan_is_parallel_closure_0(void *captures, HostIoIo *io, DoltgresScanScan *scan, bool *result,
-									HostError *error)
-{
-	*result = scan->has_parallel;
-	return true;
-}
-
-/* doltgres_scan_is_parallel reports whether a scan reads a parallel scan's units. */
-bool
-doltgres_scan_is_parallel(HostIoIo *io, HostOwnedHandle handle, bool *result, HostError *error)
-{
-	return host_owned_TableDoltgresScanScan_withBool(&DOLTGRES_SCAN_SCANS, io, handle,
-													 doltgres_scan_is_parallel_closure_0, NULL, NULL, result, error);
 }
 
 /*
@@ -10651,8 +10788,9 @@ test_doltgres_scan_tests_a_scan_moves_to_a_newer_base_at_its_next_read_and_gives
 		StdVec		removed;
 		HostDeltaHold hold;
 
-		if (!host_delta_hold(io, &hold, &error) ||
-			!txn_memtable_table_versions(io, &hold, state, key.ptr, key.len, &versions, &error))
+		if (!host_delta_hold(io, &hold, &error))
+			STD_RESULT_EXPECT_FAILED(__LINE__, 0, DOLTGRES_SCAN_TESTS_UNWRAP, &error, host_Error_Debug_fmt);
+		if (!txn_memtable_table_versions(io, &hold, state, key.ptr, key.len, &versions, &error))
 			STD_RESULT_EXPECT_FAILED(__LINE__, 0, DOLTGRES_SCAN_TESTS_UNWRAP, &error, host_Error_Debug_fmt);
 		std_vec_new(&handles, sizeof(TxnMemtableVersionHandle), _Alignof(TxnMemtableVersionHandle));
 		for (size_t v = 0; v < versions.len; v++)

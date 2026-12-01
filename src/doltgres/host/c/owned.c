@@ -38,6 +38,11 @@
 StaticAssertDecl(offsetof(HostOwnedTable, records_process) == MAXALIGN(sizeof(HostLocalBackendLocal)),
 				 "a table's process value follows its BackendLocal");
 
+#ifdef USE_INJECTION_POINTS
+/* host_owned_entered is how many calls the process has lent an owned record, which tests count (bugs row 508). */
+uint64		host_owned_entered;
+#endif
+
 /*
  * host_owned_Records_Default_default returns no records, the next
  * generation being one; it takes R's size and its slot's alignment.

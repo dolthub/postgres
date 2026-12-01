@@ -385,6 +385,9 @@ host_WalKind_of(uint8 value, HostWalKind *result)
 		case 16:
 			*result = HOST_WAL_KIND_FOLD_STATUSES;
 			return true;
+		case 17:
+			*result = HOST_WAL_KIND_TIDS_TRUNCATED;
+			return true;
 		default:
 			return false;
 	}
@@ -428,6 +431,8 @@ host_WalKind_value(HostWalKind self)
 			return 14;
 		case HOST_WAL_KIND_FOLD_STATUSES:
 			return 16;
+		case HOST_WAL_KIND_TIDS_TRUNCATED:
+			return 17;
 	}
 	pg_unreachable();
 }
@@ -466,6 +471,8 @@ host_WalKind_name(HostWalKind self)
 			return "CarryUnlisted";
 		case HOST_WAL_KIND_FOLD_STATUSES:
 			return "FoldStatuses";
+		case HOST_WAL_KIND_TIDS_TRUNCATED:
+			return "TidsTruncated";
 #ifdef USE_INJECTION_POINTS
 		case HOST_WAL_KIND_TEST:
 			return "Test";
@@ -498,6 +505,37 @@ void
 host_DelayCheckpoint_failed(HostDelayCheckpoint *self, const HostError *error)
 {
 	self->host.ops->fail_checkpoints(self->host.self, error);
+}
+
+/* host_critical begins a critical stretch. */
+HostCritical
+host_critical(void)
+{
+	HostHost	host = host_current();
+	uint32		previous = host.ops->critical_begin(host.self);
+
+	return (HostCritical)
+	{
+		host, previous
+	};
+}
+
+/* host_Critical_end ends a critical stretch whose work is done, putting back what it found. */
+void
+host_Critical_end(HostCritical *self)
+{
+	self->host.ops->critical_end(self->host.self, self->previous);
+}
+
+/*
+ * host_Critical_failed ends a critical stretch whose work failed with an
+ * error, stopping the server with that error; it doesn't return.
+ */
+void
+host_Critical_failed(HostCritical *self, const HostError *error)
+{
+	self->host.ops->critical_failed(self->host.self, error);
+	pg_unreachable();
 }
 
 /* host_CompressDictionary_new wraps a dictionary a host prepared; it takes the box. */
@@ -2036,18 +2074,21 @@ host_warn_kept_wal(HostIoIoDoors io, HostLsn from, HostLsn to, uint32 timeline, 
 
 /*
  * host_next_fork_record reads the first of the fork's records whose kind is
- * in a mask past a record's end, up to the replayed WAL in recovery, or the
- * received WAL when asked and it is further, and the flushed WAL otherwise
- * (PLAN item 8's "Standbys' roots").
+ * in a mask past a record's end, up to a position on a timeline when its
+ * caller gives one, else up to the replayed WAL in recovery, or the received
+ * WAL when asked and it is further, and the flushed WAL otherwise (PLAN item
+ * 8's "Standbys' roots", and a start's replay of a database's records from its
+ * behind record).
  */
 bool
-host_next_fork_record(HostIoIoDoors io, HostLsn from, uint32 kinds, bool received, bool *has_result,
-					  HostForkRecord *result, HostError *error)
+host_next_fork_record(HostIoIoDoors io, HostLsn from, uint32 kinds, bool received, HostLsn upto, uint32 timeline,
+					  bool *has_result, HostForkRecord *result, HostError *error)
 {
 	HostHost	host = host_current();
 	HostMayRaise raise = host_doors_of_io_doors(io);
 
-	return host.ops->next_fork_record(host.self, &raise, from, kinds, received, has_result, result, error);
+	return host.ops->next_fork_record(host.self, &raise, from, kinds, received, upto, timeline, has_result, result,
+									  error);
 }
 
 /*
@@ -2815,7 +2856,7 @@ host_tests_Test_Host_warn_kept_wal(void *self, const HostMayRaise *raise, HostLs
 
 /* host_tests_Test_Host_next_fork_record is unreachable here: only `pghost` makes the capability a WAL seam takes. */
 static bool
-host_tests_Test_Host_next_fork_record(void *self, const HostMayRaise *raise, HostLsn from, uint32 kinds, bool received, bool *has_result, HostForkRecord *result, HostError *error)
+host_tests_Test_Host_next_fork_record(void *self, const HostMayRaise *raise, HostLsn from, uint32 kinds, bool received, HostLsn upto, uint32 timeline, bool *has_result, HostForkRecord *result, HostError *error)
 {
 	static const char text[] = "internal error: entered unreachable code: only `pghost` makes the capability a WAL seam takes";
 
@@ -2892,6 +2933,28 @@ host_tests_Test_Host_resume_checkpoints(void *self, bool finished)
 static void
 host_tests_Test_Host_fail_checkpoints(void *self, const HostError *error)
 {
+}
+
+/* host_tests_Test_Host_critical_begin begins nothing, a test having no critical section, and answers no settings. */
+static uint32
+host_tests_Test_Host_critical_begin(void *self)
+{
+	return 0;
+}
+
+/* host_tests_Test_Host_critical_end does nothing. */
+static void
+host_tests_Test_Host_critical_end(void *self, uint32 previous)
+{
+}
+
+/* host_tests_Test_Host_critical_failed panics with the stretch's error, as the server stops with it. */
+static void
+host_tests_Test_Host_critical_failed(void *self, const HostError *error)
+{
+	StdStr		message = host_Error_message(error);
+
+	std_panic(RUST_FILE, 0, 0, message.ptr, message.len);
 }
 
 /* host_tests_Test_Host_xid_status is unreachable here: only `pghost` makes the capability a transaction seam takes. */
@@ -3782,6 +3845,15 @@ host_tests_Test_Host_delta_wait(void *self, const HostMayRaise *raise, uint64 fr
 	std_panic(RUST_FILE, 2554, 13, text, sizeof(text) - 1);
 }
 
+/* host_tests_Test_Host_state_wait is unreachable here: only `pghost` makes the capability a wait takes. */
+static bool
+host_tests_Test_Host_state_wait(void *self, const HostMayRaise *raise, bool *result, HostError *error)
+{
+	static const char text[] = "internal error: entered unreachable code: only `pghost` makes the capability a wait takes";
+
+	std_panic(RUST_FILE, 2554, 13, text, sizeof(text) - 1);
+}
+
 /* host_tests_Test_Host_backup_begin is unreachable here: no test of `host` starts a base backup. */
 static bool
 host_tests_Test_Host_backup_begin(void *self, const HostMayRaise *raise, HostError *error)
@@ -4088,6 +4160,9 @@ static const HostHostOps HOST_TESTS_TEST_HOST_OPS = {
 	.load_pauses = host_tests_Test_Host_load_pauses,
 	.resume_checkpoints = host_tests_Test_Host_resume_checkpoints,
 	.fail_checkpoints = host_tests_Test_Host_fail_checkpoints,
+	.critical_begin = host_tests_Test_Host_critical_begin,
+	.critical_end = host_tests_Test_Host_critical_end,
+	.critical_failed = host_tests_Test_Host_critical_failed,
 	.xid_status = host_tests_Test_Host_xid_status,
 	.xid_in_progress = host_tests_Test_Host_xid_in_progress,
 	.xids_answered = host_tests_Test_Host_xids_answered,
@@ -4189,6 +4264,7 @@ static const HostHostOps HOST_TESTS_TEST_HOST_OPS = {
 	.delta_budget = host_tests_Test_Host_delta_budget,
 	.delta_seed = host_tests_Test_Host_delta_seed,
 	.delta_wait = host_tests_Test_Host_delta_wait,
+	.state_wait = host_tests_Test_Host_state_wait,
 	.backup_begin = host_tests_Test_Host_backup_begin,
 	.backup_end = host_tests_Test_Host_backup_end,
 	.backups_running = host_tests_Test_Host_backups_running,

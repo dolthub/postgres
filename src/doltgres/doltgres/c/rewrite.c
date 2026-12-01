@@ -102,6 +102,7 @@ static bool
 doltgres_rewrite_judged(HostIoIo *io, size_t key, uint64 tuple, uint64 xmin, DoltgresRewriteFrom from,
 						HostStatus wrote, TxnMemtableVersionVersion *changer, TxnMemtableVersionVersion *versions,
 						size_t versions_len, uint64 horizon, DoltgresRewriteOld *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableVersionVersion *ender = NULL;
 
@@ -200,6 +201,7 @@ doltgres_rewrite_read_closure_0_pad(void *frame_)
 /* doltgres_rewrite_read_closure_0_body judges each row version of the key and keeps its versions' records. */
 static void
 doltgres_rewrite_read_closure_0_body(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	doltgres_rewrite_read_closure_0_frame_t *frame = frame_;
 	doltgres_rewrite_read_captures_t *c = frame->c;
@@ -291,6 +293,7 @@ doltgres_rewrite_read_closure_0_body(void *frame_)
 static bool
 doltgres_rewrite_read_closure_0(void *captures, HostIoIo *io, const uint8 *key, size_t key_len, bool has_place,
 								size_t place, StdVec *versions, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	doltgres_rewrite_read_closure_0_frame_t frame = {.c = captures, .io = io, .bytes = key, .bytes_len = key_len,
 	.has_entry = has_place, .entry = place, .versions = versions, .error = error};
@@ -1216,6 +1219,7 @@ doltgres_rewrite_store_body(void *frame_)
 			case TXN_MEMTABLE_VERSION_OP_REF_UPDATE_ROW:
 				put = op.u.update_row.f1;
 				break;
+			case TXN_MEMTABLE_VERSION_OP_REF_TAKE_OUT:
 			default:
 				*frame->error = doltgres_rewrite_pg_fork("XX000", "a rewrite's row version writes no row");
 				std_vec_free_Checked(&row->transform, DOLTGRES_REWRITE_BYTES);
@@ -2080,6 +2084,7 @@ doltgres_rewrite_carrying_carry(const doltgres_rewrite_carrying_t *c, TxnMemtabl
 			return doltgres_rewrite_carrying_closure_1(c, op->u.lock_row.f0, &op->u.lock_row.f0);
 		case TXN_MEMTABLE_OP_EMPTIED:
 		case TXN_MEMTABLE_OP_NAMED:
+		case TXN_MEMTABLE_OP_TAKE_OUT:
 			return false;
 	}
 	return false;
@@ -2172,6 +2177,7 @@ doltgres_rewrite_carrying_body(void *frame_)
 				case TXN_MEMTABLE_VERSION_OP_REF_LOCK_ROW:
 					row = ref.u.lock_row.f0;
 					break;
+				case TXN_MEMTABLE_VERSION_OP_REF_TAKE_OUT:
 				default:
 					has_row = false;
 					break;
@@ -2199,6 +2205,7 @@ doltgres_rewrite_carrying_body(void *frame_)
 					carry.f0.replaced = frame->op.u.update_row.f0;
 					values = &frame->op.u.update_row.f1.values;
 					break;
+				case TXN_MEMTABLE_OP_TAKE_OUT:
 				default:
 					break;
 			}
@@ -2323,6 +2330,7 @@ typedef struct doltgres_rewrite_moving_captures_t
 static bool
 doltgres_rewrite_moving_closure_0(void *captures, HostIoIo *io, const uint8 *key, size_t key_len, bool has_place,
 								  size_t place, StdVec *versions, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	doltgres_rewrite_moving_captures_t *c = captures;
 
@@ -2353,6 +2361,7 @@ doltgres_rewrite_moving_closure_0(void *captures, HostIoIo *io, const uint8 *key
 			case TXN_MEMTABLE_OP_ADD_ROW:
 				carry.f0.heap_bytes = carry.f0.op.u.put.heap_bytes;
 				break;
+			case TXN_MEMTABLE_OP_TAKE_OUT:
 			default:
 				break;
 		}

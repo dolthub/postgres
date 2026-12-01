@@ -835,7 +835,7 @@ txn_memtable_branch_BranchDeltas_Pool_reclaim(HostIoIo *io, bool *result, HostEr
 /* TXN_MEMTABLE_BRANCH_BRANCH_DELTAS_POOL_OPS is BranchDeltas' Shape and Pool: a working state's delta, three locks, and twelve atomics. */
 const HostSharedPoolOps TXN_MEMTABLE_BRANCH_BRANCH_DELTAS_POOL_OPS = {
 	.shape = {.id = UINT64CONST(0x74786e000014), .locks = 3, .atomics = 12},
-	.name = {"working state's delta", 21},
+	.hint = {"You might need to increase \"max_locks_per_transaction\".", 55},
 	.count = txn_memtable_branch_BranchDeltas_Pool_count,
 	.reclaim = txn_memtable_branch_BranchDeltas_Pool_reclaim,
 };
@@ -1284,6 +1284,7 @@ txn_memtable_branch_reading_drop(txn_memtable_branch_reading_t *reading)
 static bool
 txn_memtable_branch_chain(const txn_memtable_branch_reading_t *reading, const HostDeltaHold *hold,
 						  const HostSharedGuard *guard, bool *some, TxnMemtableVersionChain *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableIndexNode node;
 
@@ -1296,6 +1297,7 @@ txn_memtable_branch_chain(const txn_memtable_branch_reading_t *reading, const Ho
 static bool
 txn_memtable_branch_get_reading(void *captures, const HostDeltaHold *hold, TxnMemtableTableAt at,
 								const HostSharedGuard *guard, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_branch_reading_t *reading = captures;
 	TxnMemtableVersionChain chain;
@@ -1390,6 +1392,7 @@ txn_memtable_branch_get(HostIoIo *io, HostSharedRecord deltas, const uint8 *key,
 static bool
 txn_memtable_branch_handles_reading(void *captures, const HostDeltaHold *hold, TxnMemtableTableAt at,
 									const HostSharedGuard *guard, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_branch_reading_t *reading = captures;
 	TxnMemtableVersionChain chain;
@@ -1495,6 +1498,7 @@ txn_memtable_branch_taken(HostIoIo *io, HostSharedRecord deltas, const uint8 *ke
 static bool
 txn_memtable_branch_durable_reading(void *captures, const HostDeltaHold *hold, TxnMemtableTableAt at,
 									const HostSharedGuard *guard, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_branch_reading_t *reading = captures;
 	TxnMemtableVersionChain chain;
@@ -1861,6 +1865,7 @@ txn_memtable_branch_identity_finish(HostIoTakesShort io, TxnMemtableTablePrepare
 static bool
 txn_memtable_branch_versions_reading(void *captures, const HostDeltaHold *hold, TxnMemtableTableAt at,
 									 const HostSharedGuard *guard, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_branch_reading_t *reading = captures;
 	TxnMemtableVersionChain chain;
@@ -1915,6 +1920,7 @@ txn_memtable_branch_versions_pad_0(void *frame_)
 /* txn_memtable_branch_versions_body_0 is identity_versions' body. */
 static void
 txn_memtable_branch_versions_body_0(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_branch_versions_frame_0_t *frame = frame_;
 	bool		read;
@@ -2127,6 +2133,7 @@ txn_memtable_branch_tests_chunked_pad_0(void *frame_)
 static bool
 txn_memtable_branch_tests_chunked_inside(void *captures, HostIoIo *io, TxnMemtableTablePreparedBranchDeltas *prepared,
 										 HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_branch_tests_chunked_frame_0_t *frame = captures;
 	TxnMemtableVersionHandle handle;
@@ -2384,6 +2391,7 @@ typedef struct txn_memtable_branch_tests_version_t
 static bool
 txn_memtable_branch_tests_reading(void *captures, const HostDeltaHold *hold, TxnMemtableTableAt at,
 								  const HostSharedGuard *guard, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_branch_tests_versions_t *c = captures;
 	TxnMemtableIndexNode node;
@@ -2571,6 +2579,7 @@ typedef struct txn_memtable_branch_tests_writers_t
 static bool
 txn_memtable_branch_tests_writers_reading(void *captures, const HostDeltaHold *hold, TxnMemtableTableAt at,
 										  const HostSharedGuard *guard, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_branch_tests_writers_t *c = captures;
 	TxnMemtableIndexNode node;
@@ -2645,7 +2654,7 @@ test_txn_memtable_branch_tests_an_abort_leaves_the_chunk_a_committed_transaction
 								 host_Error_Debug_fmt);
 	txn_memtable_branch_tests_chunks(812, 68, io, deltas, 4, txn_memtable_branch_tests_wrote(aborted), false, 0);
 	simc_abort(aborted);
-	if (!txn_written_aborted(io, 0, &error))
+	if (!txn_written_aborted(io, &error))
 		STD_RESULT_EXPECT_FAILED(814, 37, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	txn_memtable_branch_tests_got_is(815, 9, 815, 58, io, deltas, 4, "chunk");

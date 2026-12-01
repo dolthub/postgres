@@ -36,8 +36,14 @@ SUPPLY_TOOLS = {"deny": "cargo-deny 0.20.2", "vet": "cargo-vet 0.10.3"}
 DOLTGRUST_COPY = "test/doltgrust"  # Doltgrust's tests, copied byte-identical (the owner, 2026-11-15)
 VENDORED = {"third_party", DOLTGRUST_COPY}  # the folders of others' code, which only the pins gates read
 COPY_OWN = {"Cargo.lock", "Cargo.toml", "README.md", "clippy.toml", "pins.tsv", "rust-toolchain.toml"}  # the copy's own
+# The fork's replacements of Doltgrust's files, its README says why.
 COPY_REPLACED = {"crates/harness/Cargo.toml", "crates/harness/src/order.rs", "crates/harness/src/pgx/stream.rs",
-                 "crates/harness/src/prepared.rs"}  # the fork's replacements of Doltgrust's files, its README says why
+                 "crates/harness/src/prepared.rs", "crates/tests/tests/dumps.rs"} | {
+    f"crates/tests/tests/scripts/{name}.rs" for name in (
+        "bats_constraint_violations", "bats_keyless_foreign_keys", "bats_merge", "dolt_queries_diff",
+        "dolt_queries_dtables", "dolt_queries_merge", "dolt_queries_merge_multiple_bases", "dolt_queries_rebase",
+        "dolt_queries_schema_merge", "dolt_tables", "explain", "functional_index_multi_expr", "index", "pgcatalog",
+        "pgvector_knn", "record", "stats_usage", "subqueries")}
 C_COMMENT = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
 C_KEYWORDS = {"if", "while", "for", "return", "sizeof", "switch"}
 CALLED = re.compile(r"\b([A-Za-z_]\w*)\s*\(")

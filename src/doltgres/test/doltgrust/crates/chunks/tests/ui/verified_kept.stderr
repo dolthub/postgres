@@ -1,0 +1,21 @@
+error[E0521]: borrowed data escapes outside of closure
+  --> tests/ui/verified_kept.rs:23:9
+   |
+21 |     let mut kept = Vec::new();
+   |         -------- `kept` declared here, outside of the closure body
+22 |     let _ = reader.verified(io, 1, |io, chunk| {
+   |                                         ----- `chunk` is a reference that is only valid in the closure body
+23 |         kept.push(chunk);
+   |         ^^^^^^^^^^^^^^^^ `chunk` escapes the closure body here
+   |
+   = note: requirement occurs because of a mutable reference to `Vec<Verified<'_>>`
+   = note: mutable references are invariant over their type parameter
+   = help: see <https://doc.rust-lang.org/nomicon/subtyping.html> for more information about variance
+
+warning: unused variable: `io`
+  --> tests/ui/verified_kept.rs:22:37
+   |
+22 |     let _ = reader.verified(io, 1, |io, chunk| {
+   |                                     ^^ help: if this is intentional, prefix it with an underscore: `_io`
+   |
+   = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default

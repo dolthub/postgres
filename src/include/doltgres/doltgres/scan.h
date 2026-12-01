@@ -251,6 +251,20 @@ typedef struct DoltgresScanStep
 	DoltgresScanRow row;
 } DoltgresScanStep;
 
+/*
+ * DoltgresScanRead is what a slot's read answers: a row, the end, the need of
+ * a parallel scan's next unit, a scan whose layout is still to be checked,
+ * or a scan whose rows a parallel read gives.
+ */
+typedef enum DoltgresScanRead
+{
+	DOLTGRES_SCAN_READ_ROW,
+	DOLTGRES_SCAN_READ_END,
+	DOLTGRES_SCAN_READ_UNIT,
+	DOLTGRES_SCAN_READ_UNCHECKED,
+	DOLTGRES_SCAN_READ_PARALLEL,
+} DoltgresScanRead;
+
 /* DoltgresScanScan is Scan: a table scan's record, which SCANS holds. */
 typedef struct DoltgresScanScan DoltgresScanScan;
 
@@ -295,6 +309,9 @@ extern bool doltgres_scan_scan_begin(HostIoIo *io, TreesStoreNodeStore store, ui
 extern bool doltgres_scan_next(HostIoIo *io, const DoltgresScanStores *stores, const DoltgresScanUnder *under,
 							   HostOwnedHandle handle, DoltgresScanDirection way, bool *has_result,
 							   DoltgresScanRow *result, HostError *error);
+extern bool doltgres_scan_slot(HostIoIo *io, const DoltgresScanStores *stores, const DoltgresScanUnder *under,
+							   HostOwnedHandle handle, DoltgresScanDirection way, bool checking,
+							   DoltgresScanRead *read, DoltgresScanRow *result, HostError *error);
 extern bool doltgres_scan_Changer_Debug_fmt(const void *value, struct StdFormatter *f);
 extern bool doltgres_scan_Changer_PartialEq_eq(const DoltgresScanChanger *self, const DoltgresScanChanger *other);
 extern bool doltgres_scan_scan_rescan(HostIoIo *io, HostOwnedHandle handle, HostError *error);
@@ -332,7 +349,7 @@ extern bool doltgres_scan_fetch_key(HostIoIo *io, TreesStoreNodeStore store, con
 									const uint8 *key, size_t key_len, StdVec *result, HostError *error);
 extern bool doltgres_scan_end_before(HostIoIo *io, HostOwnedHandle handle, uint64 xid, uint32 command, uint64 sub,
 									 HostError *error);
-extern bool doltgres_scan_unchecked(HostIoIo *io, HostOwnedHandle handle, bool *result, HostError *error);
+extern bool doltgres_scan_checked(HostIoIo *io, HostOwnedHandle handle, HostError *error);
 extern bool doltgres_scan_set_range(HostIoIo *io, HostOwnedHandle handle, uint64 first, uint64 last,
 									HostError *error);
 extern bool doltgres_scan_range(HostIoIo *io, HostOwnedHandle handle, bool *has_result, uint64 *result_0,
@@ -340,12 +357,14 @@ extern bool doltgres_scan_range(HostIoIo *io, HostOwnedHandle handle, bool *has_
 extern bool doltgres_scan_next_in_range(HostIoIo *io, TreesStoreNodeStore store, const DoltgresScanUnder *under,
 										HostOwnedHandle handle, DoltgresScanDirection way, bool *has_result,
 										DoltgresScanRow *result, HostError *error);
+extern bool doltgres_scan_slot_in_range(HostIoIo *io, TreesStoreNodeStore store, const DoltgresScanUnder *under,
+										HostOwnedHandle handle, DoltgresScanDirection way, bool checking,
+										DoltgresScanRead *read, DoltgresScanRow *result, HostError *error);
 extern void doltgres_scan_splits(const StdVec *starts, size_t starts_len, StdVec *result);
 extern bool doltgres_scan_split_keys(const uint8 *bytes, size_t bytes_len, StdVec *result, HostError *error);
 extern bool doltgres_scan_begin_parallel(HostIoIo *io, DoltgresScanShared *shared, uint64 generation, StdVec *keyed,
 										 uint32 table, TreesKeyOrder *order, HostOwnedHandle *result,
 										 HostError *error);
-extern bool doltgres_scan_is_parallel(HostIoIo *io, HostOwnedHandle handle, bool *result, HostError *error);
 extern bool doltgres_scan_start_unit(HostIoIo *io, HostOwnedHandle handle, uint64 unit, HostError *error);
 extern bool doltgres_scan_next_parallel(HostIoIo *io, const DoltgresScanStores *stores,
 										const DoltgresScanUnder *under, HostOwnedHandle handle,

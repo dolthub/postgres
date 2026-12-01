@@ -1,0 +1,5 @@
+error[E0599]: no method named `brand` found for struct `Writer<'r, Scratch>` in the current scope
+  --> tests/ui/brand_a_temporary_writer.rs:18:12
+   |
+18 |     writer.brand(guard)
+   |            ^^^^^ private field, not a method

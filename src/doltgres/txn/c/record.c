@@ -197,6 +197,7 @@ txn_record_RowChange_put(const TxnRecordRowChange *self, const TxnMemtablePut **
 		case TXN_MEMTABLE_OP_UPDATE_ROW:
 			*result = &self->op.u.update_row.f1;
 			return true;
+		case TXN_MEMTABLE_OP_TAKE_OUT:
 		default:
 			return false;
 	}
@@ -216,6 +217,7 @@ txn_record_op_put(TxnMemtableOp *op)
 			return &op->u.add_row;
 		case TXN_MEMTABLE_OP_UPDATE_ROW:
 			return &op->u.update_row.f1;
+		case TXN_MEMTABLE_OP_TAKE_OUT:
 		default:
 			return NULL;
 	}
@@ -428,6 +430,8 @@ txn_record_encode_body(void *frame_)
 			has_row = true;
 			row = self->op.u.delete_row.f0;
 			break;
+		case TXN_MEMTABLE_OP_TAKE_OUT:
+			pg_unreachable();
 		default:
 			break;
 	}
@@ -2610,6 +2614,56 @@ txn_record_StorageEmptied_decode(const uint8 *body, size_t body_len, TxnRecordSt
 	return txn_record_read(&read);
 }
 
+/* txn_record_truncated_fill writes a truncation's storage (fields 2 to 4) and the counter it lowered to (6). */
+static void
+txn_record_truncated_fill(ChunksRecordRecordWriter *w, const void *self_)
+{
+	const TxnRecordTidsTruncated *self = self_;
+
+	chunks_record_RecordWriter_uint(w, 2, self->storage.tablespace);
+	chunks_record_RecordWriter_uint(w, 3, self->storage.database);
+	chunks_record_RecordWriter_uint(w, 4, self->storage.relation);
+	chunks_record_RecordWriter_uint(w, 6, self->to);
+}
+
+/* txn_record_TidsTruncated_encode returns the record's body: the storage (fields 2 to 4) and the counter (6). */
+void
+txn_record_TidsTruncated_encode(const TxnRecordTidsTruncated *self, StdVec *result)
+{
+	txn_record_written(txn_record_truncated_fill, self, NULL, 4 * 21, result);
+}
+
+/* txn_record_truncated_read reads a truncation's body, refusing a counter that names no block's first tuple id. */
+static bool
+txn_record_truncated_read(TxnRecordRead *read)
+{
+	static const uint32 allowed[] = {2, 3, 4, 6};
+	TxnRecordTidsTruncated *result = read->result;
+
+	if (!txn_record_known(read, allowed, lengthof(allowed)) || !txn_record_value(read) ||
+		!txn_record_uint(&read->record, 6, &result->to, read->error))
+		return false;
+	if ((result->to & 0xffff) != 1)
+		return txn_record_refuse(read);
+	return txn_record_storage(&read->record, &result->storage, read->error);
+}
+
+/*
+ * txn_record_TidsTruncated_decode reads a truncation's body, refusing any
+ * other form as data corruption: a field it doesn't know, a storage field
+ * missing or past 32 bits, and a counter that names no block's first tuple
+ * id.
+ */
+bool
+txn_record_TidsTruncated_decode(const uint8 *body, size_t body_len, TxnRecordTidsTruncated *result,
+								HostError *error)
+{
+	TxnRecordRead read = {.body = body, .body_len = body_len, .error = error, .result = result,
+	.read = txn_record_truncated_read};
+
+	return txn_record_read(&read);
+}
+
 /* txn_record_unlisted_frame_t is an unlist's encode's state across its pad: its field's bytes and the writer, while live. */
 typedef struct txn_record_unlisted_frame_t
 {
@@ -2735,7 +2789,7 @@ txn_record_statuses_list(txn_record_statuses_frame_t *frame, uint32 number, cons
 	std_vec_free_Checked(&frame->bytes, 1, 1);
 }
 
-/* txn_record_statuses_body writes a fold's statuses' storage, point, and index, then its aborted and its killed writers. */
+/* txn_record_statuses_body writes a fold's statuses' storage, point, and index, then its aborted and killed writers and its pruners. */
 static void
 txn_record_statuses_body(void *frame_)
 {
@@ -2752,6 +2806,7 @@ txn_record_statuses_body(void *frame_)
 		chunks_record_RecordWriter_uint(&frame->writer, 5, self->index);
 	txn_record_statuses_list(frame, 6, &self->aborted);
 	txn_record_statuses_list(frame, 7, &self->killed);
+	txn_record_statuses_list(frame, 8, &self->pruned);
 	*frame->result = chunks_record_RecordWriter_finish(&frame->writer);
 	frame->writer_live = false;
 	chunks_record_RecordWriter_drop(&frame->writer);
@@ -2773,8 +2828,9 @@ txn_record_statuses_pad(void *frame_)
 /*
  * txn_record_FoldStatuses_encode returns the record's body: the storage
  * (fields 1 to 3), the fold point (field 4), its index among the fold's
- * records of statuses (field 5), and its aborted (field 6) and killed (field
- * 7) writers, each list ascending and left out when empty.
+ * records of statuses (field 5), its aborted (field 6) and killed (field 7)
+ * writers, and its pruners (field 8), each list ascending and left out when
+ * empty.
  */
 void
 txn_record_FoldStatuses_encode(const TxnRecordFoldStatuses *self, StdVec *result)
@@ -2791,6 +2847,7 @@ txn_record_FoldStatuses_drop(TxnRecordFoldStatuses *self)
 {
 	std_vec_free_Checked(&self->aborted, sizeof(uint64), _Alignof(uint64));
 	std_vec_free_Checked(&self->killed, sizeof(uint64), _Alignof(uint64));
+	std_vec_free_Checked(&self->pruned, sizeof(uint64), _Alignof(uint64));
 }
 
 /* txn_record_FoldStatuses_drop_void is FoldStatuses' drop of a decode's result. */
@@ -2804,20 +2861,21 @@ txn_record_FoldStatuses_drop_void(void *self)
 static bool
 txn_record_statuses_read(TxnRecordRead *read)
 {
-	static const uint32 allowed[] = {1, 2, 3, 4, 5, 6, 7};
+	static const uint32 allowed[] = {1, 2, 3, 4, 5, 6, 7, 8};
 	TxnRecordFoldStatuses *result = read->result;
 	ChunksRecordRecord *r = &read->record;
 
 	if (!txn_record_known(read, allowed, lengthof(allowed)) || !txn_record_value(read))
 		return false;
-	if (!txn_record_has(read, 6) && !txn_record_has(read, 7))
+	if (!txn_record_has(read, 6) && !txn_record_has(read, 7) && !txn_record_has(read, 8))
 		return txn_record_refuse(read);
 	return txn_record_narrow(r, 1, &result->storage.tablespace, read->error) &&
 		txn_record_narrow(r, 2, &result->storage.database, read->error) &&
 		txn_record_narrow(r, 3, &result->storage.relation, read->error) &&
 		txn_record_uint(r, 4, &result->folded, read->error) && txn_record_uint(r, 5, &result->index, read->error) &&
 		(!txn_record_has(read, 6) || txn_record_ascending(read, 6, &result->aborted)) &&
-		(!txn_record_has(read, 7) || txn_record_ascending(read, 7, &result->killed));
+		(!txn_record_has(read, 7) || txn_record_ascending(read, 7, &result->killed)) &&
+		(!txn_record_has(read, 8) || txn_record_ascending(read, 8, &result->pruned));
 }
 
 /*
@@ -2834,6 +2892,7 @@ txn_record_FoldStatuses_decode(const uint8 *body, size_t body_len, TxnRecordFold
 
 	std_vec_new(&result->aborted, sizeof(uint64), _Alignof(uint64));
 	std_vec_new(&result->killed, sizeof(uint64), _Alignof(uint64));
+	std_vec_new(&result->pruned, sizeof(uint64), _Alignof(uint64));
 	return txn_record_read(&read);
 }
 
@@ -2910,6 +2969,8 @@ txn_record_freed_body(void *frame_)
 	}
 	if (self->has_cleared)
 		chunks_record_RecordWriter_uint(w, 11, self->cleared);
+	if (self->pruner != 0)
+		chunks_record_RecordWriter_uint(w, 12, self->pruner);
 	*frame->result = chunks_record_RecordWriter_finish(w);
 }
 
@@ -2929,8 +2990,9 @@ txn_record_freed_pad(void *frame_)
 /*
  * txn_record_TidsFreed_encode returns the record's body: the storage, the
  * horizon, the freed runs, the dead runs, present only when there is one,
- * the values taken down, present only when there are any, and the cleared
- * block, present only when there is one.
+ * the values taken down, present only when there are any, the cleared
+ * block, present only when there is one, and the pruner, present only when
+ * there is one.
  */
 void
 txn_record_TidsFreed_encode(const TxnRecordTidsFreed *self, StdVec *result)
@@ -3047,7 +3109,7 @@ txn_record_over(TxnRecordRead *read, const TxnRecordTidsFreed *result, uint64 pa
 static bool
 txn_record_freed_read(TxnRecordRead *read, uint16 most, uint64 page)
 {
-	static const uint32 allowed[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+	static const uint32 allowed[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
 	TxnRecordTidsFreed *result = read->result;
 	ChunksRecordRecord *r = &read->record;
 	size_t		len;
@@ -3134,8 +3196,10 @@ txn_record_freed_read(TxnRecordRead *read, uint16 most, uint64 page)
 	if (result->has_cleared && (bytes != NULL || result->has_values))
 		return txn_record_refuse(read);
 	if ((result->has_cleared && !txn_record_narrow(r, 11, &result->cleared, read->error)) ||
-		!txn_record_uint(r, 4, &result->horizon, read->error))
+		!txn_record_uint(r, 4, &result->horizon, read->error) || !txn_record_uint(r, 12, &result->pruner, read->error))
 		return false;
+	if (txn_record_has(read, 12) && (result->dead.len == 0 || result->pruner < TXN_STATUS_FIRST_NORMAL))
+		return txn_record_refuse(read);
 	return !result->has_cleared || result->horizon == 0 || txn_record_refuse(read);
 }
 
@@ -3163,8 +3227,9 @@ txn_record_freed_read_at(TxnRecordRead *read)
  * than a page holds, fields 7 to 9 not all present or all absent, values
  * that are empty, out of id order, or of a count of zero, and a field 10
  * present without a run in field 5 or 6, absent with one, or of another
- * count of enders than their tuple ids, and a field 11 present with a run,
- * values, or a horizon other than 0.
+ * count of enders than their tuple ids, a field 11 present with a run,
+ * values, or a horizon other than 0, and a field 12 present without a dead
+ * run or below the first normal xid.
  */
 bool
 txn_record_TidsFreed_decode(const uint8 *body, size_t body_len, uint16 most, uint64 page, TxnRecordTidsFreed *result,
@@ -3587,7 +3652,8 @@ txn_record_TidsFreed_PartialEq_eq(const TxnRecordTidsFreed *self, const TxnRecor
 		(!self->has_values ||
 		 (host_Storage_PartialEq_eq(&self->values.f0, &other->values.f0) &&
 		  std_vec_PartialEq_eq(&self->values.f1, &other->values.f1, sizeof(std_TupleU32U64_t), txn_record_count_eq))) &&
-		self->has_cleared == other->has_cleared && (!self->has_cleared || self->cleared == other->cleared);
+		self->has_cleared == other->has_cleared && (!self->has_cleared || self->cleared == other->cleared) &&
+		self->pruner == other->pruner;
 }
 
 /* txn_record_TidsFreed_Debug_fmt is TidsFreed's derived Debug. */
@@ -3609,6 +3675,7 @@ txn_record_TidsFreed_Debug_fmt(const void *value, StdFormatter *f)
 	std_DebugStruct_field(&s, "enders", 6, &enders, txn_record_List_Debug_fmt);
 	std_DebugStruct_field(&s, "values", 6, &values, std_option_Debug_fmt);
 	std_DebugStruct_field(&s, "cleared", 7, &cleared, std_option_Debug_fmt);
+	std_DebugStruct_field(&s, "pruner", 6, &self->pruner, std_u64_Debug_fmt);
 	return std_DebugStruct_finish(&s);
 }
 
@@ -5300,6 +5367,34 @@ test_txn_record_tests_a_frees_cleared_block_reads_back_and_refuses_every_other_f
 		STD_ASSERT(__LINE__, 9, txn_record_tests_freed_status(&bad[i]) == TXN_RECORD_TESTS_CORRUPT,
 				   "a cleared block with runs or values decoded");
 	}
+}
+
+/*
+ * test_txn_record_tests_truncations_read_back_and_refuse_a_counter_past_a_blocks_first_tuple_id
+ * checks a VACUUM truncation's record (bugs row 590): it reads back as
+ * written, and a counter past its block's first tuple id is data corruption.
+ */
+void
+test_txn_record_tests_truncations_read_back_and_refuse_a_counter_past_a_blocks_first_tuple_id(void)
+{
+	TxnRecordTidsTruncated written = {.storage = {1663, 5, 16384}, .to = 3 << 16 | 1};
+	TxnRecordTidsTruncated read;
+	StdVec		body;
+	HostError	error;
+
+	txn_record_TidsTruncated_encode(&written, &body);
+	if (!txn_record_TidsTruncated_decode(body.ptr, body.len, &read, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 0, TXN_RECORD_TESTS_UNWRAP, &error, host_Error_Debug_fmt);
+	STD_ASSERT(__LINE__, 0,
+			   read.to == written.to && read.storage.tablespace == 1663 && read.storage.database == 5 &&
+			   read.storage.relation == 16384, "a truncation reads back as written");
+	std_vec_free_Checked(&body, 1, 1);
+	written.to = 3 << 16 | 2;
+	txn_record_TidsTruncated_encode(&written, &body);
+	STD_ASSERT(__LINE__, 0, !txn_record_TidsTruncated_decode(body.ptr, body.len, &read, &error),
+			   "a counter past its block's first tuple id is refused");
+	host_Error_drop(&error);
+	std_vec_free_Checked(&body, 1, 1);
 }
 
 #endif							/* DOLTGRES_TEST_TXN */

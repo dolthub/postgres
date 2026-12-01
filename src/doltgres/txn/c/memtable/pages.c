@@ -241,7 +241,7 @@ txn_memtable_pages_Room_finish(TxnMemtablePagesRoom self,
 		HostDeltaListListMut list;
 		HostDeltaPagePage name;
 		HostDeltaPageRef page;
-		HostSharedRecord record = host_shared_Guard_record(self.open->open.guard);
+		HostDeltaRecord record = host_delta_Guard_record(self.open->open.guard);
 		HostSharedOp load = {.tag = HOST_SHARED_OP_LOAD};
 		HostSharedOp exchange = {.tag = HOST_SHARED_OP_EXCHANGE};
 
@@ -258,9 +258,9 @@ txn_memtable_pages_Room_finish(TxnMemtablePagesRoom self,
 		if (!host_delta_list_ListMut_push_page(&list, hold, &self.target.u.fresh, spare, &name, error) ||
 			!host_delta_Hold_page(hold, name, &page, error))
 			return false;
-		exchange.u.exchange.f0 = host_shared_Record_atomic(record, keyed->newest, load);
+		exchange.u.exchange.f0 = host_delta_Record_atomic(record, keyed->newest, load);
 		exchange.u.exchange.f1 = host_delta_PageRef_words(&page);
-		host_shared_Record_atomic(record, keyed->newest, exchange);
+		host_delta_Record_atomic(record, keyed->newest, exchange);
 	}
 	*result = self.open;
 	return true;

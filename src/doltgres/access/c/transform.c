@@ -562,15 +562,15 @@ access_transform_compose(const AccessTransformTransform *chain, size_t chain_len
 	access_transform_compose_frame_t frame = {.chain = chain, .chain_len = chain_len, .error = error};
 
 	std_landing(&frame, access_transform_compose_body, access_transform_compose_pad);
-	if (frame.ok)
+	if (!frame.ok)
 	{
-		*has_result = frame.has;
-		if (frame.has)
-			*result = frame.composed;
-		frame.has = false;
+		access_transform_compose_pad(&frame);
+		return false;
 	}
-	access_transform_compose_pad(&frame);
-	return frame.ok;
+	*has_result = frame.has;
+	if (frame.has)
+		*result = frame.composed;
+	return true;
 }
 
 #ifdef DOLTGRES_TEST_ACCESS

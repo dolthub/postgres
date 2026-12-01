@@ -172,6 +172,21 @@ extern PGDLLEXPORT void doltgres_commit_registered(void);
 extern PGDLLEXPORT void doltgres_redo_committed(TransactionId xid, uint64 end);
 
 /*
+ * doltgres_clog_bound lowers the oldest xid the commit log keeps, in
+ * vac_truncate_clog, to the oldest xid the commit status table holds an entry
+ * of (bugs row 104).
+ */
+extern PGDLLEXPORT TransactionId doltgres_clog_bound(TransactionId xid);
+
+/*
+ * doltgres_clog_truncate lowers a replayed truncation's oldest xid in a
+ * standby's clog_redo as clog_bound does, and returns the page to truncate
+ * at, the record's own when it kept its xid, given the commit log's xids to a
+ * page (bugs row 104).
+ */
+extern PGDLLEXPORT int64 doltgres_clog_truncate(TransactionId *oldest, int64 pageno, int per_page);
+
+/*
  * doltgres_redo_done drops from the working states' deltas every built node
  * whose base record never came, in StartupXLOG once redo has ended.
  */
@@ -193,11 +208,21 @@ extern PGDLLEXPORT void doltgres_redo_aborted(struct XLogReaderState *record);
  */
 extern PGDLLEXPORT void doltgres_running_replayed(struct XLogReaderState *record);
 
-/* doltgres_prepared_committing points a prepared transaction's entry at this process, ahead of its commit. */
+/* doltgres_prepared_committing points a prepared transaction's entry at this process, ahead of its commit or its abort. */
 extern PGDLLEXPORT void doltgres_prepared_committing(TransactionId xid);
 
 /* doltgres_prepared_registered stores a prepared transaction's commit in this process's slot, in its critical section. */
 extern PGDLLEXPORT void doltgres_prepared_registered(void);
+
+/*
+ * doltgres_abort_registered stores a top-level abort's end in its process's
+ * slot, in RecordTransactionAbort's critical section; a subtransaction's abort
+ * stores nothing.
+ */
+extern PGDLLEXPORT void doltgres_abort_registered(bool subtransaction);
+
+/* doltgres_prepared_aborted stores a prepared transaction's abort in this process's slot, in its critical section. */
+extern PGDLLEXPORT void doltgres_prepared_aborted(void);
 
 /* doltgres_createdb makes a new database's repository in its default tablespace, in createdb. */
 extern PGDLLEXPORT void doltgres_createdb(Oid template_id, Oid database_id, Oid tablespace_id);
@@ -250,6 +275,13 @@ extern PGDLLEXPORT void doltgres_storage_unlinked(const RelFileLocator *locator)
 
 /* doltgres_db_file_conflict reports whether a directory of a repository of a database's id stands. */
 extern PGDLLEXPORT bool doltgres_db_file_conflict(Oid database_id);
+
+/*
+ * doltgres_db_copy_replaying ends the fold workers connected to a database
+ * whose directory a replayed file copy reads, and holds new ones off until
+ * replay passes the copy record's end, in dbase_redo.
+ */
+extern PGDLLEXPORT void doltgres_db_copy_replaying(Oid database_id, uint64 end);
 
 /* doltgres_movedb_copy copies a moving database's repository into its new tablespace, in movedb. */
 extern PGDLLEXPORT void doltgres_movedb_copy(Oid database_id, Oid from_tablespace, Oid to_tablespace);
@@ -388,11 +420,12 @@ extern PGDLLEXPORT void doltgres_fold_work(Datum main_arg);
 
 /*
  * doltgres_fold_relation folds a relation's storage now, inside a fold
- * worker's transaction as the relation's owner, and says whether it installed
- * a base; heap is the relation itself, or an index's table, whose horizon
- * bounds the fold.
+ * worker's or a VACUUM's transaction as the relation's owner, and says whether
+ * it installed a base; heap is the relation itself, or an index's table, whose
+ * horizon bounds the fold, and rolled_back reads rolled-back subtransactions'
+ * versions while their top runs, as VACUUM's fold does.
  */
-extern PGDLLEXPORT bool doltgres_fold_relation(Relation rel, Relation heap);
+extern PGDLLEXPORT bool doltgres_fold_relation(Relation rel, Relation heap, bool rolled_back);
 
 /*
  * doltgres_fork_worker says whether a background worker is one of the fork's

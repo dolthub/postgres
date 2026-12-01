@@ -107,6 +107,7 @@ txn_memtable_split_estimated(uint64 nodes, uint64 keys, uint64 bytes, uint64 lon
 /* txn_memtable_split_exact writes a half's needs from its nodes into an empty Vec, its first at the full height. */
 static bool
 txn_memtable_split_exact(const TxnMemtableIndexCopied *nodes, size_t nodes_len, StdVec *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	if (!std_vec_try_reserve(result, nodes_len, sizeof(std_TupleU64U64_t), _Alignof(std_TupleU64U64_t)))
 	{
@@ -381,6 +382,7 @@ txn_memtable_split_split_try_drop(txn_memtable_split_split_frame_0_t *frame)
 {
 	if (frame->hold_live)
 	{
+		host_delta_Hold_held(&frame->hold);
 		frame->hold_live = false;
 		host_delta_Hold_drop(&frame->hold);
 	}
@@ -456,13 +458,14 @@ txn_memtable_split_memtable_pad_0(void *frame_)
 /* txn_memtable_split_locked takes a memtable's exclusive lock under a hold, answering whether it is open. */
 static bool
 txn_memtable_split_locked(txn_memtable_split_memtable_frame_0_t *frame, TxnMemtableIndexOpen *open, bool *opened)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
-	HostSharedRecord memtable;
+	HostDeltaRecord memtable;
 
 	if (!host_delta_Hold_record(frame->hold, &TXN_MEMTABLE_RANGE_MEMTABLE_AGED_OPS, frame->location, &memtable,
 								frame->error) ||
-		!host_shared_Record_lock(memtable, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_RANGE_MEMTABLE_LOCK,
-								 &frame->guard, frame->error))
+		!host_delta_Record_lock(memtable, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_RANGE_MEMTABLE_LOCK,
+								&frame->guard, frame->error))
 		return false;
 	frame->guard_live = true;
 	*opened = txn_memtable_index_open(&TXN_MEMTABLE_RANGE_MEMTABLE_CLOSES_OPS, &frame->guard, open);
@@ -472,6 +475,7 @@ txn_memtable_split_locked(txn_memtable_split_memtable_frame_0_t *frame, TxnMemta
 /* txn_memtable_split_keep_body_0 is keep's body. */
 static void
 txn_memtable_split_keep_body_0(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_split_memtable_frame_0_t *frame = frame_;
 	TxnMemtableIndexOpen open;
@@ -498,8 +502,8 @@ txn_memtable_split_keep_body_0(void *frame_)
 									  TXN_MEMTABLE_RANGE_RANGES);
 	entries = STD_ADD(u64,
 					  STD_ADD(u64, host_delta_list_ListView_len(&view),
-							  host_shared_Record_atomic(host_shared_Guard_record(&frame->guard),
-														TXN_MEMTABLE_RANGE_MEMTABLE_KEPT, load),
+							  host_delta_Record_atomic(host_delta_Guard_record(&frame->guard),
+													   TXN_MEMTABLE_RANGE_MEMTABLE_KEPT, load),
 							  255, 19),
 					  1, 255, 19);
 	frame->wants = host_delta_list_ListView_reserving(&view, entries);
@@ -514,7 +518,7 @@ txn_memtable_split_keep_body_0(void *frame_)
 	frame->ok = host_delta_list_ListMut_reserve(&list, frame->hold, entries, frame->spare, frame->error);
 	if (frame->ok)
 	{
-		host_shared_Record_atomic(host_shared_Guard_record(&frame->guard), TXN_MEMTABLE_RANGE_MEMTABLE_KEPT, add);
+		host_delta_Record_atomic(host_delta_Guard_record(&frame->guard), TXN_MEMTABLE_RANGE_MEMTABLE_KEPT, add);
 		frame->keep = TXN_MEMTABLE_SPLIT_KEEP_KEPT;
 	}
 	txn_memtable_split_memtable_pad_0(frame);
@@ -529,6 +533,7 @@ txn_memtable_split_keep_body_0(void *frame_)
 static bool
 txn_memtable_split_keep(HostIoIo *io, const HostDeltaHold *hold, uint64 location, StdVec *spare,
 						TxnMemtableSplitKeepTag *result, size_t *wants, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_split_memtable_frame_0_t frame = {.io = io, .hold = hold, .location = location, .spare = spare,
 	.error = error};
@@ -542,6 +547,7 @@ txn_memtable_split_keep(HostIoIo *io, const HostDeltaHold *hold, uint64 location
 /* txn_memtable_split_given_body_0 is given's body. */
 static void
 txn_memtable_split_given_body_0(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_split_memtable_frame_0_t *frame = frame_;
 	TxnMemtableIndexOpen open;
@@ -552,8 +558,8 @@ txn_memtable_split_given_body_0(void *frame_)
 		HostSharedOp less = {.tag = HOST_SHARED_OP_ADD, .u.add = PG_UINT64_MAX};
 
 		if (opened)
-			host_shared_Record_atomic(host_shared_Guard_record(&frame->guard), TXN_MEMTABLE_RANGE_MEMTABLE_KEPT,
-									  less);
+			host_delta_Record_atomic(host_delta_Guard_record(&frame->guard), TXN_MEMTABLE_RANGE_MEMTABLE_KEPT,
+									 less);
 		frame->ok = true;
 	}
 	txn_memtable_split_memtable_pad_0(frame);
@@ -562,6 +568,7 @@ txn_memtable_split_given_body_0(void *frame_)
 /* txn_memtable_split_given gives an entry kept for a split back to an open memtable's list, step 5. */
 static bool
 txn_memtable_split_given(HostIoIo *io, const HostDeltaHold *hold, uint64 location, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_split_memtable_frame_0_t frame = {.io = io, .hold = hold, .location = location, .error = error};
 
@@ -713,6 +720,7 @@ txn_memtable_split_halves_pad_0(void *frame_)
  */
 static bool
 txn_memtable_split_dead_nodes(txn_memtable_split_halves_frame_0_t *frame)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	const HostDeltaHold *hold = &frame->split->hold;
 	size_t		start = 0;
@@ -769,6 +777,7 @@ txn_memtable_split_dead_nodes(txn_memtable_split_halves_frame_0_t *frame)
 static bool
 txn_memtable_split_halves_built(txn_memtable_split_halves_frame_0_t *frame, int k, const TxnMemtableIndexCopied *nodes,
 								size_t nodes_len)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableSplitHalf *half = &frame->split->halves[k];
 	size_t		used = frame->used[k];
@@ -849,20 +858,20 @@ txn_memtable_split_halves_built(txn_memtable_split_halves_frame_0_t *frame, int 
  * the pages taken, answering a short step when they don't hold it.
  */
 static bool
-txn_memtable_split_halves_read(txn_memtable_split_halves_frame_0_t *frame, size_t *own, bool *planned)
+txn_memtable_split_halves_read(txn_memtable_split_halves_frame_0_t *frame, bool *planned)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_split_split_frame_0_t *split = frame->split;
-	HostSharedRecord record = host_shared_Guard_record(&frame->guard);
+	HostDeltaRecord record = host_delta_Guard_record(&frame->guard);
 	HostSharedOp claim = {.tag = HOST_SHARED_OP_EXCHANGE, .u.exchange = {0, 1}};
 	HostDeltaListListView view;
-	TxnMemtableIndexNode first;
 	size_t		low;
 
 	*planned = false;
 	split->back = false;
 	if (!split->ours)
 	{
-		if (host_shared_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_KEPT, claim) == 0)
+		if (host_delta_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_KEPT, claim) == 0)
 			split->ours = true;
 		else
 			split->back = true;
@@ -884,8 +893,6 @@ txn_memtable_split_halves_read(txn_memtable_split_halves_frame_0_t *frame, size_
 			return false;
 		std_vec_push_Checked(&frame->old, &name, sizeof(name), _Alignof(uint64));
 	}
-	*own = txn_memtable_index_first(&TXN_MEMTABLE_RANGE_RANGE_KEYED_OPS, &frame->guard, &first) ?
-		(size_t) txn_memtable_index_Node_page(first) : 0;
 	std_vec_new(&frame->needs[0], sizeof(std_TupleU64U64_t), _Alignof(std_TupleU64U64_t));
 	std_vec_new(&frame->needs[1], sizeof(std_TupleU64U64_t), _Alignof(std_TupleU64U64_t));
 	frame->needs_live = true;
@@ -921,53 +928,53 @@ txn_memtable_split_halves_read(txn_memtable_split_halves_frame_0_t *frame, size_
 
 /*
  * txn_memtable_split_halves_body_0 is halves' body, step 3 under the old
- * range's exclusive lock: it reads and plans the halves, seals the old
- * range's own pages, builds each half, takes the old pages' counts of lists
- * and the old index's pages' live counts, and last, with nothing that can
- * fail, counts each old page in both halves' lists, takes the old index's
- * nodes out of their pages' live counts, links each half into the range's
- * replacement words, and closes the range.
+ * range's exclusive lock: it reads and plans the halves, seals every page
+ * the old range's list names, so the halves inherit no page that takes a
+ * write, as Doltgrust's (bugs row 473), builds each half, takes the old
+ * pages' counts of lists and the old index's pages' live counts, and last,
+ * with nothing that can fail, counts each old page in both halves' lists,
+ * takes the old index's nodes out of their pages' live counts, links each
+ * half into the range's replacement words, and closes the range.
  */
 static void
 txn_memtable_split_halves_body_0(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_split_halves_frame_0_t *frame = frame_;
 	txn_memtable_split_split_frame_0_t *split = frame->split;
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	TxnMemtableIndexOpen open;
 	HostSharedOp load = {.tag = HOST_SHARED_OP_LOAD};
 	HostSharedPast lower;
 	HostSharedPast upper;
 	HostDeltaNames words[2];
-	size_t		own;
 	size_t		low;
 	bool		planned;
 
 	split->step = TXN_MEMTABLE_SPLIT_STEP_DONE;
 	if (!host_delta_Hold_record(&split->hold, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS, split->at.range, &record,
 								frame->error) ||
-		!host_shared_Record_lock(record, HOST_IO_IO_TAKES_SHORT(split->io), TXN_MEMTABLE_RANGE_RANGE_LOCK,
-								 &frame->guard, frame->error))
+		!host_delta_Record_lock(record, HOST_IO_IO_TAKES_SHORT(split->io), TXN_MEMTABLE_RANGE_RANGE_LOCK,
+								&frame->guard, frame->error))
 	{
 		txn_memtable_split_halves_pad_0(frame);
 		return;
 	}
 	frame->guard_live = true;
 	if (!txn_memtable_index_open(&TXN_MEMTABLE_RANGE_RANGE_KEYED_OPS.closes, &frame->guard, &open) ||
-		host_shared_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_KEYS, load) <= TXN_MEMTABLE_SPLIT_SPLIT)
+		host_delta_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_KEYS, load) <= TXN_MEMTABLE_SPLIT_SPLIT)
 	{
 		frame->ok = true;
 		txn_memtable_split_halves_pad_0(frame);
 		return;
 	}
-	if (!txn_memtable_split_halves_read(frame, &own, &planned) || !planned)
+	if (!txn_memtable_split_halves_read(frame, &planned) || !planned)
 	{
 		frame->ok = split->step == TXN_MEMTABLE_SPLIT_STEP_SHORT;
 		txn_memtable_split_halves_pad_0(frame);
 		return;
 	}
-	std_range_from_check(own, frame->old.len, RUST_FILE, 331, 18);
-	for (size_t k = own; k < frame->old.len; k++)
+	for (size_t k = 0; k < frame->old.len; k++)
 	{
 		uint64		name = STD_VEC_AT(&frame->old, uint64, k);
 		HostDeltaPageRef page;
@@ -1021,8 +1028,8 @@ txn_memtable_split_halves_body_0(void *frame_)
 
 		host_delta_Word_fetch_add(&dead->f0, std_wrapping_sub_u64(0, dead->f1));
 	}
-	lower = host_shared_Record_names_past(record, TXN_MEMTABLE_RANGE_RANGE_LOWER);
-	upper = host_shared_Record_names_past(record, TXN_MEMTABLE_RANGE_RANGE_UPPER);
+	lower = host_delta_Record_names_past(record, TXN_MEMTABLE_RANGE_RANGE_LOWER);
+	upper = host_delta_Record_names_past(record, TXN_MEMTABLE_RANGE_RANGE_UPPER);
 	words[0].ops = &HOST_DELTA_PAST_NAMES_OPS;
 	words[0].self = &lower;
 	words[1].ops = &HOST_DELTA_PAST_NAMES_OPS;
@@ -1042,6 +1049,7 @@ txn_memtable_split_halves_body_0(void *frame_)
 /* txn_memtable_split_halves runs step 3 on split's halves, which it takes, setting split's step. */
 static bool
 txn_memtable_split_halves(txn_memtable_split_split_frame_0_t *split, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_split_halves_frame_0_t frame = {.split = split, .error = error};
 
@@ -1186,6 +1194,7 @@ txn_memtable_split_split_taken(txn_memtable_split_split_frame_0_t *frame, bool *
 /* txn_memtable_split_split_stepped acts on what step 3 found, answering whether the split is done. */
 static bool
 txn_memtable_split_split_stepped(txn_memtable_split_split_frame_0_t *frame, bool *done)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	*done = true;
 	switch (frame->step)
@@ -1242,6 +1251,8 @@ txn_memtable_split_split_body_0(void *frame_)
 		if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 			break;
 		frame->hold_live = true;
+		host_delta_Hold_keep(&frame->hold);
+		host_delta_Hold_held(&frame->hold);
 		if (!txn_memtable_table_names(frame->tree, frame->owner, frame->at.memtable))
 		{
 			frame->ok = true;

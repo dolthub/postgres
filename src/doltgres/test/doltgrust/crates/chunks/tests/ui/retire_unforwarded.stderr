@@ -1,0 +1,15 @@
+error[E0061]: this method takes 4 arguments but 3 arguments were supplied
+  --> tests/ui/retire_unforwarded.rs:21:19
+   |
+21 |     let _ = packs.retire(io, &[1], |_, _| Ok(std::collections::HashSet::new()));
+   |                   ^^^^^^           ------------------------------------------- argument #3 of type `chunks::Forwarded<'_>` is missing
+   |
+note: method defined here
+  --> src/packs.rs
+   |
+   |     pub fn retire(
+   |            ^^^^^^
+help: provide the argument
+   |
+21 |     let _ = packs.retire(io, &[1], /* Forwarded<'_> */, |_, _| Ok(std::collections::HashSet::new()));
+   |                                    ++++++++++++++++++++

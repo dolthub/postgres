@@ -1,0 +1,20 @@
+[package]
+name = "repo"
+description = "Repositories: commits, root values, refs, working sets, manifests, and the reflog"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+parking_lot = "0.12"
+chunks = { path = "../chunks" }
+trees = { path = "../trees" }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[dev-dependencies]
+chunks = { path = "../chunks", features = ["testing"] }
+tempfile = "3"
+
+[lints]
+workspace = true

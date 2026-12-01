@@ -17,10 +17,10 @@
 # 1.0 and 1.00, and citext's 'A' and 'a', each in both directions, so the
 # removal of the old entry and the addition of the new one fall in either byte
 # order. An UPDATE gives the row a new tuple id; a row inserted after the old
-# one's deletion, a fold, and a VACUUM takes the old one's tuple id, so the
-# index's delta holds the removal and the addition at one tuple id under keys
-# the comparator calls one. After the fold an index scan finds the row once,
-# with its new value.
+# one's deletion, a fold, and VACUUMs whose index fold fails takes the old
+# one's tuple id, so the index's delta holds the removal and the addition at
+# one tuple id under keys the comparator calls one (bugs row 598). After the
+# fold an index scan finds the row once, with its new value.
 
 use strict;
 use warnings FATAL => 'all';
@@ -32,7 +32,9 @@ my $node = PostgreSQL::Test::Cluster->new('comparator');
 $node->init;
 $node->append_conf('postgresql.conf', "fold_threshold = 1GB\nfold_timeout = 3600s\nautovacuum = off");
 $node->start;
-$node->safe_psql('postgres', 'CREATE EXTENSION doltgres_test; CREATE EXTENSION citext');
+$node->safe_psql('postgres',
+	'CREATE EXTENSION doltgres_test; CREATE EXTENSION citext; CREATE EXTENSION injection_points'
+);
 
 # found checks that an index scan for a value finds only the row given, after a fold of the table and its index.
 sub found
@@ -71,10 +73,33 @@ UPDATE $name SET v = '$new' WHERE k = 1;
 	found($name, $old, "1:$new", "$name: an index scan after an UPDATE and a fold finds the row once as '$new'");
 }
 
+# vacuumed vacuums a table whose fold waits at doltgres-fold-relation until
+# the point is switched to fail, so its index's fold fails with a WARNING and
+# leaves the index's delta as it was.
+sub vacuumed
+{
+	my ($name) = @_;
+
+	$node->safe_psql('postgres',
+		"SELECT injection_points_attach('doltgres-fold-relation', 'wait')");
+	my $vacuuming = $node->background_psql('postgres', on_error_stop => 0);
+	$vacuuming->query_until(qr/started/,
+		"\\echo started\nVACUUM $name;\n\\echo vacuumed\n");
+	$node->wait_for_event('client backend', 'doltgres-fold-relation');
+	$node->safe_psql('postgres',
+		"SELECT injection_points_detach('doltgres-fold-relation'); SELECT injection_points_attach('doltgres-fold-relation', 'error'); SELECT injection_points_wakeup('doltgres-fold-relation')"
+	);
+	$vacuuming->query_until(qr/vacuumed/, '');
+	$vacuuming->quit;
+	$node->safe_psql('postgres',
+		"SELECT injection_points_detach('doltgres-fold-relation')");
+}
+
 # reused makes a table of one row whose indexed value is old, folds it and its
-# index, deletes the row, folds and vacuums the table until its tuple id is
-# free, inserts a row whose value is new into that tuple id, and checks the
-# index's delta and then the index after their fold.
+# index, deletes the row, folds and vacuums the table with its index's fold
+# failing until its tuple id is free, inserts a row whose value is new into
+# that tuple id, and checks the index's delta and then the index after their
+# fold.
 sub reused
 {
 	my ($name, $type, $old, $new, $delta) = @_;
@@ -89,9 +114,9 @@ SELECT doltgres_test_index_fold('${name}_v');
 DELETE FROM $name WHERE k = 1;
 SELECT doltgres_test_fold('$name');
 });
-	$node->safe_psql('postgres', "VACUUM $name");
+	vacuumed($name);
 	$node->safe_psql('postgres', "SELECT doltgres_test_fold('$name')");
-	$node->safe_psql('postgres', "VACUUM $name");
+	vacuumed($name);
 	$node->safe_psql('postgres', "INSERT INTO $name VALUES (2, '$new')");
 	is($node->safe_psql('postgres', "SELECT ctid FROM $name WHERE k = 2"),
 		'(0,1)', "$name: the new row takes the deleted row's tuple id");

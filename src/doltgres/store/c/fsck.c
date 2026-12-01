@@ -33,6 +33,7 @@
 #include "doltgres/chunks/header.h"
 #include "doltgres/chunks/packs.h"
 #include "doltgres/chunks/packs/check.h"
+#include "doltgres/chunks/packs/dropped.h"
 #include "doltgres/chunks/packs/open.h"
 #include "doltgres/host/lib.h"
 #include "doltgres/repo/lib.h"
@@ -580,14 +581,15 @@ store_fsck_said(StdVec *lines, const StdString *name, const char *before, const 
 
 /* store_fsck_decoded decodes a manifest generation, appending a finding of one that doesn't decode. */
 static void
-store_fsck_decoded(store_fsck_check_frame_0_t *frame, const char *generation, const StdVec *bytes,
-				   store_fsck_read_t *result)
+store_fsck_decoded(store_fsck_check_frame_0_t *frame, const char *generation, const StdPathBuf *path,
+				   const StdVec *bytes, store_fsck_read_t *result)
 {
 	RepoManifest manifest;
 	ChunksErrorError failed;
+	ChunksErrorWhere where = chunks_error_Where_file(path->bytes.ptr, path->bytes.len, bytes->ptr, 0);
 
 	result->decoded = false;
-	if (!repo_Manifest_decode(bytes->ptr, bytes->len, trees_published_RepoId_unique(), &manifest, &failed))
+	if (!repo_Manifest_decode(&where, bytes->ptr, bytes->len, trees_published_RepoId_unique(), &manifest, &failed))
 	{
 		StdString	finding = store_fsck_finding(&failed);
 		StdStr		which = {generation, strlen(generation)};
@@ -678,7 +680,7 @@ store_fsck_manifests(store_fsck_check_frame_0_t *frame, bool *ended)
 	*ended = false;
 }
 
-/* store_fsck_check_body_0 is check_repository's body: the packs' check, the manifest's generations, both generations' trees, and the WAL kept. */
+/* store_fsck_check_body_0 is check_repository's body: the packs' check, the manifest's generations, both generations' trees, the WAL kept, and the behind record (bugs row 549). */
 static void
 store_fsck_check_body_0(void *frame_)
 {
@@ -719,14 +721,17 @@ store_fsck_check_body_0(void *frame_)
 	if (frame->has_newest)
 	{
 		frame->has_newest_read = true;
-		store_fsck_decoded(frame, "newest", &frame->newest, &frame->newest_read);
+		store_fsck_decoded(frame, "newest", &frame->path, &frame->newest, &frame->newest_read);
 	}
 	differ = frame->has_newest && (!frame->has_previous || frame->previous.len != frame->newest.len ||
 								   memcmp(frame->previous.ptr, frame->newest.ptr, frame->newest.len) != 0);
 	if ((differ || !frame->has_newest) && frame->has_previous)
 	{
+		StdPathBuf	previous = chunks_file_previous(frame->path.bytes.ptr, frame->path.bytes.len);
+
 		frame->has_previous_read = true;
-		store_fsck_decoded(frame, "previous", &frame->previous, &frame->previous_read);
+		store_fsck_decoded(frame, "previous", &previous, &frame->previous, &frame->previous_read);
+		std_vec_free_Checked(&previous.bytes, 1, 1);
 	}
 	std_vec_new(&frame->walked, sizeof(ChunksAddressAddress), _Alignof(ChunksAddressAddress));
 	frame->walked_live = true;
@@ -769,6 +774,20 @@ store_fsck_check_body_0(void *frame_)
 	}
 	if (!frame->has_newest && frame->has_previous_read && frame->previous_read.decoded)
 		store_fsck_kept(fsck, frame->repository, frame->previous_read.redo, true, true);
+	{
+		ChunksErrorError failed;
+		bool		has_behind;
+		HostLsn		behind;
+
+		if (!chunks_packs_dropped_behind(read, frame->repository, frame->own, &has_behind, &behind, &failed))
+		{
+			StdString	finding = store_fsck_finding(&failed);
+
+			store_fsck_said(&fsck->found, &frame->name, "its behind record can't be read: ", NULL, "", &finding);
+		}
+		else if (has_behind)
+			store_fsck_kept(fsck, frame->repository, behind, false, true);
+	}
 done:
 	store_fsck_check_pad_0(frame);
 }
@@ -1183,7 +1202,8 @@ store_fsck_tests_newest(HostIoIo *io, const StdPathBuf *path, uint32 line, uint3
 													 &failed), &failed, line, col);
 	if (!has)
 		std_option_unwrap_failed(RUST_FILE, line, some_col);
-	store_fsck_tests_chunks_ok(repo_Manifest_decode(bytes->ptr, bytes->len, trees_published_RepoId_unique(), &manifest,
+	store_fsck_tests_chunks_ok(repo_Manifest_decode(CHUNKS_ERROR_IN_MEMORY("a test's manifest", bytes->ptr), bytes->ptr,
+													bytes->len, trees_published_RepoId_unique(), &manifest,
 													&failed), &failed, decode_line, decode_col);
 	return manifest;
 }
@@ -1736,6 +1756,48 @@ test_store_fsck_tests_a_newest_identity_root_that_cant_be_read_is_found_with_its
 	store_fsck_tests_any_found(&fsck.found, "database 935: chunk ", strlen("database 935: chunk "), true, 514);
 	store_fsck_tests_kept_assert(&fsck.kept, 935, 20, false, true, 515);
 	store_fsck_Fsck_drop(&fsck);
+	simc_TestIo_drop(&test_io);
+}
+
+/*
+ * test_store_fsck_tests_a_behind_records_range_is_kept_and_one_not_whole_is_found:
+ * a repository's behind record makes the WAL from its position a range whose
+ * gap is found, and a record that isn't whole is found (bugs row 549).
+ */
+void
+test_store_fsck_tests_a_behind_records_range_is_kept_and_one_not_whole_is_found(void)
+{
+	SimcTestIo	test_io = simc_io();
+	HostIoIo   *io = &test_io.io;
+	ChunksErrorError failed;
+	StdPathBuf	dir;
+	StdPathBuf	path;
+	StdIoError	io_error;
+	StdVec		bytes;
+	StoreFsckFsck fsck;
+	static const char found[] = "database 958: its behind record can't be read: ";
+
+	store_fsck_tests_evened(io, 958);
+	store_fsck_tests_chunks_ok(chunks_packs_dropped_behind_mark(HOST_IO_IO_IO_DOORS(io), 958, HOST_PG_DEFAULT, 30,
+																&failed), &failed, __LINE__, 5);
+	fsck = store_fsck_tests_checked(io);
+	store_fsck_tests_lines_assert(&fsck.found, NULL, 0, __LINE__);
+	store_fsck_tests_kept_assert(&fsck.kept, 958, 30, false, true, __LINE__);
+	store_fsck_Fsck_drop(&fsck);
+	dir = host_tablespace_dir(958, HOST_PG_DEFAULT);
+	std_path_join(dir.bytes.ptr, dir.bytes.len, CHUNKS_PACKS_DROPPED_BEHIND, strlen(CHUNKS_PACKS_DROPPED_BEHIND),
+				  &path);
+	store_fsck_tests_io_ok(std_fs_read(path.bytes.ptr, path.bytes.len, &bytes, &io_error), &io_error, __LINE__, 5);
+	std_index_check(0, bytes.len, RUST_FILE, __LINE__, 5);
+	STD_VEC_AT(&bytes, uint8, 0) ^= 0xff;
+	store_fsck_tests_io_ok(std_fs_write(path.bytes.ptr, path.bytes.len, bytes.ptr, bytes.len, &io_error), &io_error,
+						   __LINE__, 5);
+	std_vec_free_Checked(&bytes, 1, 1);
+	fsck = store_fsck_tests_checked(io);
+	store_fsck_tests_one_found(&fsck.found, found, strlen(found), __LINE__);
+	store_fsck_Fsck_drop(&fsck);
+	std_vec_free_Checked(&path.bytes, 1, 1);
+	std_vec_free_Checked(&dir.bytes, 1, 1);
 	simc_TestIo_drop(&test_io);
 }
 

@@ -900,7 +900,7 @@ doltgres_settle_pinned(HostIoIo *io, uint32 table, StdVec *result)
 	return found.some;
 }
 
-#ifdef DOLTGRES_TEST_DOLTGRES
+#if defined(DOLTGRES_TEST_DOLTGRES) && (defined(USE_INJECTION_POINTS) || defined(DOLTGRES_PG_OUTSIDE_POSTGRES))
 #include "doltgres/pg/lib.h"
 #include "doltgres/simc/simc.h"
 #include "doltgres/std/test.h"

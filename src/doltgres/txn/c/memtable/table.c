@@ -81,6 +81,7 @@ txn_memtable_table_Rows_bare(HostSharedRecord state)
 const TxnMemtableTableOwnerOps TXN_MEMTABLE_TABLE_STATE_OWNER_OPS = {
 	.grew = txn_state_grew,
 	.shrank = txn_state_shrank,
+	.pushed = txn_state_writerless,
 };
 
 /* TXN_MEMTABLE_TABLE_ROWS_TREE_OPS is Rows' Tree: the memtable of a storage's rows, of its State. */
@@ -101,15 +102,15 @@ const TxnMemtableTableTreeOps TXN_MEMTABLE_TABLE_ROWS_TREE_OPS = {
 bool
 txn_memtable_table_first_key(const HostDeltaHold *hold, uint64 range, HostDeltaLent *result, HostError *error)
 {
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	HostSharedOp load = {.tag = HOST_SHARED_OP_LOAD};
 	HostDeltaPageRef page;
 
 	return host_delta_Hold_record(hold, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS, range, &record, error) &&
 		host_delta_Hold_page(hold,
-							 host_delta_page_Page_named(host_shared_Record_atomic(record,
-																				  TXN_MEMTABLE_RANGE_RANGE_START,
-																				  load)),
+							 host_delta_page_Page_named(host_delta_Record_atomic(record,
+																				 TXN_MEMTABLE_RANGE_RANGE_START,
+																				 load)),
 							 &page, error) &&
 		txn_memtable_index_begun(page, result, error);
 }
@@ -121,6 +122,7 @@ txn_memtable_table_first_key(const HostDeltaHold *hold, uint64 range, HostDeltaL
 static bool
 txn_memtable_table_first_key_cmp(const HostDeltaHold *hold, uint64 range, const uint8 *key, size_t key_len,
 								 StdOrdering *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostDeltaLent first;
 	StdBytes	bytes;
@@ -184,9 +186,11 @@ typedef enum TxnMemtableTableEntryTag
 } TxnMemtableTableEntryTag;
 
 static bool txn_memtable_table_cleared(const TxnMemtableTableTreeOps *tree, HostIoIo *io, const HostDeltaHold *hold,
-									   HostSharedRecord owner, uint64 location, HostError *error);
+									   HostSharedRecord owner, uint64 location, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 static bool txn_memtable_table_emptied(const TxnMemtableTableTreeOps *tree, HostIoIo *io, const HostDeltaHold *hold,
-									   HostSharedRecord owner, uint64 location, bool *result, HostError *error);
+									   HostSharedRecord owner, uint64 location, bool *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 
 /*
  * txn_memtable_table_entry reads a memtable's entry for a key under its
@@ -195,17 +199,18 @@ static bool txn_memtable_table_emptied(const TxnMemtableTableTreeOps *tree, Host
  */
 static bool
 txn_memtable_table_entry(const TxnMemtableTableTreeOps *tree, HostIoIo *io, const HostDeltaHold *hold,
-						 uint64 location, const uint8 *key, size_t key_len, const HostSharedMine *pin,
+						 uint64 location, const uint8 *key, size_t key_len, const TxnMemtableTablePin *pin,
 						 TxnMemtableTableEntryTag *tag, uint64 *range, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
-	HostSharedRecord memtable;
+	HostDeltaRecord memtable;
 	HostSharedGuard guard;
 	HostDeltaListListView view;
 	bool		ok = true;
 
 	if (!host_delta_Hold_record(hold, &TXN_MEMTABLE_RANGE_MEMTABLE_AGED_OPS, location, &memtable, error) ||
-		!host_shared_Record_lock_shared(memtable, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_MEMTABLE_LOCK,
-										&guard, error))
+		!host_delta_Record_lock_shared(memtable, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_MEMTABLE_LOCK,
+									   &guard, error))
 		return false;
 	view = host_delta_list_Guard_list(&guard, &TXN_MEMTABLE_RANGE_MEMTABLE_AGED_OPS.shape, TXN_MEMTABLE_RANGE_RANGES);
 	if (txn_memtable_index_closed(&TXN_MEMTABLE_RANGE_MEMTABLE_CLOSES_OPS, &guard))
@@ -220,7 +225,7 @@ txn_memtable_table_entry(const TxnMemtableTableTreeOps *tree, HostIoIo *io, cons
 		if (ok)
 		{
 			if (pin != NULL)
-				txn_memtable_pins_pin(pin, tree->pin, location);
+				txn_memtable_pins_pin(pin->mine, pin->word, location);
 			*tag = TXN_MEMTABLE_TABLE_ENTRY_RANGE;
 			*range = found.f1;
 		}
@@ -240,7 +245,7 @@ txn_memtable_table_entry(const TxnMemtableTableTreeOps *tree, HostIoIo *io, cons
  */
 bool
 txn_memtable_table_found(const TxnMemtableTableTreeOps *tree, HostIoIo *io, const HostDeltaHold *hold,
-						 HostSharedRecord owner, const uint8 *key, size_t key_len, const HostSharedMine *pin,
+						 HostSharedRecord owner, const uint8 *key, size_t key_len, const TxnMemtableTablePin *pin,
 						 bool *some, TxnMemtableTableAt *result, HostError *error)
 {
 	*some = false;
@@ -294,19 +299,20 @@ txn_memtable_table_handed(const TxnMemtableTableTreeOps *tree, HostIoIo *io, con
 						  const HostSharedMine *mine, HostSharedRecord owner, const uint8 *key, size_t key_len,
 						  bool *some, TxnMemtableTableAt *result, HostError *error)
 {
-	HostSharedRecord range;
+	HostDeltaRecord range;
 	HostSharedGuard guard;
 	bool		closed;
+	TxnMemtableTablePin pin = {mine, tree->pin};
 
-	if (!txn_memtable_table_found(tree, io, hold, owner, key, key_len, mine, some, result, error))
+	if (!txn_memtable_table_found(tree, io, hold, owner, key, key_len, &pin, some, result, error))
 		return false;
 	if (!*some)
 		return true;
 	*some = false;
 	if (!host_pause(HOST_SHARED_IO_PAUSES(io), "doltgres-memtable-found", error) ||
 		!host_delta_Hold_record(hold, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS, result->range, &range, error) ||
-		!host_shared_Record_lock_shared(range, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard,
-										error))
+		!host_delta_Record_lock_shared(range, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard,
+									   error))
 		return false;
 	closed = txn_memtable_index_closed(&TXN_MEMTABLE_RANGE_RANGE_KEYED_OPS.closes, &guard);
 	host_shared_Guard_drop(&guard);
@@ -364,7 +370,7 @@ txn_memtable_table_Reserve_push_found(TxnMemtableTableReserve *self, TxnMemtable
 									  TxnMemtableVersionHandle *result, HostError *error)
 {
 	TxnMemtableVersionPushed pushed;
-	HostSharedRecord record = host_shared_Guard_record(open->open.guard);
+	HostDeltaRecord record = host_delta_Guard_record(open->open.guard);
 	HostSharedOp load = {.tag = HOST_SHARED_OP_LOAD};
 	HostDeltaListListView pages;
 	bool		counted = self->counting && change->op->tag != TXN_MEMTABLE_OP_LOCK &&
@@ -385,10 +391,17 @@ txn_memtable_table_Reserve_push_found(TxnMemtableTableReserve *self, TxnMemtable
 		return false;
 	}
 	self->grown = STD_ADD(u64, self->grown, (uint64) self->buffer.len, 312, 9);
+	if ((change->writer.has_top ? change->writer.top : change->writer.xid) < TXN_STATUS_FIRST_NORMAL)
+	{
+		if (!change->has_lsn)
+			self->unlogged++;
+		else if (change->lsn > self->writerless)
+			self->writerless = change->lsn;
+	}
 	pages = host_delta_list_Guard_list(open->open.guard, open->open.closes->shape, TXN_MEMTABLE_INDEX_PAGES);
 	self->has_seen = true;
-	self->seen.keys = host_shared_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_KEYS, load);
-	self->seen.bytes = host_shared_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_BYTES, load);
+	self->seen.keys = host_delta_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_KEYS, load);
+	self->seen.bytes = host_delta_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_BYTES, load);
 	self->seen.pages = host_delta_list_ListView_len(&pages);
 	self->seen.longest = (uint64) key_len;
 	self->counted = self->counted || counted;
@@ -476,8 +489,9 @@ txn_memtable_table_Prepared_tuple(TxnMemtableTablePreparedState *self, const Hos
 static bool
 txn_memtable_table_passed(HostIoTakesShort io, const HostDeltaHold *hold, uint64 location, const uint8 *key,
 						  size_t key_len, uint64 *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
-	HostSharedRecord memtable;
+	HostDeltaRecord memtable;
 	HostSharedGuard guard;
 	HostDeltaListListView view;
 	std_TupleU64U64_t found;
@@ -485,7 +499,7 @@ txn_memtable_table_passed(HostIoTakesShort io, const HostDeltaHold *hold, uint64
 	bool		ok = false;
 
 	if (!host_delta_Hold_record(hold, &TXN_MEMTABLE_RANGE_MEMTABLE_AGED_OPS, location, &memtable, error) ||
-		!host_shared_Record_lock_shared(memtable, io, TXN_MEMTABLE_RANGE_MEMTABLE_LOCK, &guard, error))
+		!host_delta_Record_lock_shared(memtable, io, TXN_MEMTABLE_RANGE_MEMTABLE_LOCK, &guard, error))
 		return false;
 	view = host_delta_list_Guard_list(&guard, &TXN_MEMTABLE_RANGE_MEMTABLE_AGED_OPS.shape, TXN_MEMTABLE_RANGE_RANGES);
 	if (txn_memtable_index_closed(&TXN_MEMTABLE_RANGE_MEMTABLE_CLOSES_OPS, &guard) ||
@@ -495,7 +509,7 @@ txn_memtable_table_passed(HostIoTakesShort io, const HostDeltaHold *hold, uint64
 	{
 		for (entry = found.f0;;)
 		{
-			HostSharedRecord range;
+			HostDeltaRecord range;
 			HostSharedOp load = {.tag = HOST_SHARED_OP_LOAD};
 			HostSharedPast lower;
 			uint64		half;
@@ -504,8 +518,8 @@ txn_memtable_table_passed(HostIoTakesShort io, const HostDeltaHold *hold, uint64
 			if (!host_delta_list_ListView_get(&view, hold, entry, result, error) ||
 				!host_delta_Hold_record(hold, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS, *result, &range, error))
 				break;
-			lower = host_shared_Record_names_past(range, TXN_MEMTABLE_RANGE_RANGE_LOWER);
-			gone = host_shared_Record_atomic(range, TXN_MEMTABLE_RANGE_RANGE_CLOSED, load) != 0 &&
+			lower = host_delta_Record_names_past(range, TXN_MEMTABLE_RANGE_RANGE_LOWER);
+			gone = host_delta_Record_atomic(range, TXN_MEMTABLE_RANGE_RANGE_CLOSED, load) != 0 &&
 				!host_shared_Past_load(&lower, &half);
 			if (!gone)
 			{
@@ -538,10 +552,11 @@ static bool
 txn_memtable_table_opened(HostIoTakesShort io, const HostDeltaHold *hold, TxnMemtableTableAt *at, const uint8 *key,
 						  size_t key_len, const TxnMemtableTableKept *kept, size_t kept_len, size_t *shared,
 						  HostSharedGuard *guard, TxnMemtableIndexKeyedOpen *open, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	for (;;)
 	{
-		HostSharedRecord record;
+		HostDeltaRecord record;
 		HostSharedPast lower;
 		HostSharedPast upper;
 		uint64		lower_at;
@@ -553,12 +568,12 @@ txn_memtable_table_opened(HostIoTakesShort io, const HostDeltaHold *hold, TxnMem
 			if (kept[*shared].owns && kept[*shared].range == at->range)
 				return true;
 		if (!host_delta_Hold_record(hold, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS, at->range, &record, error) ||
-			!host_shared_Record_lock(record, io, TXN_MEMTABLE_RANGE_RANGE_LOCK, guard, error))
+			!host_delta_Record_lock(record, io, TXN_MEMTABLE_RANGE_RANGE_LOCK, guard, error))
 			return false;
 		if (txn_memtable_index_keyed_open(&TXN_MEMTABLE_RANGE_RANGE_KEYED_OPS, guard, open))
 			return true;
-		lower = host_shared_Record_names_past(record, TXN_MEMTABLE_RANGE_RANGE_LOWER);
-		upper = host_shared_Record_names_past(record, TXN_MEMTABLE_RANGE_RANGE_UPPER);
+		lower = host_delta_Record_names_past(record, TXN_MEMTABLE_RANGE_RANGE_LOWER);
+		upper = host_delta_Record_names_past(record, TXN_MEMTABLE_RANGE_RANGE_UPPER);
 		has_lower = host_shared_Past_load(&lower, &lower_at);
 		has_upper = host_shared_Past_load(&upper, &upper_at);
 		host_shared_Guard_drop(guard);
@@ -585,6 +600,7 @@ txn_memtable_table_reached(HostIoTakesShort io, const HostDeltaHold *hold, TxnMe
 						   size_t key_len, bool (*step) (void *captures, TxnMemtableIndexKeyedOpen *open,
 														 HostError *error),
 						   void *captures, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostSharedGuard guard;
 	TxnMemtableIndexKeyedOpen open;
@@ -680,7 +696,8 @@ typedef struct txn_memtable_table_prepared_frame_0_t
 
 static bool txn_memtable_table_prepared_firsts(txn_memtable_table_prepared_frame_0_t *frame, bool *refused,
 											   HostDeltaFull *full);
-static bool txn_memtable_table_prepared_linked(txn_memtable_table_prepared_frame_0_t *frame, bool *some);
+static bool txn_memtable_table_prepared_linked(txn_memtable_table_prepared_frame_0_t *frame, bool *some)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 static void txn_memtable_table_prepared_firsts_drop(txn_memtable_table_prepared_frame_0_t *frame);
 
 /* txn_memtable_table_prepared_unpinned clears the process's pin of each pinned aim's tree. */
@@ -716,12 +733,15 @@ StaticAssertDecl(TXN_MEMTABLE_TABLE_WHOLE +
 /*
  * txn_memtable_table_prepared_least returns the fewest aims a group takes:
  * all of a prepare of at most TXN_MEMTABLE_TABLE_WHOLE aims, which never
- * splits, and one of a larger one, whose inside takes groups.
+ * splits, and of a larger one, whose inside takes groups, its first aim, with
+ * the next when the two are paired (bugs row 557).
  */
 static size_t
 txn_memtable_table_prepared_least(const txn_memtable_table_prepared_frame_0_t *frame)
 {
-	return frame->all_len <= TXN_MEMTABLE_TABLE_WHOLE ? frame->aims_len : 1;
+	if (frame->all_len <= TXN_MEMTABLE_TABLE_WHOLE)
+		return frame->aims_len;
+	return frame->aims_len > 1 && frame->aims[0].paired ? 2 : 1;
 }
 
 /*
@@ -731,7 +751,8 @@ txn_memtable_table_prepared_least(const txn_memtable_table_prepared_frame_0_t *f
  * slots counted by class into whole blocks with the
  * group's, fit the budget's blocks no page takes now, so no allocation of a
  * prepare asks more than an empty budget holds, and a large one asks what the
- * budget has free (bugs row 338).
+ * budget has free (bugs row 338), never ending a group between paired aims
+ * (bugs row 557).
  */
 static size_t
 txn_memtable_table_prepared_fitting(const txn_memtable_table_prepared_frame_0_t *frame, size_t each,
@@ -767,7 +788,7 @@ txn_memtable_table_prepared_fitting(const txn_memtable_table_prepared_frame_0_t 
 		for (uint32 c = 0; c < HOST_DELTA_BLOCKS_CLASSES; c++)
 			blocks += (with[c] + HOST_DELTA_PAGE_BLOCK - 1) / HOST_DELTA_PAGE_BLOCK;
 		if (k >= least && (blocks > free || k >= frame->cap))
-			return k;
+			return k > least && frame->aims[k - 1].paired ? k - 1 : k;
 		memcpy(taken, with, sizeof(taken));
 	}
 	return frame->aims_len;
@@ -808,6 +829,7 @@ txn_memtable_table_prepared_pad_0(void *frame_)
 	txn_memtable_table_prepared_pages_free(frame);
 	if (frame->hold_live)
 	{
+		host_delta_Hold_held(&frame->prepared.hold);
 		frame->hold_live = false;
 		host_delta_Hold_drop(&frame->prepared.hold);
 	}
@@ -870,6 +892,8 @@ txn_memtable_table_prepared_try(txn_memtable_table_prepared_frame_0_t *frame, bo
 	if (!host_delta_hold(frame->io, &frame->prepared.hold, frame->error))
 		return false;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->prepared.hold);
+	host_delta_Hold_held(&frame->prepared.hold);
 	std_vec_new(&frame->ats, sizeof(TxnMemtableTableAt), _Alignof(TxnMemtableTableAt));
 	frame->ats_live = true;
 	if (!std_vec_try_reserve(&frame->ats, frame->aims_len, sizeof(TxnMemtableTableAt), _Alignof(TxnMemtableTableAt)))
@@ -897,7 +921,7 @@ txn_memtable_table_prepared_try(txn_memtable_table_prepared_frame_0_t *frame, bo
 		}
 		else
 		{
-			HostSharedRecord range;
+			HostDeltaRecord range;
 			HostSharedOp load = {.tag = HOST_SHARED_OP_LOAD};
 			bool		some;
 
@@ -912,7 +936,7 @@ txn_memtable_table_prepared_try(txn_memtable_table_prepared_frame_0_t *frame, bo
 			if (!host_delta_Hold_record(&frame->prepared.hold, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS, at.range, &range,
 										frame->error))
 				return false;
-			newest = host_shared_Record_atomic(range, TXN_MEMTABLE_RANGE_RANGE_NEWEST, load);
+			newest = host_delta_Record_atomic(range, TXN_MEMTABLE_RANGE_RANGE_NEWEST, load);
 		}
 		std_vec_push_Checked(&frame->ats, &at, sizeof(at), _Alignof(TxnMemtableTableAt));
 		STD_VEC_AT(&frame->sizes, HostDeltaPageSize, std_wrapping_mul_usize(k, each)) =
@@ -1055,6 +1079,7 @@ txn_memtable_table_prepared_group(txn_memtable_table_prepared_frame_0_t *frame, 
 			}
 			if (frame->hold_live)
 			{
+				host_delta_Hold_held(&frame->prepared.hold);
 				frame->hold_live = false;
 				host_delta_Hold_drop(&frame->prepared.hold);
 			}
@@ -1077,6 +1102,7 @@ txn_memtable_table_prepared_group(txn_memtable_table_prepared_frame_0_t *frame, 
 			}
 		}
 	}
+	host_delta_Hold_held(&frame->prepared.hold);
 	frame->prepared.aims = frame->aims;
 	frame->prepared.aims_len = frame->aims_len;
 	frame->prepared.first = start;
@@ -1398,6 +1424,11 @@ txn_memtable_table_within(HostIoTakesShort io, TxnMemtableTablePreparedState *pr
 	target->reserve.grown = 0;
 	if (grown > 0)
 		prepared->aims[index].tree->of->grew(prepared->aims[index].owner, grown);
+	if ((target->reserve.writerless != 0 || target->reserve.unlogged != 0) && prepared->aims[index].tree->of->pushed != NULL)
+		prepared->aims[index].tree->of->pushed(prepared->aims[index].owner, target->reserve.writerless,
+											   target->reserve.unlogged);
+	target->reserve.writerless = 0;
+	target->reserve.unlogged = 0;
 	return ok;
 }
 
@@ -1427,6 +1458,12 @@ typedef struct txn_memtable_table_readied_frame_0_t
 	HostSharedRecord state;
 	const txn_TupleRefSliceU8Usize_t *rows;
 	size_t		rows_len;
+
+	/*
+	 * after, when set, places each row right after the take it names, paired
+	 * with it, in place of every row before the takes (bugs row 557).
+	 */
+	const size_t *after;
 	const TxnMemtableMapTake *takes;
 	size_t		takes_len;
 	bool		tuple;
@@ -1472,7 +1509,35 @@ txn_memtable_table_readied_pad_0(void *frame_)
 	}
 }
 
-/* txn_memtable_table_readied_aims gathers the map takes' keys and the aims of the rows and the takes. */
+/* txn_memtable_table_readied_row returns the aim of one of readied's rows. */
+static TxnMemtableTableAim
+txn_memtable_table_readied_row(const txn_memtable_table_readied_frame_0_t *frame, size_t k)
+{
+	TxnMemtableTableAim aim = {.owner = frame->state, .tree = &TXN_MEMTABLE_TABLE_ROWS_TREE_OPS,
+	.key = frame->rows[k].f0, .need = frame->rows[k].f1};
+
+	return aim;
+}
+
+/* txn_memtable_table_readied_take returns the aim of one of readied's map takes. */
+static TxnMemtableTableAim
+txn_memtable_table_readied_take(const txn_memtable_table_readied_frame_0_t *frame, size_t k)
+{
+	const TxnMemtableMapTake *take = &frame->takes[k];
+	TxnMemtableTableAim aim = {.owner = take->state,
+		.tree = take->map == TXN_MEMTABLE_MAP_MAP_FREE ? &TXN_MEMTABLE_MAP_FREE_TREE_OPS :
+		&TXN_MEMTABLE_MAP_VALUES_TREE_OPS,
+		.key = {STD_PTR_AT(frame->keys.ptr, k, TXN_MEMTABLE_MAP_KEY), TXN_MEMTABLE_MAP_KEY},
+	.need = txn_memtable_version_largest(take->most), .most = take->most};
+
+	return aim;
+}
+
+/*
+ * txn_memtable_table_readied_aims gathers the map takes' keys and the aims of
+ * the rows and the takes: every row first, or with after each row right after
+ * its take, paired with it.
+ */
 static bool
 txn_memtable_table_readied_aims(txn_memtable_table_readied_frame_0_t *frame, size_t row_count)
 {
@@ -1494,23 +1559,33 @@ txn_memtable_table_readied_aims(txn_memtable_table_readied_frame_0_t *frame, siz
 		std_u32_to_be_bytes(frame->takes[k].key, key);
 		std_vec_push_Checked(&frame->keys, key, TXN_MEMTABLE_MAP_KEY, 1);
 	}
-	for (size_t k = 0; k < row_count; k++)
+	if (frame->after == NULL)
 	{
-		TxnMemtableTableAim aim = {.owner = frame->state, .tree = &TXN_MEMTABLE_TABLE_ROWS_TREE_OPS,
-		.key = frame->rows[k].f0, .need = frame->rows[k].f1};
+		for (size_t k = 0; k < row_count; k++)
+		{
+			TxnMemtableTableAim aim = txn_memtable_table_readied_row(frame, k);
 
-		std_vec_push_Checked(&frame->aims, &aim, sizeof(aim), _Alignof(TxnMemtableTableAim));
+			std_vec_push_Checked(&frame->aims, &aim, sizeof(aim), _Alignof(TxnMemtableTableAim));
+		}
+		for (size_t k = 0; k < frame->takes_len; k++)
+		{
+			TxnMemtableTableAim aim = txn_memtable_table_readied_take(frame, k);
+
+			std_vec_push_Checked(&frame->aims, &aim, sizeof(aim), _Alignof(TxnMemtableTableAim));
+		}
+		return true;
 	}
-	for (size_t k = 0; k < frame->takes_len; k++)
+	for (size_t k = 0, r = 0; k < frame->takes_len; k++)
 	{
-		const TxnMemtableMapTake *take = &frame->takes[k];
-		TxnMemtableTableAim aim = {.owner = take->state,
-			.tree = take->map == TXN_MEMTABLE_MAP_MAP_FREE ? &TXN_MEMTABLE_MAP_FREE_TREE_OPS :
-			&TXN_MEMTABLE_MAP_VALUES_TREE_OPS,
-			.key = {STD_PTR_AT(frame->keys.ptr, k, TXN_MEMTABLE_MAP_KEY), TXN_MEMTABLE_MAP_KEY},
-		.need = txn_memtable_version_largest(take->most), .most = take->most};
+		TxnMemtableTableAim aim = txn_memtable_table_readied_take(frame, k);
 
 		std_vec_push_Checked(&frame->aims, &aim, sizeof(aim), _Alignof(TxnMemtableTableAim));
+		if (r < row_count && frame->after[r] == k)
+		{
+			aim = txn_memtable_table_readied_row(frame, r++);
+			STD_VEC_AT(&frame->aims, TxnMemtableTableAim, frame->aims.len - 1).paired = true;
+			std_vec_push_Checked(&frame->aims, &aim, sizeof(aim), _Alignof(TxnMemtableTableAim));
+		}
 	}
 	return true;
 }
@@ -1592,6 +1667,28 @@ txn_memtable_table_readied(HostIoIo *io, bool has_rows, HostSharedRecord state, 
 	return frame.ok;
 }
 
+/*
+ * txn_memtable_table_readied_paired is readied with each of a storage's row
+ * pushes right after the map take after names, paired with it so one group,
+ * its window, and its record hold both (bugs row 557); after is ascending,
+ * and the rows push with no tuple id slot.
+ */
+bool
+txn_memtable_table_readied_paired(HostIoIo *io, HostSharedRecord state, const txn_TupleRefSliceU8Usize_t *rows,
+								  const size_t *after, size_t rows_len, const TxnMemtableMapTake *takes,
+								  size_t takes_len,
+								  bool (*inside) (void *captures, HostIoIo *io,
+												  TxnMemtableTablePreparedState *prepared, HostError *error),
+								  void *inside_captures, void (*inside_drop) (void *captures), HostError *error)
+{
+	txn_memtable_table_readied_frame_0_t frame = {.io = io, .has_rows = rows_len > 0, .state = state, .rows = rows,
+		.rows_len = rows_len, .after = after, .takes = takes, .takes_len = takes_len, .inside = inside,
+	.inside_captures = inside_captures, .inside_drop = inside_drop, .error = error, .inside_live = true};
+
+	std_landing(&frame, txn_memtable_table_readied_body_0, txn_memtable_table_readied_pad_0);
+	return frame.ok;
+}
+
 /* txn_memtable_table_pushed_t is pushed's step's captures: the change and the handle it gives. */
 typedef struct txn_memtable_table_pushed_t
 {
@@ -1606,6 +1703,7 @@ typedef struct txn_memtable_table_pushed_t
 static bool
 txn_memtable_table_pushed_step(void *captures, TxnMemtableIndexKeyedOpen *open, const HostDeltaHold *hold,
 							   const uint8 *key, size_t key_len, TxnMemtableTableReserve *reserve, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_table_pushed_t *pushed = captures;
 
@@ -1646,6 +1744,7 @@ static bool
 txn_memtable_table_speculated_step(void *captures, TxnMemtableIndexKeyedOpen *open, const HostDeltaHold *hold,
 								   const uint8 *key, size_t key_len, TxnMemtableTableReserve *reserve,
 								   HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_table_pushed_t *pushed = captures;
 
@@ -1672,12 +1771,16 @@ txn_memtable_table_finish_speculative(HostIoTakesShort io, TxnMemtableTablePrepa
 									 error);
 }
 
-/* txn_memtable_table_rowed refuses a row index past the prepare's rows with an error of its text. */
+/*
+ * txn_memtable_table_rowed refuses an index that names no row push of the
+ * prepare, its first targets or one paired after a take (bugs row 557), with
+ * an error of its text.
+ */
 static bool
 txn_memtable_table_rowed(const TxnMemtableTablePreparedState *prepared, size_t row, const char *text,
 						 HostError *error)
 {
-	if (row < txn_memtable_table_Prepared_rows(prepared))
+	if (row < prepared->aims_len && prepared->aims[row].tree == &TXN_MEMTABLE_TABLE_ROWS_TREE_OPS)
 		return true;
 	*error = txn_memtable_table_internal(text);
 	return false;
@@ -1687,6 +1790,7 @@ txn_memtable_table_rowed(const TxnMemtableTablePreparedState *prepared, size_t r
 static bool
 txn_memtable_table_shown_step(void *captures, TxnMemtableIndexKeyedOpen *open, const HostDeltaHold *hold,
 							  const uint8 *key, size_t key_len, TxnMemtableTableReserve *reserve, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_table_pushed_t *pushed = captures;
 
@@ -1756,6 +1860,7 @@ typedef struct txn_memtable_table_newest_t
 static bool
 txn_memtable_table_newest_step(void *captures, TxnMemtableIndexKeyedOpen *open, const HostDeltaHold *hold,
 							   const uint8 *key, size_t key_len, TxnMemtableTableReserve *reserve, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_table_newest_t *newest = captures;
 	TxnMemtableIndexNode node;
@@ -1807,7 +1912,7 @@ txn_memtable_table_lent(const TxnMemtableTableTreeOps *tree, HostIoIo *io, const
 	for (;;)
 	{
 		TxnMemtableTableAt at;
-		HostSharedRecord range;
+		HostDeltaRecord range;
 		HostSharedGuard guard;
 		bool		read;
 		HostSharedOp load = {.tag = HOST_SHARED_OP_LOAD};
@@ -1818,8 +1923,8 @@ txn_memtable_table_lent(const TxnMemtableTableTreeOps *tree, HostIoIo *io, const
 			return true;
 		*some = false;
 		if (!host_delta_Hold_record(hold, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS, at.range, &range, error) ||
-			!host_shared_Record_lock_shared(range, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard,
-											error))
+			!host_delta_Record_lock_shared(range, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard,
+										   error))
 			return false;
 		read = !txn_memtable_index_closed(&TXN_MEMTABLE_RANGE_RANGE_KEYED_OPS.closes, &guard);
 		if (read && !reading(captures, hold, at, &guard, error))
@@ -1834,7 +1939,7 @@ txn_memtable_table_lent(const TxnMemtableTableTreeOps *tree, HostIoIo *io, const
 				return false;
 			continue;
 		}
-		if (host_shared_Record_atomic(range, TXN_MEMTABLE_RANGE_RANGE_KEYS, load) == 1)
+		if (host_delta_Record_atomic(range, TXN_MEMTABLE_RANGE_RANGE_KEYS, load) == 1)
 		{
 			bool		abandoned;
 
@@ -1884,6 +1989,7 @@ typedef struct txn_memtable_table_held_t
 static bool
 txn_memtable_table_held_reading(void *captures, const HostDeltaHold *hold, TxnMemtableTableAt at,
 								const HostSharedGuard *guard, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_table_held_t *held = captures;
 	bool		some;
@@ -1966,6 +2072,7 @@ typedef struct txn_memtable_table_alone_t
 static bool
 txn_memtable_table_alone_inside(void *captures, HostIoIo *io, TxnMemtableTablePreparedState *prepared,
 								HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_table_alone_t *alone = captures;
 
@@ -2453,6 +2560,7 @@ txn_memtable_table_abandoned_pad_0(void *frame_)
 	}
 	if (frame->hold_live)
 	{
+		host_delta_Hold_held(&frame->hold);
 		frame->hold_live = false;
 		host_delta_Hold_drop(&frame->hold);
 	}
@@ -2474,8 +2582,9 @@ txn_memtable_table_names(const TxnMemtableTableTreeOps *tree, HostSharedRecord o
  */
 static bool
 txn_memtable_table_only(txn_memtable_table_abandoned_frame_0_t *frame, bool *more, bool *some, uint64 *range)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	HostSharedGuard guard;
 	HostDeltaListListView view;
 	uint64		len;
@@ -2485,8 +2594,8 @@ txn_memtable_table_only(txn_memtable_table_abandoned_frame_0_t *frame, bool *mor
 	*some = false;
 	if (!host_delta_Hold_record(&frame->hold, &TXN_MEMTABLE_RANGE_MEMTABLE_AGED_OPS, frame->location, &record,
 								frame->error) ||
-		!host_shared_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_RANGE_MEMTABLE_LOCK,
-										&guard, frame->error))
+		!host_delta_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_RANGE_MEMTABLE_LOCK,
+									   &guard, frame->error))
 		return false;
 	view = host_delta_list_Guard_list(&guard, &TXN_MEMTABLE_RANGE_MEMTABLE_AGED_OPS.shape, TXN_MEMTABLE_RANGE_RANGES);
 	len = host_delta_list_ListView_len(&view);
@@ -2512,7 +2621,7 @@ txn_memtable_table_abandoned_body_0(void *frame_)
 	bool		more;
 	bool		some;
 	uint64		range;
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	HostSharedOp load = {.tag = HOST_SHARED_OP_LOAD};
 	TxnMemtableIndexNode node;
 	TxnMemtableIndexKeyedOpen open;
@@ -2522,6 +2631,8 @@ txn_memtable_table_abandoned_body_0(void *frame_)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	*frame->result = true;
 	if (!txn_memtable_table_names(frame->tree, frame->owner, frame->location))
 	{
@@ -2549,14 +2660,14 @@ txn_memtable_table_abandoned_body_0(void *frame_)
 		return;
 	}
 	if (!host_delta_Hold_record(&frame->hold, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS, range, &record, frame->error) ||
-		!host_shared_Record_lock(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_RANGE_RANGE_LOCK,
-								 &frame->guard, frame->error))
+		!host_delta_Record_lock(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_RANGE_RANGE_LOCK,
+								&frame->guard, frame->error))
 	{
 		txn_memtable_table_abandoned_pad_0(frame);
 		return;
 	}
 	frame->guard_live = true;
-	empty = host_shared_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_KEYS, load) == 1;
+	empty = host_delta_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_KEYS, load) == 1;
 	if (empty)
 	{
 		if (txn_memtable_index_first(&TXN_MEMTABLE_RANGE_RANGE_KEYED_OPS, &frame->guard, &node))
@@ -2663,12 +2774,15 @@ txn_memtable_table_u64_eq(const void *self, const void *other)
 
 static bool txn_memtable_table_dropped_pages(TxnMemtableIndexKeyedOpen *open, const HostDeltaHold *hold,
 											 const uint64 *entries, size_t entries_len, StdVec *result,
-											 HostError *error);
+											 HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 static bool txn_memtable_table_compactable(const TxnMemtableIndexKeyedOpen *open, const HostDeltaHold *hold,
 										   uint64 first, const uint64 *entries, size_t entries_len, StdVec *result,
-										   HostError *error);
+										   HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 static bool txn_memtable_table_compacted(HostIoIo *io, const HostDeltaHold *hold, uint64 range, StdVec *found,
-										 bool *result, HostError *error);
+										 bool *result, HostError *error)
+			STD_REQUIRES_SHARED(HOST_DELTA_HOLDING);
 static void txn_memtable_table_Compactable_drop(void *self);
 
 /* txn_memtable_table_bools_drop drops one key's answers, a Vec<bool>. */
@@ -2684,309 +2798,6 @@ typedef struct txn_memtable_table_DroppedPage_t
 	uint64		f0;
 	HostDeltaWord f1;
 } txn_memtable_table_DroppedPage_t;
-
-/* txn_memtable_table_removed_frame_0_t is removed_all's state across its pad: the answers, the hold, the range's guard, and the lists of a range's take, while live. */
-typedef struct txn_memtable_table_removed_frame_0_t
-{
-	const TxnMemtableTableTreeOps *tree;
-	HostIoIo   *io;
-	HostSharedRecord owner;
-	const TxnMemtableTableRemoving *keys;
-	size_t		keys_len;
-	StdVec	   *result;
-	HostError  *error;
-	bool		ok;
-	StdVec		taken;
-	bool		taken_live;
-	HostDeltaHold hold;
-	bool		hold_live;
-	HostSharedGuard guard;
-	bool		guard_live;
-	StdVec		looked;
-	bool		looked_live;
-	StdVec		touched;
-	bool		touched_live;
-	StdVec		dropped;
-	bool		dropped_live;
-	StdVec		found;
-	bool		found_live;
-	StdVec		entries;
-	bool		entries_live;
-	StdVec		names;
-	bool		names_live;
-	StdVec		counted;
-	bool		counted_live;
-	StdVec	   *given;
-} txn_memtable_table_removed_frame_0_t;
-
-/* txn_memtable_table_removed_take_pad drops the lists of one range's take, while live. */
-static void
-txn_memtable_table_removed_take_pad(txn_memtable_table_removed_frame_0_t *frame)
-{
-	if (frame->counted_live)
-	{
-		frame->counted_live = false;
-		std_vec_free_Checked(&frame->counted, sizeof(uint64), _Alignof(uint64));
-	}
-	if (frame->names_live)
-	{
-		frame->names_live = false;
-		std_vec_free_Checked(&frame->names, sizeof(uint64), _Alignof(uint64));
-	}
-	if (frame->entries_live)
-	{
-		frame->entries_live = false;
-		std_vec_free_Checked(&frame->entries, sizeof(uint64), _Alignof(uint64));
-	}
-	if (frame->found_live)
-	{
-		frame->found_live = false;
-		std_vec_clear(&frame->found, sizeof(TxnMemtableTableCompactable), txn_memtable_table_Compactable_drop);
-		std_vec_free_Checked(&frame->found, sizeof(TxnMemtableTableCompactable),
-							 _Alignof(TxnMemtableTableCompactable));
-	}
-	if (frame->dropped_live)
-	{
-		frame->dropped_live = false;
-		std_vec_free_Checked(&frame->dropped, sizeof(txn_memtable_table_DroppedPage_t),
-							 _Alignof(txn_memtable_table_DroppedPage_t));
-	}
-	if (frame->touched_live)
-	{
-		frame->touched_live = false;
-		std_vec_free_Checked(&frame->touched, sizeof(uint64), _Alignof(uint64));
-	}
-	if (frame->looked_live)
-	{
-		frame->looked_live = false;
-		std_vec_free_Checked(&frame->looked, sizeof(uint64), _Alignof(uint64));
-	}
-	if (frame->guard_live)
-	{
-		frame->guard_live = false;
-		host_shared_Guard_drop(&frame->guard);
-	}
-}
-
-/* txn_memtable_table_removed_pad_0 is removed_all's pad: a take's lists, the hold, and the answers, while live. */
-static void
-txn_memtable_table_removed_pad_0(void *frame_)
-{
-	txn_memtable_table_removed_frame_0_t *frame = frame_;
-
-	txn_memtable_table_removed_take_pad(frame);
-	if (frame->hold_live)
-	{
-		frame->hold_live = false;
-		host_delta_Hold_drop(&frame->hold);
-	}
-	if (frame->taken_live)
-	{
-		frame->taken_live = false;
-		std_vec_clear(&frame->taken, sizeof(StdVec), txn_memtable_table_bools_drop);
-		std_vec_free_Checked(&frame->taken, sizeof(StdVec), _Alignof(StdVec));
-	}
-}
-
-/*
- * txn_memtable_table_removed_keys takes out, under an open range's lock,
- * every key of the run from next that the range holds, as removed_all's
- * inner loop does, answering false on an error and moving next past the
- * run.
- */
-static bool
-txn_memtable_table_removed_keys(txn_memtable_table_removed_frame_0_t *frame, TxnMemtableIndexKeyedOpen *open,
-								TxnMemtableIndexNode first, size_t *next)
-{
-	size_t		start = *next;
-
-	while (*next < frame->keys_len)
-	{
-		const TxnMemtableTableRemoving *key = &frame->keys[*next];
-		StdVec	   *taken = &STD_VEC_AT(&frame->taken, StdVec, *next);
-		bool		some;
-		TxnMemtableIndexNode node;
-		bool		emptied;
-		uint64		bytes;
-
-		if (!txn_memtable_index_find(open->keyed, open->open.guard, &frame->hold, key->key.ptr, key->key.len, &some,
-									 &node, frame->error))
-			return false;
-		if (!some && *next > start)
-			break;
-		if (some)
-		{
-			if (!txn_memtable_version_removed(open, &frame->hold, node, key->handles, key->handles_len, taken->ptr,
-											  taken->len, frame->given, &emptied, &frame->touched, &bytes,
-											  frame->error))
-				return false;
-			frame->touched_live = true;
-			if (bytes > 0)
-				frame->tree->of->shrank(frame->owner, bytes);
-			if (emptied && node.f0 != first.f0 && !txn_memtable_index_unlink(open, &frame->hold, node, frame->error))
-				return false;
-			if (!std_vec_try_reserve(&frame->looked, frame->touched.len, sizeof(uint64), _Alignof(uint64)))
-			{
-				*frame->error = host_Error_out_of_memory();
-				return false;
-			}
-			std_vec_extend_from_slice_Checked(&frame->looked, frame->touched.ptr, frame->touched.len, sizeof(uint64),
-											  _Alignof(uint64));
-			frame->touched_live = false;
-			std_vec_free_Checked(&frame->touched, sizeof(uint64), _Alignof(uint64));
-		}
-		*next = STD_ADD(usize, *next, 1, 976, 17);
-	}
-	return true;
-}
-
-/*
- * txn_memtable_table_removed_range runs one range's take of removed_all
- * under its exclusive lock, answering false on an error, setting retry when
- * the range was closed and taken out of the list, and leaving the take's
- * results in the frame and closed and floor set.
- */
-static bool
-txn_memtable_table_removed_range(txn_memtable_table_removed_frame_0_t *frame, TxnMemtableTableAt at,
-								 HostSharedRecord record, size_t *next, bool *retry, bool *closed, bool *floor)
-{
-	TxnMemtableIndexKeyedOpen open;
-	TxnMemtableIndexNode first;
-	size_t		start = *next;
-	HostDeltaListListView view;
-	uint64		count;
-	uint64		removed = 0;
-	uint64		before;
-	bool		walked;
-	bool		compacting;
-	bool		empty;
-	uint64		head;
-	HostDeltaLent first_key;
-	HostSharedOp load = {.tag = HOST_SHARED_OP_LOAD};
-	HostSharedOp exchange = {.tag = HOST_SHARED_OP_EXCHANGE};
-	HostSharedOp add = {.tag = HOST_SHARED_OP_ADD, .u.add = 1};
-
-	*retry = false;
-	if (!host_shared_Record_lock(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_RANGE_RANGE_LOCK,
-								 &frame->guard, frame->error))
-		return false;
-	frame->guard_live = true;
-	if (!txn_memtable_index_keyed_open(&TXN_MEMTABLE_RANGE_RANGE_KEYED_OPS, &frame->guard, &open))
-	{
-		frame->guard_live = false;
-		host_shared_Guard_drop(&frame->guard);
-		*retry = true;
-		return txn_memtable_table_unlisted(frame->tree, frame->io, &frame->hold, frame->owner, at, frame->error);
-	}
-	if (!txn_memtable_index_first(open.keyed, open.open.guard, &first))
-	{
-		*frame->error = txn_memtable_table_internal("an open range has no first node");
-		return false;
-	}
-	std_vec_new(&frame->looked, sizeof(uint64), _Alignof(uint64));
-	frame->looked_live = true;
-	if (!txn_memtable_table_removed_keys(frame, &open, first, next))
-		return false;
-	view = host_delta_list_Guard_list(open.open.guard, open.open.closes->shape, TXN_MEMTABLE_INDEX_PAGES);
-	count = host_delta_list_ListView_len(&view);
-	for (size_t k = start; k < *next; k++)
-	{
-		const StdVec *taken = &STD_VEC_AT(&frame->taken, StdVec, k);
-
-		for (size_t i = 0; i < taken->len; i++)
-			if (STD_VEC_AT(taken, bool, i))
-				removed = std_wrapping_add_u64(removed, 1);
-	}
-	if (removed > 0)
-		host_shared_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_MOVED, add);
-	before = host_shared_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_SWEPT, load);
-	walked = STD_ADD(u64, before, removed, 984, 26) >= count;
-	exchange.u.exchange.f0 = before;
-	exchange.u.exchange.f1 = walked ? 0 : STD_ADD(u64, before, removed, 985, 85);
-	host_shared_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_SWEPT, exchange);
-	if (walked)
-	{
-		frame->looked.len = 0;
-		if (!std_vec_try_reserve(&frame->looked, (size_t) count, sizeof(uint64), _Alignof(uint64)))
-		{
-			*frame->error = host_Error_out_of_memory();
-			return false;
-		}
-		for (uint64 entry = 0; entry < count; entry++)
-			std_vec_push_Checked(&frame->looked, &entry, sizeof(entry), _Alignof(uint64));
-	}
-	std_slice_sort_unstable_U64(frame->looked.ptr, frame->looked.len);
-	std_vec_dedup(&frame->looked, sizeof(uint64), _Alignof(uint64), txn_memtable_table_u64_eq, NULL);
-	before = host_shared_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_REMOVED, load);
-	compacting = STD_MUL(u64, STD_ADD(u64, before, removed, 992, 31), 2,
-						 992, 30) >=
-		host_shared_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_KEYS, load);
-	exchange.u.exchange.f0 = before;
-	exchange.u.exchange.f1 = compacting ? 0 : STD_ADD(u64, before, removed, 993, 91);
-	host_shared_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_REMOVED, exchange);
-	if (!txn_memtable_table_dropped_pages(&open, &frame->hold, frame->looked.ptr, frame->looked.len, &frame->dropped,
-										  frame->error))
-		return false;
-	frame->dropped_live = true;
-	empty = host_shared_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_KEYS, load) == 1;
-	if (empty)
-	{
-		if (!txn_memtable_index_head(open.keyed, open.open.guard, &frame->hold, first, &head, frame->error))
-			return false;
-		empty = head == TXN_MEMTABLE_INDEX_NONE;
-	}
-	if (!txn_memtable_table_first_key(&frame->hold, at.range, &first_key, frame->error))
-		return false;
-	*floor = host_delta_Lent_Deref_deref(&first_key).len == 0;
-	host_delta_Lent_drop(&first_key);
-	*closed = empty && !*floor;
-	std_vec_new(&frame->found, sizeof(TxnMemtableTableCompactable), _Alignof(TxnMemtableTableCompactable));
-	frame->found_live = true;
-	if (!*closed && compacting)
-	{
-		std_vec_with_capacity_Checked(&frame->entries, (size_t) count, sizeof(uint64), _Alignof(uint64));
-		frame->entries_live = true;
-		for (uint64 entry = 0; entry < count; entry++)
-			std_vec_push_Checked(&frame->entries, &entry, sizeof(entry), _Alignof(uint64));
-		if (!txn_memtable_table_compactable(&open, &frame->hold, txn_memtable_index_Node_page(first),
-											frame->entries.ptr, frame->entries.len, &frame->found, frame->error))
-			return false;
-		frame->entries_live = false;
-		std_vec_free_Checked(&frame->entries, sizeof(uint64), _Alignof(uint64));
-	}
-	if (*closed)
-	{
-		std_vec_new(&frame->names, sizeof(uint64), _Alignof(uint64));
-		frame->names_live = true;
-		for (uint64 entry = txn_memtable_index_Node_page(first), len = host_delta_list_ListView_len(&view); entry < len;
-			 entry++)
-		{
-			uint64		name;
-
-			if (!host_delta_list_ListView_get(&view, &frame->hold, entry, &name, frame->error))
-				return false;
-			std_vec_push_Checked(&frame->names, &name, sizeof(name), _Alignof(uint64));
-		}
-		for (size_t k = 0; k < frame->names.len; k++)
-		{
-			uint64		name = STD_VEC_AT(&frame->names, uint64, k);
-			HostDeltaPageRef page;
-
-			if (name == TXN_MEMTABLE_PAGES_DROPPED)
-				continue;
-			if (!host_delta_Hold_page(&frame->hold, host_delta_page_Page_named(name), &page, frame->error) ||
-				!host_delta_PageRef_seal(&page, open.open.closes->shape, open.open.closes->lock, open.open.guard,
-										 frame->error))
-				return false;
-		}
-		frame->names_live = false;
-		std_vec_free_Checked(&frame->names, sizeof(uint64), _Alignof(uint64));
-		txn_memtable_index_Open_close(open.open);
-	}
-	frame->guard_live = false;
-	host_shared_Guard_drop(&frame->guard);
-	return true;
-}
 
 /* txn_memtable_table_Retiring_next gives the next page's name as an Ok item. */
 static bool
@@ -3019,19 +2830,479 @@ const StdIteratorOps TXN_MEMTABLE_TABLE_RETIRING_ITERATOR_OPS = {
 	txn_memtable_table_Retiring_next, txn_memtable_table_Retiring_size_hint, NULL,
 };
 
+/* txn_memtable_table_Took is a range a removal's take took keys out of: the range, its run of keys, and where its looked entries end. */
+typedef struct txn_memtable_table_Took
+{
+	uint64		range;
+	size_t		start;
+	size_t		end;
+	size_t		looked;
+} txn_memtable_table_Took;
+
+/* txn_memtable_table_tidy_frame_0_t is tidied's state across its pad: its removal, and one range's guard and the lists of its tidy, while live. */
+typedef struct txn_memtable_table_tidy_frame_0_t
+{
+	TxnMemtableTableRemoval *removal;
+	bool		ok;
+	const TxnMemtableTableTreeOps *tree;
+	HostIoIo   *io;
+	HostSharedRecord owner;
+	const HostDeltaHold *hold;
+	HostError  *error;
+	HostSharedGuard guard;
+	bool		guard_live;
+	StdVec		looked;
+	bool		looked_live;
+	StdVec		dropped;
+	bool		dropped_live;
+	StdVec		found;
+	bool		found_live;
+	StdVec		entries;
+	bool		entries_live;
+	StdVec		names;
+	bool		names_live;
+	StdVec		counted;
+	bool		counted_live;
+} txn_memtable_table_tidy_frame_0_t;
+
+/* txn_memtable_table_tidy_pad drops the lists of one range's tidy and its guard, while live. */
+static void
+txn_memtable_table_tidy_pad(txn_memtable_table_tidy_frame_0_t *frame)
+{
+	if (frame->counted_live)
+	{
+		frame->counted_live = false;
+		std_vec_free_Checked(&frame->counted, sizeof(uint64), _Alignof(uint64));
+	}
+	if (frame->names_live)
+	{
+		frame->names_live = false;
+		std_vec_free_Checked(&frame->names, sizeof(uint64), _Alignof(uint64));
+	}
+	if (frame->entries_live)
+	{
+		frame->entries_live = false;
+		std_vec_free_Checked(&frame->entries, sizeof(uint64), _Alignof(uint64));
+	}
+	if (frame->found_live)
+	{
+		frame->found_live = false;
+		std_vec_clear(&frame->found, sizeof(TxnMemtableTableCompactable), txn_memtable_table_Compactable_drop);
+		std_vec_free_Checked(&frame->found, sizeof(TxnMemtableTableCompactable),
+							 _Alignof(TxnMemtableTableCompactable));
+	}
+	if (frame->dropped_live)
+	{
+		frame->dropped_live = false;
+		std_vec_free_Checked(&frame->dropped, sizeof(txn_memtable_table_DroppedPage_t),
+							 _Alignof(txn_memtable_table_DroppedPage_t));
+	}
+	if (frame->looked_live)
+	{
+		frame->looked_live = false;
+		std_vec_free_Checked(&frame->looked, sizeof(uint64), _Alignof(uint64));
+	}
+	if (frame->guard_live)
+	{
+		frame->guard_live = false;
+		host_shared_Guard_drop(&frame->guard);
+	}
+}
+
+/* txn_memtable_table_Removal_drop drops a removal: its lists, its take pin, its hold, and its answers, while live. */
+void
+txn_memtable_table_Removal_drop(TxnMemtableTableRemoval *self)
+{
+	if (self->looked_live)
+	{
+		self->looked_live = false;
+		std_vec_free_Checked(&self->looked, sizeof(uint64), _Alignof(uint64));
+	}
+	if (self->took_live)
+	{
+		self->took_live = false;
+		std_vec_free_Checked(&self->took, sizeof(txn_memtable_table_Took), _Alignof(txn_memtable_table_Took));
+	}
+	if (self->pinned)
+	{
+		self->pinned = false;
+		txn_memtable_pins_unpin(&self->mine, TXN_MEMTABLE_PINS_TAKE_PIN);
+	}
+	if (self->hold_live)
+	{
+		host_delta_Hold_held(&self->hold);
+		self->hold_live = false;
+		host_delta_Hold_drop(&self->hold);
+	}
+	if (self->taken_live)
+	{
+		self->taken_live = false;
+		std_vec_clear(&self->taken, sizeof(StdVec), txn_memtable_table_bools_drop);
+		std_vec_free_Checked(&self->taken, sizeof(StdVec), _Alignof(StdVec));
+	}
+}
+
+/* txn_memtable_table_prepared_removal_pad_0 is prepared_removal's pad: the removal it was making, which an error leaves. */
+static void
+txn_memtable_table_prepared_removal_pad_0(void *frame_)
+{
+	TxnMemtableTableRemoval *self = frame_;
+
+	if (!self->prepared)
+		txn_memtable_table_Removal_drop(self);
+}
+
+/* txn_memtable_table_prepared_removal_body_0 is prepared_removal's body. */
+static void
+txn_memtable_table_prepared_removal_body_0(void *frame_)
+{
+	TxnMemtableTableRemoval *self = frame_;
+	size_t		handles = 0;
+	TxnMemtableTablePin pin;
+	TxnMemtableTableAt at;
+
+	std_vec_new(&self->taken, sizeof(StdVec), _Alignof(StdVec));
+	self->taken_live = true;
+	if (!std_vec_try_reserve_exact(&self->taken, self->keys_len, sizeof(StdVec), _Alignof(StdVec)))
+	{
+		*self->error = host_Error_out_of_memory();
+		txn_memtable_table_prepared_removal_pad_0(self);
+		return;
+	}
+	for (size_t k = 0; k < self->keys_len; k++)
+	{
+		StdVec		each;
+		bool		no = false;
+
+		std_vec_new(&each, sizeof(bool), _Alignof(bool));
+		if (!std_vec_try_reserve_exact(&each, self->keys[k].handles_len, sizeof(bool), _Alignof(bool)))
+		{
+			*self->error = host_Error_out_of_memory();
+			txn_memtable_table_prepared_removal_pad_0(self);
+			return;
+		}
+		for (size_t i = 0; i < self->keys[k].handles_len; i++)
+			std_vec_push_Checked(&each, &no, sizeof(no), _Alignof(bool));
+		std_vec_push_Checked(&self->taken, &each, sizeof(each), _Alignof(StdVec));
+		handles = STD_ADD(usize, handles, self->keys[k].handles_len, 0, 0);
+	}
+	std_vec_new(&self->took, sizeof(txn_memtable_table_Took), _Alignof(txn_memtable_table_Took));
+	self->took_live = true;
+	std_vec_new(&self->looked, sizeof(uint64), _Alignof(uint64));
+	self->looked_live = true;
+	if (!std_vec_try_reserve_exact(&self->took, self->keys_len, sizeof(txn_memtable_table_Took),
+								   _Alignof(txn_memtable_table_Took)) ||
+		!std_vec_try_reserve_exact(&self->looked, handles, sizeof(uint64), _Alignof(uint64)) ||
+		(self->given != NULL &&
+		 !std_vec_try_reserve(self->given, handles, sizeof(uint64), _Alignof(uint64))))
+	{
+		*self->error = host_Error_out_of_memory();
+		txn_memtable_table_prepared_removal_pad_0(self);
+		return;
+	}
+	if (!host_delta_hold(self->io, &self->hold, self->error))
+	{
+		txn_memtable_table_prepared_removal_pad_0(self);
+		return;
+	}
+	self->hold_live = true;
+	host_delta_Hold_keep(&self->hold);
+	host_delta_Hold_held(&self->hold);
+	if (self->keys_len > 0)
+	{
+		if (!host_shared_mine(HOST_IO_IO_TAKES_SHORT(self->io), &TXN_MEMTABLE_PINS_PINS_PROC_SLOTS_OPS, &self->mine,
+							  self->error))
+		{
+			txn_memtable_table_prepared_removal_pad_0(self);
+			return;
+		}
+		pin = (TxnMemtableTablePin)
+		{
+			&self->mine, TXN_MEMTABLE_PINS_TAKE_PIN
+		};
+		self->pinned = true;
+		if (!txn_memtable_table_found(self->tree, self->io, &self->hold, self->owner, self->keys[0].key.ptr,
+									  self->keys[0].key.len, &pin, &self->some, &at, self->error))
+		{
+			txn_memtable_table_prepared_removal_pad_0(self);
+			return;
+		}
+		self->memtable = at.memtable;
+	}
+	self->prepared = true;
+}
+
 /*
- * txn_memtable_table_removed_after lowers the list counts of the pages a
- * range's take dropped, retiring each whose last list it was, compacts what
- * it found worth compacting, and takes a closed range out or closes an
- * abandoned memtable, once the range's lock is released.
+ * txn_memtable_table_prepared_removal prepares a take-out of versions from
+ * the chains of keys given in byte order (bugs row 484): it reserves every
+ * list the take fills, the answers, the touched page entries, and, when
+ * given is given, room for a top-level xid of each handle there, takes the
+ * removal's hold, and finds the first key's memtable, which the take pin then
+ * holds open until the removal's drop, so that the take allocates nothing and
+ * finds each key's range without a finder's tidying. A tree with no memtable
+ * takes nothing.
+ */
+bool
+txn_memtable_table_prepared_removal(const TxnMemtableTableTreeOps *tree, HostIoIo *io, HostSharedRecord owner,
+									const TxnMemtableTableRemoving *keys, size_t keys_len, StdVec *given,
+									TxnMemtableTableRemoval *result, HostError *error)
+{
+	*result = (TxnMemtableTableRemoval)
+	{
+		.tree = tree, .io = io, .owner = owner, .keys = keys, .keys_len = keys_len, .given = given, .error = error
+	};
+	std_landing(result, txn_memtable_table_prepared_removal_body_0, txn_memtable_table_prepared_removal_pad_0);
+	return result->prepared;
+}
+
+/*
+ * txn_memtable_table_Removal_keys takes out, under an open range's lock,
+ * every key of the run from next that the range holds, appending each touched
+ * page entry to the removal's looked, whose room the removal reserved, and
+ * moving next past the run.
  */
 static bool
-txn_memtable_table_removed_after(txn_memtable_table_removed_frame_0_t *frame, TxnMemtableTableAt at, bool closed,
-								 bool floor)
+txn_memtable_table_Removal_keys(TxnMemtableTableRemoval *self, TxnMemtableIndexKeyedOpen *open,
+								TxnMemtableIndexNode first, size_t *next, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
-	size_t		kept = 0;
-	bool		ok = true;
+	size_t		start = *next;
 
+	while (*next < self->keys_len)
+	{
+		const TxnMemtableTableRemoving *key = &self->keys[*next];
+		StdVec	   *taken = &STD_VEC_AT(&self->taken, StdVec, *next);
+		bool		some;
+		TxnMemtableIndexNode node;
+		bool		emptied;
+		uint64		bytes;
+
+		if (!txn_memtable_index_find(open->keyed, open->open.guard, &self->hold, key->key.ptr, key->key.len, &some,
+									 &node, error))
+			return false;
+		if (!some && *next > start)
+			break;
+		if (some)
+		{
+			if (!txn_memtable_version_removed(open, &self->hold, node, key->handles, key->handles_len, taken->ptr,
+											  taken->len, self->given, &emptied, &self->looked, &bytes, error))
+				return false;
+			if (bytes > 0)
+				self->tree->of->shrank(self->owner, bytes);
+			if (emptied && node.f0 != first.f0 && !txn_memtable_index_unlink(open, &self->hold, node, error))
+				return false;
+		}
+		*next = STD_ADD(usize, *next, 1, 976, 17);
+	}
+	return true;
+}
+
+/*
+ * txn_memtable_table_Removal_take takes the prepared removal's versions out
+ * of their chains, each range under its exclusive lock, which it reaches from
+ * the key's entry in the pinned memtable's list and through a closed range's
+ * replacement words, as a hand-off does: it allocates nothing and finishes no
+ * range's tidying, so a spill runs it inside a critical stretch, where an
+ * error, which only a broken invariant raises, stops the server (bugs row 484).
+ * A key the tree doesn't hold, and a handle its chain doesn't, are passed
+ * over.
+ */
+bool
+txn_memtable_table_Removal_take(TxnMemtableTableRemoval *self, HostError *error)
+{
+	HostSharedOp add = {.tag = HOST_SHARED_OP_ADD, .u.add = 1};
+	size_t		next = 0;
+
+	while (self->some && next < self->keys_len)
+	{
+		const TxnMemtableTableRemoving *key = &self->keys[next];
+		TxnMemtableTableAt at = {.memtable = self->memtable};
+		HostSharedGuard guard;
+		TxnMemtableIndexKeyedOpen open;
+		TxnMemtableIndexNode first;
+		txn_memtable_table_Took took = {.start = next};
+		size_t		shared;
+		bool		removed = false;
+		bool		ok;
+
+		if (!txn_memtable_table_passed(HOST_IO_IO_TAKES_SHORT(self->io), &self->hold, self->memtable, key->key.ptr,
+									   key->key.len, &at.range, error) ||
+			!txn_memtable_table_opened(HOST_IO_IO_TAKES_SHORT(self->io), &self->hold, &at, key->key.ptr,
+									   key->key.len, NULL, 0, &shared, &guard, &open, error))
+			return false;
+		if (!txn_memtable_index_first(open.keyed, open.open.guard, &first))
+		{
+			host_shared_Guard_drop(&guard);
+			*error = txn_memtable_table_internal("an open range has no first node");
+			return false;
+		}
+		ok = txn_memtable_table_Removal_keys(self, &open, first, &next, error);
+		for (size_t k = took.start; ok && k < next; k++)
+		{
+			const StdVec *taken = &STD_VEC_AT(&self->taken, StdVec, k);
+
+			for (size_t i = 0; i < taken->len; i++)
+				removed = removed || STD_VEC_AT(taken, bool, i);
+		}
+		if (ok && removed)
+			host_delta_Record_atomic(host_delta_Guard_record(&guard), TXN_MEMTABLE_RANGE_RANGE_MOVED, add);
+		host_shared_Guard_drop(&guard);
+		if (!ok)
+			return false;
+		took.range = at.range;
+		took.end = next;
+		took.looked = self->looked.len;
+		std_vec_push_Checked(&self->took, &took, sizeof(took), _Alignof(txn_memtable_table_Took));
+	}
+	return true;
+}
+
+/*
+ * txn_memtable_table_tidied_range tidies one range a take took keys out of,
+ * under its exclusive lock again, answering false on an error: it counts the
+ * take's removals in the range's sweep and compaction counts, then drops each
+ * page of the entries looked at, or of every entry when the sweep's turn
+ * came, whose live count is zero, finds the pages worth compacting, and
+ * closes the range once it holds no key; then it retires the dropped pages,
+ * compacts, and takes a closed range out of its memtable's list or abandons
+ * an emptied floor range. A range closed since the take is left to its
+ * halves' and finders' own tidying.
+ */
+static bool
+txn_memtable_table_tidied_range(TxnMemtableTableRemoval *self, txn_memtable_table_tidy_frame_0_t *frame,
+								const txn_memtable_table_Took *took, size_t looked_start)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
+{
+	HostDeltaRecord record;
+	TxnMemtableIndexKeyedOpen open;
+	TxnMemtableIndexNode first;
+	HostDeltaListListView view;
+	TxnMemtableTableAt at = {.memtable = self->memtable, .range = took->range};
+	uint64		count;
+	uint64		removed = 0;
+	uint64		before;
+	uint64		head;
+	bool		walked;
+	bool		compacting;
+	bool		empty;
+	bool		floor;
+	bool		closed;
+	HostDeltaLent first_key;
+	HostSharedOp load = {.tag = HOST_SHARED_OP_LOAD};
+	HostSharedOp exchange = {.tag = HOST_SHARED_OP_EXCHANGE};
+	size_t		kept = 0;
+
+	if (!host_delta_Hold_record(frame->hold, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS, took->range, &record, frame->error) ||
+		!host_delta_Record_lock(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_RANGE_RANGE_LOCK,
+								&frame->guard, frame->error))
+		return false;
+	frame->guard_live = true;
+	if (!txn_memtable_index_keyed_open(&TXN_MEMTABLE_RANGE_RANGE_KEYED_OPS, &frame->guard, &open))
+		return true;
+	if (!txn_memtable_index_first(open.keyed, open.open.guard, &first))
+	{
+		*frame->error = txn_memtable_table_internal("an open range has no first node");
+		return false;
+	}
+	view = host_delta_list_Guard_list(open.open.guard, open.open.closes->shape, TXN_MEMTABLE_INDEX_PAGES);
+	count = host_delta_list_ListView_len(&view);
+	for (size_t k = took->start; k < took->end; k++)
+	{
+		const StdVec *taken = &STD_VEC_AT(&self->taken, StdVec, k);
+
+		for (size_t i = 0; i < taken->len; i++)
+			if (STD_VEC_AT(taken, bool, i))
+				removed = std_wrapping_add_u64(removed, 1);
+	}
+	before = host_delta_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_SWEPT, load);
+	walked = STD_ADD(u64, before, removed, 984, 26) >= count;
+	std_vec_new(&frame->looked, sizeof(uint64), _Alignof(uint64));
+	frame->looked_live = true;
+	if (!std_vec_try_reserve(&frame->looked, walked ? (size_t) count : took->looked - looked_start, sizeof(uint64),
+							 _Alignof(uint64)))
+	{
+		*frame->error = host_Error_out_of_memory();
+		return false;
+	}
+	if (walked)
+		for (uint64 entry = 0; entry < count; entry++)
+			std_vec_push_Checked(&frame->looked, &entry, sizeof(entry), _Alignof(uint64));
+	else
+		std_vec_extend_from_slice_Checked(&frame->looked, &STD_VEC_AT(&self->looked, uint64, looked_start),
+										  took->looked - looked_start, sizeof(uint64), _Alignof(uint64));
+	exchange.u.exchange.f0 = before;
+	exchange.u.exchange.f1 = walked ? 0 : STD_ADD(u64, before, removed, 985, 85);
+	host_delta_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_SWEPT, exchange);
+	std_slice_sort_unstable_U64(frame->looked.ptr, frame->looked.len);
+	std_vec_dedup(&frame->looked, sizeof(uint64), _Alignof(uint64), txn_memtable_table_u64_eq, NULL);
+	before = host_delta_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_REMOVED, load);
+	compacting = STD_MUL(u64, STD_ADD(u64, before, removed, 992, 31), 2,
+						 992, 30) >=
+		host_delta_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_KEYS, load);
+	exchange.u.exchange.f0 = before;
+	exchange.u.exchange.f1 = compacting ? 0 : STD_ADD(u64, before, removed, 993, 91);
+	host_delta_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_REMOVED, exchange);
+	if (!txn_memtable_table_dropped_pages(&open, frame->hold, frame->looked.ptr, frame->looked.len, &frame->dropped,
+										  frame->error))
+		return false;
+	frame->dropped_live = true;
+	empty = host_delta_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_KEYS, load) == 1;
+	if (empty)
+	{
+		if (!txn_memtable_index_head(open.keyed, open.open.guard, frame->hold, first, &head, frame->error))
+			return false;
+		empty = head == TXN_MEMTABLE_INDEX_NONE;
+	}
+	if (!txn_memtable_table_first_key(frame->hold, took->range, &first_key, frame->error))
+		return false;
+	floor = host_delta_Lent_Deref_deref(&first_key).len == 0;
+	host_delta_Lent_drop(&first_key);
+	closed = empty && !floor;
+	std_vec_new(&frame->found, sizeof(TxnMemtableTableCompactable), _Alignof(TxnMemtableTableCompactable));
+	frame->found_live = true;
+	if (!closed && compacting)
+	{
+		std_vec_with_capacity_Checked(&frame->entries, (size_t) count, sizeof(uint64), _Alignof(uint64));
+		frame->entries_live = true;
+		for (uint64 entry = 0; entry < count; entry++)
+			std_vec_push_Checked(&frame->entries, &entry, sizeof(entry), _Alignof(uint64));
+		if (!txn_memtable_table_compactable(&open, frame->hold, txn_memtable_index_Node_page(first),
+											frame->entries.ptr, frame->entries.len, &frame->found, frame->error))
+			return false;
+		frame->entries_live = false;
+		std_vec_free_Checked(&frame->entries, sizeof(uint64), _Alignof(uint64));
+	}
+	if (closed)
+	{
+		std_vec_new(&frame->names, sizeof(uint64), _Alignof(uint64));
+		frame->names_live = true;
+		for (uint64 entry = txn_memtable_index_Node_page(first), len = host_delta_list_ListView_len(&view); entry < len;
+			 entry++)
+		{
+			uint64		name;
+
+			if (!host_delta_list_ListView_get(&view, frame->hold, entry, &name, frame->error))
+				return false;
+			std_vec_push_Checked(&frame->names, &name, sizeof(name), _Alignof(uint64));
+		}
+		for (size_t k = 0; k < frame->names.len; k++)
+		{
+			uint64		name = STD_VEC_AT(&frame->names, uint64, k);
+			HostDeltaPageRef page;
+
+			if (name == TXN_MEMTABLE_PAGES_DROPPED)
+				continue;
+			if (!host_delta_Hold_page(frame->hold, host_delta_page_Page_named(name), &page, frame->error) ||
+				!host_delta_PageRef_seal(&page, open.open.closes->shape, open.open.closes->lock, open.open.guard,
+										 frame->error))
+				return false;
+		}
+		frame->names_live = false;
+		std_vec_free_Checked(&frame->names, sizeof(uint64), _Alignof(uint64));
+		txn_memtable_index_Open_close(open.open);
+	}
+	frame->guard_live = false;
+	host_shared_Guard_drop(&frame->guard);
 	for (size_t k = 0; k < frame->dropped.len; k++)
 	{
 		txn_memtable_table_DroppedPage_t *page = &STD_VEC_AT(&frame->dropped, txn_memtable_table_DroppedPage_t, k);
@@ -3043,6 +3314,7 @@ txn_memtable_table_removed_after(txn_memtable_table_removed_frame_0_t *frame, Tx
 	{
 		TxnMemtableTableRetiring names;
 		StdIterator pages;
+		bool		ok;
 
 		std_vec_with_capacity_Checked(&frame->counted, kept, sizeof(uint64), _Alignof(uint64));
 		frame->counted_live = true;
@@ -3065,11 +3337,11 @@ txn_memtable_table_removed_after(txn_memtable_table_removed_frame_0_t *frame, Tx
 		bool		replaced;
 
 		frame->found_live = false;
-		if (!txn_memtable_table_compacted(frame->io, &frame->hold, at.range, &frame->found, &replaced, frame->error))
+		if (!txn_memtable_table_compacted(frame->io, frame->hold, took->range, &frame->found, &replaced, frame->error))
 			return false;
 	}
 	if (closed)
-		return txn_memtable_table_unlisted(frame->tree, frame->io, &frame->hold, frame->owner, at, frame->error);
+		return txn_memtable_table_unlisted(frame->tree, frame->io, frame->hold, frame->owner, at, frame->error);
 	if (floor)
 	{
 		bool		abandoned;
@@ -3080,122 +3352,143 @@ txn_memtable_table_removed_after(txn_memtable_table_removed_frame_0_t *frame, Tx
 	return true;
 }
 
-/* txn_memtable_table_removed_body_0 is removed_all's body. */
+/* txn_memtable_table_tidied_body_0 is tidied's body over each range the take took keys out of. */
 static void
-txn_memtable_table_removed_body_0(void *frame_)
+txn_memtable_table_tidied_body_0(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
-	txn_memtable_table_removed_frame_0_t *frame = frame_;
-	size_t		next = 0;
+	txn_memtable_table_tidy_frame_0_t *frame = frame_;
+	TxnMemtableTableRemoval *self = frame->removal;
+	size_t		looked_start = 0;
 
-	std_vec_new(&frame->taken, sizeof(StdVec), _Alignof(StdVec));
-	frame->taken_live = true;
-	if (!std_vec_try_reserve_exact(&frame->taken, frame->keys_len, sizeof(StdVec), _Alignof(StdVec)))
+	for (size_t k = 0; k < self->took.len; k++)
 	{
-		*frame->error = host_Error_out_of_memory();
-		txn_memtable_table_removed_pad_0(frame);
-		return;
-	}
-	for (size_t k = 0; k < frame->keys_len; k++)
-	{
-		StdVec		each;
-		bool		no = false;
+		const txn_memtable_table_Took *took = &STD_VEC_AT(&self->took, txn_memtable_table_Took, k);
 
-		std_vec_new(&each, sizeof(bool), _Alignof(bool));
-		if (!std_vec_try_reserve_exact(&each, frame->keys[k].handles_len, sizeof(bool), _Alignof(bool)))
+		if (!txn_memtable_table_tidied_range(self, frame, took, looked_start))
 		{
-			*frame->error = host_Error_out_of_memory();
-			txn_memtable_table_removed_pad_0(frame);
+			txn_memtable_table_tidy_pad(frame);
 			return;
 		}
-		for (size_t i = 0; i < frame->keys[k].handles_len; i++)
-			std_vec_push_Checked(&each, &no, sizeof(no), _Alignof(bool));
-		std_vec_push_Checked(&frame->taken, &each, sizeof(each), _Alignof(StdVec));
+		txn_memtable_table_tidy_pad(frame);
+		looked_start = took->looked;
 	}
-	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
-	{
-		txn_memtable_table_removed_pad_0(frame);
-		return;
-	}
-	frame->hold_live = true;
-	while (next < frame->keys_len)
-	{
-		bool		some;
-		TxnMemtableTableAt at;
-		HostSharedRecord record;
-		bool		retry;
-		bool		closed;
-		bool		floor;
-
-		if (!txn_memtable_table_found(frame->tree, frame->io, &frame->hold, frame->owner, frame->keys[next].key.ptr,
-									  frame->keys[next].key.len, NULL, &some, &at, frame->error))
-		{
-			txn_memtable_table_removed_pad_0(frame);
-			return;
-		}
-		if (!some)
-		{
-			next = STD_ADD(usize, next, 1, 945, 13);
-			continue;
-		}
-		if (!host_delta_Hold_record(&frame->hold, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS, at.range, &record,
-									frame->error) ||
-			!txn_memtable_table_removed_range(frame, at, record, &next, &retry, &closed, &floor))
-		{
-			txn_memtable_table_removed_pad_0(frame);
-			return;
-		}
-		if (retry)
-			continue;
-		if (!txn_memtable_table_removed_after(frame, at, closed, floor))
-		{
-			txn_memtable_table_removed_pad_0(frame);
-			return;
-		}
-		txn_memtable_table_removed_take_pad(frame);
-	}
-	frame->taken_live = false;
-	*frame->result = frame->taken;
 	frame->ok = true;
-	txn_memtable_table_removed_pad_0(frame);
+}
+
+/* txn_memtable_table_tidied_pad_0 is tidied's pad: one range's guard and lists, while live. */
+static void
+txn_memtable_table_tidied_pad_0(void *frame_)
+{
+	txn_memtable_table_tidy_pad(frame_);
 }
 
 /*
- * txn_memtable_table_removing is removed_all's walk, appending to given the
- * top-level xid of each version it takes out that its push counted.
+ * txn_memtable_table_Removal_tidied finishes the tidying of each range a take
+ * took keys out of, after the take's critical stretch, first giving up the
+ * take pin, which only the take needs, so the tidying may close the memtable
+ * the take emptied; what an error leaves undone is only tidying, which the
+ * range's next removal or sweep, its next finder, or the fold finishes (bugs
+ * row 484).
+ */
+bool
+txn_memtable_table_Removal_tidied(TxnMemtableTableRemoval *self, HostError *error)
+{
+	txn_memtable_table_tidy_frame_0_t frame = {.removal = self, .tree = self->tree, .io = self->io,
+	.owner = self->owner, .hold = &self->hold, .error = error};
+
+	if (self->pinned)
+	{
+		self->pinned = false;
+		txn_memtable_pins_unpin(&self->mine, TXN_MEMTABLE_PINS_TAKE_PIN);
+	}
+	std_landing(&frame, txn_memtable_table_tidied_body_0, txn_memtable_table_tidied_pad_0);
+	return frame.ok;
+}
+
+/* txn_memtable_table_removing_frame_0_t is removing's state across its pad: the removal, while live. */
+typedef struct txn_memtable_table_removing_frame_0_t
+{
+	const TxnMemtableTableTreeOps *tree;
+	HostIoIo   *io;
+	HostSharedRecord owner;
+	const TxnMemtableTableRemoving *keys;
+	size_t		keys_len;
+	StdVec	   *result;
+	StdVec	   *given;
+	HostError  *error;
+	bool		ok;
+	TxnMemtableTableRemoval removal;
+	bool		removal_live;
+} txn_memtable_table_removing_frame_0_t;
+
+/* txn_memtable_table_removing_pad_0 is removing's pad: the removal, while live. */
+static void
+txn_memtable_table_removing_pad_0(void *frame_)
+{
+	txn_memtable_table_removing_frame_0_t *frame = frame_;
+
+	if (frame->removal_live)
+	{
+		frame->removal_live = false;
+		txn_memtable_table_Removal_drop(&frame->removal);
+	}
+}
+
+/* txn_memtable_table_removing_body_0 is removing's body: the removal's three steps in a row. */
+static void
+txn_memtable_table_removing_body_0(void *frame_)
+{
+	txn_memtable_table_removing_frame_0_t *frame = frame_;
+
+	if (!txn_memtable_table_prepared_removal(frame->tree, frame->io, frame->owner, frame->keys, frame->keys_len,
+											 frame->given, &frame->removal, frame->error))
+		return;
+	host_delta_Hold_held(&frame->removal.hold);
+	frame->removal_live = true;
+	if (!txn_memtable_table_Removal_take(&frame->removal, frame->error) ||
+		!txn_memtable_table_Removal_tidied(&frame->removal, frame->error))
+	{
+		txn_memtable_table_removing_pad_0(frame);
+		return;
+	}
+	*frame->result = frame->removal.taken;
+	frame->removal.taken_live = false;
+	frame->ok = true;
+	txn_memtable_table_removing_pad_0(frame);
+}
+
+/*
+ * txn_memtable_table_removing is removed's walk, a removal's three steps in a
+ * row, appending to given the top-level xid of each version it takes out that
+ * its push counted.
  */
 static bool
 txn_memtable_table_removing(const TxnMemtableTableTreeOps *tree, HostIoIo *io, HostSharedRecord owner,
 							const TxnMemtableTableRemoving *keys, size_t keys_len, StdVec *result, StdVec *given,
 							HostError *error)
 {
-	txn_memtable_table_removed_frame_0_t frame = {.tree = tree, .io = io, .owner = owner, .keys = keys,
+	txn_memtable_table_removing_frame_0_t frame = {.tree = tree, .io = io, .owner = owner, .keys = keys,
 	.keys_len = keys_len, .result = result, .given = given, .error = error};
 
-	std_landing(&frame, txn_memtable_table_removed_body_0, txn_memtable_table_removed_pad_0);
+	std_landing(&frame, txn_memtable_table_removing_body_0, txn_memtable_table_removing_pad_0);
 	return frame.ok;
 }
 
 /*
  * txn_memtable_table_removed_all takes versions out of the chains of keys
- * given in byte order, as removed does for one key, each range taking out
- * every key of the run it holds under one take of its exclusive lock, with
- * one sweep of its dropped pages and one compaction after, as a spill takes
- * a transaction's keys out of its memtable. It answers, for each key at each
- * handle's place, whether this removal took it out. It gives back no count,
- * since a spill moves the versions to its file, whose own count names them.
+ * given in byte order, a removal's three steps in a row, as a spill that
+ * lists no file or a pending spill's listing takes them out. It answers, for
+ * each key at each handle's place, whether this removal took it out, and
+ * gives back no count, since a spill moves the versions to its file, whose
+ * own count names them.
  */
 bool
 txn_memtable_table_removed_all(const TxnMemtableTableTreeOps *tree, HostIoIo *io, HostSharedRecord owner,
 							   const TxnMemtableTableRemoving *keys, size_t keys_len, StdVec *result,
 							   HostError *error)
 {
-	StdVec		given;
-	bool		ok;
-
-	std_vec_new(&given, sizeof(uint64), _Alignof(uint64));
-	ok = txn_memtable_table_removing(tree, io, owner, keys, keys_len, result, &given, error);
-	std_vec_free_Checked(&given, sizeof(uint64), _Alignof(uint64));
-	return ok;
+	return txn_memtable_table_removing(tree, io, owner, keys, keys_len, result, NULL, error);
 }
 
 /*
@@ -3261,6 +3554,7 @@ typedef struct txn_memtable_table_pruned_t
 static bool
 txn_memtable_table_pruned_reading(void *captures, const HostDeltaHold *hold, TxnMemtableTableAt at,
 								  const HostSharedGuard *guard, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_table_pruned_t *pruned = captures;
 	bool		some;
@@ -3526,6 +3820,7 @@ txn_memtable_table_dropped_pages_pad_0(void *frame_)
 /* txn_memtable_table_dropped_pages_empty gathers the pages of the entries but the newest whose count of live records is zero. */
 static bool
 txn_memtable_table_dropped_pages_empty(txn_memtable_table_dropped_pages_frame_0_t *frame, HostDeltaListListView *view)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	uint64		newest = std_saturating_sub_u64(host_delta_list_ListView_len(view), 1);
 
@@ -3552,6 +3847,7 @@ txn_memtable_table_dropped_pages_empty(txn_memtable_table_dropped_pages_frame_0_
 /* txn_memtable_table_dropped_pages_body_0 is dropped_pages' body. */
 static void
 txn_memtable_table_dropped_pages_body_0(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_table_dropped_pages_frame_0_t *frame = frame_;
 	TxnMemtableIndexKeyedOpen *open = frame->open;
@@ -3692,7 +3988,7 @@ typedef struct txn_memtable_table_compacted_frame_0_t
 	 * record is the range, whose first page's name a copy of that page takes
 	 * over (bugs row 143).
 	 */
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	StdVec		heads;
 	bool		heads_live;
 	StdVec		old;
@@ -3789,6 +4085,7 @@ txn_memtable_table_compacted_copies(txn_memtable_table_compacted_frame_0_t *fram
 static bool
 txn_memtable_table_compacted_page(txn_memtable_table_compacted_frame_0_t *frame, TxnMemtableIndexKeyedOpen *open,
 								  const TxnMemtableTableCompactable *found, HostDeltaOwned *copy, bool *linked)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostDeltaListListView view = host_delta_list_Guard_list(open->open.guard, open->open.closes->shape,
 															TXN_MEMTABLE_INDEX_PAGES);
@@ -3828,7 +4125,7 @@ txn_memtable_table_compacted_page(txn_memtable_table_compacted_frame_0_t *frame,
 		HostSharedOp moved = {.tag = HOST_SHARED_OP_EXCHANGE,
 		.u.exchange = {found->name, host_delta_page_Page_value(set)}};
 
-		(void) host_shared_Record_atomic(frame->record, TXN_MEMTABLE_RANGE_RANGE_START, moved);
+		(void) host_delta_Record_atomic(frame->record, TXN_MEMTABLE_RANGE_RANGE_START, moved);
 	}
 	std_vec_push_Checked(&frame->old, &found->name, sizeof(uint64), _Alignof(uint64));
 	return true;
@@ -3837,10 +4134,11 @@ txn_memtable_table_compacted_page(txn_memtable_table_compacted_frame_0_t *frame,
 /* txn_memtable_table_compacted_body_0 is compacted's body. */
 static void
 txn_memtable_table_compacted_body_0(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_table_compacted_frame_0_t *frame = frame_;
 	bool		some;
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	TxnMemtableIndexKeyedOpen open;
 	TxnMemtableTableRetiring names;
 	StdIterator pages;
@@ -3860,8 +4158,8 @@ txn_memtable_table_compacted_body_0(void *frame_)
 	if (!host_pause(HOST_SHARED_IO_PAUSES(frame->io), "doltgres-memtable-compacting", frame->error) ||
 		!host_delta_Hold_record(frame->hold, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS, frame->range, &record,
 								frame->error) ||
-		!host_shared_Record_lock(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_RANGE_RANGE_LOCK,
-								 &frame->guard, frame->error))
+		!host_delta_Record_lock(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_RANGE_RANGE_LOCK,
+								&frame->guard, frame->error))
 	{
 		txn_memtable_table_compacted_pad_0(frame);
 		return;
@@ -3954,8 +4252,9 @@ txn_memtable_table_compacted(HostIoIo *io, const HostDeltaHold *hold, uint64 ran
 static bool
 txn_memtable_table_moved(HostIoIo *io, const HostDeltaHold *hold, const HostDeltaDirectoryPacked *packed,
 						 bool *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	HostSharedGuard guard;
 	TxnMemtableIndexKeyedOpen open;
 	TxnMemtableTableCompactable found = {.name = packed->name, .size = packed->size};
@@ -3965,8 +4264,8 @@ txn_memtable_table_moved(HostIoIo *io, const HostDeltaHold *hold, const HostDelt
 
 	*result = false;
 	if (!host_delta_Hold_record(hold, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS, packed->location, &record, error) ||
-		!host_shared_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard,
-										error))
+		!host_delta_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard,
+									   error))
 		return false;
 	if (txn_memtable_index_keyed_open(&TXN_MEMTABLE_RANGE_RANGE_KEYED_OPS, &guard, &open))
 	{
@@ -4116,8 +4415,9 @@ txn_memtable_table_deferred_range_pad_0(void *frame_)
 
 /* txn_memtable_table_deferred_range_found gathers the range's pages worth compacting, under its guard. */
 static bool
-txn_memtable_table_deferred_range_found(txn_memtable_table_deferred_range_frame_0_t *frame, HostSharedRecord record,
+txn_memtable_table_deferred_range_found(txn_memtable_table_deferred_range_frame_0_t *frame, HostDeltaRecord record,
 										bool *open_range)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableIndexKeyedOpen open;
 	TxnMemtableIndexNode first;
@@ -4136,8 +4436,8 @@ txn_memtable_table_deferred_range_found(txn_memtable_table_deferred_range_frame_
 	}
 	view = host_delta_list_Guard_list(open.open.guard, open.open.closes->shape, TXN_MEMTABLE_INDEX_PAGES);
 	count = host_delta_list_ListView_len(&view);
-	exchange.u.exchange.f0 = host_shared_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_REMOVED, load);
-	host_shared_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_REMOVED, exchange);
+	exchange.u.exchange.f0 = host_delta_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_REMOVED, load);
+	host_delta_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_REMOVED, exchange);
 	std_vec_with_capacity_Checked(&frame->entries, (size_t) count, sizeof(uint64), _Alignof(uint64));
 	frame->entries_live = true;
 	for (uint64 entry = 0; entry < count; entry++)
@@ -4151,16 +4451,17 @@ txn_memtable_table_deferred_range_found(txn_memtable_table_deferred_range_frame_
 /* txn_memtable_table_deferred_range_body_0 is deferred_range's body. */
 static void
 txn_memtable_table_deferred_range_body_0(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_table_deferred_range_frame_0_t *frame = frame_;
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	bool		open_range;
 	bool		compacted;
 
 	if (!host_delta_Hold_record(frame->hold, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS, frame->range, &record,
 								frame->error) ||
-		!host_shared_Record_lock(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_RANGE_RANGE_LOCK,
-								 &frame->guard, frame->error))
+		!host_delta_Record_lock(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_RANGE_RANGE_LOCK,
+								&frame->guard, frame->error))
 		return;
 	frame->guard_live = true;
 	if (!txn_memtable_table_deferred_range_found(frame, record, &open_range))
@@ -4191,6 +4492,7 @@ txn_memtable_table_deferred_range_body_0(void *frame_)
 static bool
 txn_memtable_table_deferred_range(HostIoIo *io, const HostDeltaHold *hold, uint64 range, bool *replaced,
 								  HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_table_deferred_range_frame_0_t frame = {.io = io, .hold = hold, .range = range,
 	.replaced = replaced, .error = error};
@@ -4241,6 +4543,7 @@ txn_memtable_table_deferred_pad_0(void *frame_)
 	}
 	if (frame->hold_live)
 	{
+		host_delta_Hold_held(&frame->hold);
 		frame->hold_live = false;
 		host_delta_Hold_drop(&frame->hold);
 	}
@@ -4249,14 +4552,15 @@ txn_memtable_table_deferred_pad_0(void *frame_)
 /* txn_memtable_table_deferred_memtable compacts each range of one memtable, its ranges read under its shared guard. */
 static bool
 txn_memtable_table_deferred_memtable(txn_memtable_table_deferred_frame_0_t *frame, uint64 location)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	HostDeltaListListView view;
 
 	if (!host_delta_Hold_record(&frame->hold, &TXN_MEMTABLE_RANGE_MEMTABLE_AGED_OPS, location, &record,
 								frame->error) ||
-		!host_shared_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_RANGE_MEMTABLE_LOCK,
-										&frame->guard, frame->error))
+		!host_delta_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_RANGE_MEMTABLE_LOCK,
+									   &frame->guard, frame->error))
 		return false;
 	frame->guard_live = true;
 	view = host_delta_list_Guard_list(&frame->guard, &TXN_MEMTABLE_RANGE_MEMTABLE_AGED_OPS.shape,
@@ -4295,6 +4599,8 @@ txn_memtable_table_deferred_body_0(void *frame_)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	std_vec_new(&frame->memtables, sizeof(uint64), _Alignof(uint64));
 	frame->memtables_live = true;
 	if (!txn_memtable_table_swept_memtables(frame->io, &TXN_STATE_STATE_POOL_OPS, TXN_STATE_MEMTABLE_WORD_INDEX,
@@ -4372,14 +4678,14 @@ static bool
 txn_memtable_table_emptied(const TxnMemtableTableTreeOps *tree, HostIoIo *io, const HostDeltaHold *hold,
 						   HostSharedRecord owner, uint64 location, bool *result, HostError *error)
 {
-	HostSharedRecord memtable;
+	HostDeltaRecord memtable;
 	HostSharedGuard guard;
 	TxnMemtableIndexOpen open;
 	bool		closed = true;
 
 	if (!host_delta_Hold_record(hold, &TXN_MEMTABLE_RANGE_MEMTABLE_AGED_OPS, location, &memtable, error) ||
-		!host_shared_Record_lock(memtable, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_MEMTABLE_LOCK, &guard,
-								 error))
+		!host_delta_Record_lock(memtable, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_MEMTABLE_LOCK, &guard,
+								error))
 		return false;
 	if (txn_memtable_index_open(&TXN_MEMTABLE_RANGE_MEMTABLE_CLOSES_OPS, &guard, &open))
 	{
@@ -4426,6 +4732,7 @@ typedef struct txn_memtable_table_chained_reading_t
 static bool
 txn_memtable_table_chain_of(const HostSharedGuard *guard, const HostDeltaHold *hold, TxnMemtableIndexNode node,
 							StdVec *versions, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableVersionChain chain;
 
@@ -4448,6 +4755,7 @@ txn_memtable_table_chain_of(const HostSharedGuard *guard, const HostDeltaHold *h
 static bool
 txn_memtable_table_chain_reading(void *captures, const HostDeltaHold *hold, TxnMemtableTableAt at,
 								 const HostSharedGuard *guard, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_table_chained_reading_t *reading = captures;
 	bool		some;
@@ -4513,6 +4821,7 @@ txn_memtable_table_versions_dropped(void *captures)
 /* txn_memtable_table_versions_read is versions' read: the key's chain in the memtable, then its versions in the spills. */
 static bool
 txn_memtable_table_versions_read(void *captures, uint64 *listed, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_table_versions_read_t *c = captures;
 
@@ -4555,6 +4864,31 @@ txn_memtable_table_versions(HostIoIo *io, const HostDeltaHold *hold, HostSharedR
 	return true;
 }
 
+/*
+ * txn_memtable_table_taken_out reports whether a take-out among a chain's
+ * first versions, those newer than the one asked about, names its tuple id:
+ * for every reader when unbounded, and for a fold's view at a point only when
+ * it has no LSN or its LSN is at or before the point, as the fold applies it
+ * (PLAN's take-out versions, bugs row 557).
+ */
+bool
+txn_memtable_table_taken_out(const TxnMemtableVersionVersion *chain, size_t newer, HostRow tuple, bool bounded,
+							 uint64 point)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
+{
+	for (size_t i = 0; i < newer; i++)
+	{
+		TxnMemtableVersionRecord record = txn_memtable_version_Version_record(&chain[i]);
+		TxnMemtableVersionOpRef op = txn_memtable_version_Record_op(&record);
+		uint64		lsn;
+
+		if (op.tag == TXN_MEMTABLE_VERSION_OP_REF_TAKE_OUT && op.u.take_out.f0 == tuple.f0 &&
+			(!bounded || !txn_memtable_version_Record_lsn(&record, &lsn) || lsn <= point))
+			return true;
+	}
+	return false;
+}
+
 /* txn_memtable_table_bytes_drop drops a Vec<u8> in a list of them. */
 static void
 txn_memtable_table_bytes_drop(void *self)
@@ -4594,6 +4928,7 @@ typedef struct txn_memtable_table_copied_reading_t
 static bool
 txn_memtable_table_copied_key(txn_memtable_table_copied_reading_t *reading, const HostSharedGuard *guard,
 							  const HostDeltaHold *hold, TxnMemtableIndexNode node, StdBytes key, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableTableCopiedKey copy;
 	StdVec		chain;
@@ -4637,6 +4972,7 @@ txn_memtable_table_copied_key(txn_memtable_table_copied_reading_t *reading, cons
 static bool
 txn_memtable_table_copied_reading(void *captures, const HostDeltaHold *hold, const HostSharedGuard *guard,
 								  bool has_stop, const uint8 *stop, size_t stop_len, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_table_copied_reading_t *reading = captures;
 	bool		some;
@@ -4711,6 +5047,7 @@ txn_memtable_table_copied_pad_0(void *frame_)
 	}
 	if (frame->hold_live)
 	{
+		host_delta_Hold_held(&frame->hold);
 		frame->hold_live = false;
 		host_delta_Hold_drop(&frame->hold);
 	}
@@ -4742,6 +5079,8 @@ txn_memtable_table_copied_body_0(void *frame_)
 			return;
 		}
 		frame->hold_live = true;
+		host_delta_Hold_keep(&frame->hold);
+		host_delta_Hold_held(&frame->hold);
 		std_vec_new(&frame->reading.copied, sizeof(TxnMemtableTableCopiedKey), _Alignof(TxnMemtableTableCopiedKey));
 		frame->copied_live = true;
 		if (!txn_memtable_table_stepped(frame->tree, frame->io, &frame->hold, frame->owner, true, frame->place.ptr,
@@ -4886,6 +5225,7 @@ typedef enum TxnMemtableTableChosenTag
 /* txn_memtable_table_first_key_copy copies a range's first key onto a new vector. */
 static bool
 txn_memtable_table_first_key_copy(const HostDeltaHold *hold, uint64 range, StdVec *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostDeltaLent first;
 	StdBytes	bytes;
@@ -4908,15 +5248,16 @@ txn_memtable_table_chosen(HostIoIo *io, const HostDeltaHold *hold, uint64 locati
 						  const uint8 *place, size_t place_len, TxnMemtableTableDirection way,
 						  TxnMemtableTableChosenTag *tag, TxnMemtableTableAt *at, bool *has_stop, StdVec *stop,
 						  HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
-	HostSharedRecord memtable;
+	HostDeltaRecord memtable;
 	HostSharedGuard guard;
 	HostDeltaListListView view;
 	bool		ok = true;
 
 	if (!host_delta_Hold_record(hold, &TXN_MEMTABLE_RANGE_MEMTABLE_AGED_OPS, location, &memtable, error) ||
-		!host_shared_Record_lock_shared(memtable, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_MEMTABLE_LOCK,
-										&guard, error))
+		!host_delta_Record_lock_shared(memtable, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_MEMTABLE_LOCK,
+									   &guard, error))
 		return false;
 	view = host_delta_list_Guard_list(&guard, &TXN_MEMTABLE_RANGE_MEMTABLE_AGED_OPS.shape, TXN_MEMTABLE_RANGE_RANGES);
 	*has_stop = false;
@@ -4990,6 +5331,7 @@ txn_memtable_table_step(const TxnMemtableTableTreeOps *tree, HostIoIo *io, const
 						HostSharedRecord owner, bool has_place, const uint8 *place, size_t place_len,
 						TxnMemtableTableDirection way, bool *some, TxnMemtableTableAt *at, bool *has_stop,
 						StdVec *stop, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	*some = false;
 	*has_stop = false;
@@ -5049,7 +5391,7 @@ txn_memtable_table_stepped(const TxnMemtableTableTreeOps *tree, HostIoIo *io, co
 	for (;;)
 	{
 		TxnMemtableTableAt at;
-		HostSharedRecord range;
+		HostDeltaRecord range;
 		HostSharedGuard guard;
 		bool		read;
 		HostSharedOp load = {.tag = HOST_SHARED_OP_LOAD};
@@ -5062,8 +5404,8 @@ txn_memtable_table_stepped(const TxnMemtableTableTreeOps *tree, HostIoIo *io, co
 		*some = false;
 		if (!host_pause(HOST_SHARED_IO_PAUSES(io), "doltgres-memtable-step", error) ||
 			!host_delta_Hold_record(hold, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS, at.range, &range, error) ||
-			!host_shared_Record_lock_shared(range, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard,
-											error))
+			!host_delta_Record_lock_shared(range, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard,
+										   error))
 		{
 			if (*has_stop)
 				std_vec_free_Checked(stop, 1, 1);
@@ -5087,7 +5429,7 @@ txn_memtable_table_stepped(const TxnMemtableTableTreeOps *tree, HostIoIo *io, co
 				return false;
 			continue;
 		}
-		if (host_shared_Record_atomic(range, TXN_MEMTABLE_RANGE_RANGE_KEYS, load) == 1)
+		if (host_delta_Record_atomic(range, TXN_MEMTABLE_RANGE_RANGE_KEYS, load) == 1)
 		{
 			bool		abandoned;
 
@@ -5138,6 +5480,7 @@ txn_memtable_table_range_starts_pad_0(void *frame_)
 	}
 	if (frame->hold_live)
 	{
+		host_delta_Hold_held(&frame->hold);
 		frame->hold_live = false;
 		host_delta_Hold_drop(&frame->hold);
 	}
@@ -5152,6 +5495,7 @@ txn_memtable_table_range_starts_pad_0(void *frame_)
 /* txn_memtable_table_range_starts_listed copies the first key of each range the memtable's list names into the keys, under its guard. */
 static bool
 txn_memtable_table_range_starts_listed(txn_memtable_table_range_starts_frame_0_t *frame)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostDeltaListListView view = host_delta_list_Guard_list(&frame->guard, &TXN_MEMTABLE_RANGE_MEMTABLE_AGED_OPS.shape,
 															TXN_MEMTABLE_RANGE_RANGES);
@@ -5180,7 +5524,7 @@ txn_memtable_table_range_starts_body_0(void *frame_)
 	{
 		bool		some;
 		TxnMemtableTableAt at;
-		HostSharedRecord memtable;
+		HostDeltaRecord memtable;
 
 		std_vec_new(frame->result, sizeof(StdVec), _Alignof(StdVec));
 		frame->result_live = true;
@@ -5190,6 +5534,8 @@ txn_memtable_table_range_starts_body_0(void *frame_)
 			return;
 		}
 		frame->hold_live = true;
+		host_delta_Hold_keep(&frame->hold);
+		host_delta_Hold_held(&frame->hold);
 		if (!txn_memtable_table_found(&TXN_MEMTABLE_TABLE_ROWS_TREE_OPS, frame->io, &frame->hold, frame->state, NULL,
 									  0, NULL, &some, &at, frame->error))
 		{
@@ -5204,8 +5550,8 @@ txn_memtable_table_range_starts_body_0(void *frame_)
 		}
 		if (!host_delta_Hold_record(&frame->hold, &TXN_MEMTABLE_RANGE_MEMTABLE_AGED_OPS, at.memtable, &memtable,
 									frame->error) ||
-			!host_shared_Record_lock_shared(memtable, HOST_IO_IO_TAKES_SHORT(frame->io),
-											TXN_MEMTABLE_RANGE_MEMTABLE_LOCK, &frame->guard, frame->error))
+			!host_delta_Record_lock_shared(memtable, HOST_IO_IO_TAKES_SHORT(frame->io),
+										   TXN_MEMTABLE_RANGE_MEMTABLE_LOCK, &frame->guard, frame->error))
 		{
 			txn_memtable_table_range_starts_pad_0(frame);
 			return;
@@ -5294,7 +5640,7 @@ txn_memtable_table_closed_names(StdVec *names, const HostDeltaListClosed *closed
 		HostDeltaRetireItem item;
 		uint64		name;
 
-		if (!HOST_DELTA_LIST_PAGES_ITERATOR_OPS.next(&pages, &item))
+		if (!host_delta_list_Pages_Iterator_next(&pages, &item))
 			return true;
 		if (!item.is_ok)
 		{
@@ -5315,7 +5661,7 @@ txn_memtable_table_closed_names(StdVec *names, const HostDeltaListClosed *closed
 typedef struct txn_memtable_table_shared_frame_0_t
 {
 	HostIoIo   *io;
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	size_t		lock;
 	bool		(*step) (void *captures, const HostSharedGuard *guard, HostError *error);
 	void	   *captures;
@@ -5341,11 +5687,12 @@ txn_memtable_table_shared_pad_0(void *frame_)
 /* txn_memtable_table_shared_body_0 is under_shared's body. */
 static void
 txn_memtable_table_shared_body_0(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_table_shared_frame_0_t *frame = frame_;
 
-	if (!host_shared_Record_lock_shared(frame->record, HOST_IO_IO_TAKES_SHORT(frame->io), frame->lock, &frame->guard,
-										frame->error))
+	if (!host_delta_Record_lock_shared(frame->record, HOST_IO_IO_TAKES_SHORT(frame->io), frame->lock, &frame->guard,
+									   frame->error))
 		return;
 	frame->guard_live = true;
 	frame->ok = frame->step(frame->captures, &frame->guard, frame->error);
@@ -5354,9 +5701,10 @@ txn_memtable_table_shared_body_0(void *frame_)
 
 /* txn_memtable_table_under_shared runs a step under a record's lock held shared, the guard dropped however the step ends. */
 static bool
-txn_memtable_table_under_shared(HostIoIo *io, HostSharedRecord record, size_t lock,
+txn_memtable_table_under_shared(HostIoIo *io, HostDeltaRecord record, size_t lock,
 								bool (*step) (void *captures, const HostSharedGuard *guard, HostError *error),
 								void *captures, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_table_shared_frame_0_t frame = {.io = io, .record = record, .lock = lock, .step = step,
 	.captures = captures, .error = error};
@@ -5376,6 +5724,7 @@ typedef struct txn_memtable_table_gathered_t
 /* txn_memtable_table_Gathered_range_closure_0 gathers a closed range under its shared guard. */
 static bool
 txn_memtable_table_Gathered_range_closure_0(void *captures, const HostSharedGuard *guard, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_table_gathered_t *c = captures;
 	TxnMemtableTableGathered *self = c->self;
@@ -5424,8 +5773,9 @@ txn_memtable_table_Gathered_range_closure_0(void *captures, const HostSharedGuar
 static bool
 txn_memtable_table_Gathered_range(TxnMemtableTableGathered *self, HostIoIo *io, const HostDeltaHold *hold,
 								  uint64 location, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	txn_memtable_table_gathered_t captures = {self, hold, location};
 
 	return host_delta_Hold_record(hold, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS, location, &record, error) &&
@@ -5436,6 +5786,7 @@ txn_memtable_table_Gathered_range(TxnMemtableTableGathered *self, HostIoIo *io, 
 /* txn_memtable_table_Gathered_memtable_closure_0 gathers a closed memtable under its shared guard. */
 static bool
 txn_memtable_table_Gathered_memtable_closure_0(void *captures, const HostSharedGuard *guard, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_table_gathered_t *c = captures;
 	TxnMemtableTableGathered *self = c->self;
@@ -5463,8 +5814,9 @@ txn_memtable_table_Gathered_memtable_closure_0(void *captures, const HostSharedG
 static bool
 txn_memtable_table_Gathered_memtable(TxnMemtableTableGathered *self, HostIoIo *io, const HostDeltaHold *hold,
 									 uint64 location, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	txn_memtable_table_gathered_t captures = {self, hold, location};
 
 	return host_delta_Hold_record(hold, &TXN_MEMTABLE_RANGE_MEMTABLE_AGED_OPS, location, &record, error) &&
@@ -5491,6 +5843,7 @@ typedef struct txn_memtable_table_GatheredPages
 /* txn_memtable_table_GatheredPages_next gives the next page's name as an Ok item: a gathered name, or a counted page whose last list it lowers. */
 static bool
 txn_memtable_table_GatheredPages_next(void *self_, void *result)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_table_GatheredPages *self = self_;
 	HostDeltaRetireItem *item = result;
@@ -5582,6 +5935,7 @@ txn_memtable_table_unlist(const TxnMemtableTableTreeOps *tree, TxnMemtableIndexO
 static bool
 txn_memtable_table_replaced(TxnMemtableIndexOpen open, const HostDeltaHold *hold, uint64 entry, uint64 lower,
 							uint64 upper, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostDeltaListListMut list = host_delta_list_GuardExclusive_list_mut(open.guard, open.closes->shape,
 																		open.closes->lock, TXN_MEMTABLE_RANGE_RANGES);
@@ -5595,7 +5949,7 @@ txn_memtable_table_replaced(TxnMemtableIndexOpen open, const HostDeltaHold *hold
 	std_vec_clear(&spare, sizeof(HostDeltaOwned), host_delta_Owned_drop);
 	std_vec_free_Checked(&spare, sizeof(HostDeltaOwned), _Alignof(HostDeltaOwned));
 	if (ok)
-		host_shared_Record_atomic(host_shared_Guard_record(open.guard), TXN_MEMTABLE_RANGE_MEMTABLE_KEPT, op);
+		host_delta_Record_atomic(host_delta_Guard_record(open.guard), TXN_MEMTABLE_RANGE_MEMTABLE_KEPT, op);
 	return ok;
 }
 
@@ -5644,6 +5998,7 @@ txn_memtable_table_unlisted_pad_0(void *frame_)
 static bool
 txn_memtable_table_unlisted_taken(txn_memtable_table_unlisted_frame_0_t *frame, bool has_lower, uint64 lower_at,
 								  bool has_upper, uint64 upper_at, bool *removed, bool *emptied)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableIndexOpen open;
 	HostDeltaListListView view;
@@ -5676,16 +6031,17 @@ txn_memtable_table_unlisted_taken(txn_memtable_table_unlisted_frame_0_t *frame, 
 /* txn_memtable_table_unlisted_body_0 is unlisted's body. */
 static void
 txn_memtable_table_unlisted_body_0(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_table_unlisted_frame_0_t *frame = frame_;
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	HostSharedPast lower;
 	HostSharedPast upper;
 	uint64		lower_at;
 	uint64		upper_at;
 	bool		has_lower;
 	bool		has_upper;
-	HostSharedRecord memtable;
+	HostDeltaRecord memtable;
 	bool		removed = false;
 	bool		emptied = false;
 
@@ -5698,15 +6054,15 @@ txn_memtable_table_unlisted_body_0(void *frame_)
 		txn_memtable_table_unlisted_pad_0(frame);
 		return;
 	}
-	lower = host_shared_Record_names_past(record, TXN_MEMTABLE_RANGE_RANGE_LOWER);
-	upper = host_shared_Record_names_past(record, TXN_MEMTABLE_RANGE_RANGE_UPPER);
+	lower = host_delta_Record_names_past(record, TXN_MEMTABLE_RANGE_RANGE_LOWER);
+	upper = host_delta_Record_names_past(record, TXN_MEMTABLE_RANGE_RANGE_UPPER);
 	has_lower = host_shared_Past_load(&lower, &lower_at);
 	has_upper = host_shared_Past_load(&upper, &upper_at);
 	if (!host_pause(HOST_SHARED_IO_PAUSES(frame->io), "doltgres-memtable-unlisting", frame->error) ||
 		!host_delta_Hold_record(frame->hold, &TXN_MEMTABLE_RANGE_MEMTABLE_AGED_OPS, frame->at.memtable, &memtable,
 								frame->error) ||
-		!host_shared_Record_lock(memtable, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_RANGE_MEMTABLE_LOCK,
-								 &frame->guard, frame->error))
+		!host_delta_Record_lock(memtable, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_RANGE_MEMTABLE_LOCK,
+								&frame->guard, frame->error))
 	{
 		txn_memtable_table_unlisted_pad_0(frame);
 		return;
@@ -5786,6 +6142,7 @@ txn_memtable_table_cleared_pad_0(void *frame_)
 /* txn_memtable_table_cleared_body_0 is cleared's body. */
 static void
 txn_memtable_table_cleared_body_0(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_table_cleared_frame_0_t *frame = frame_;
 	HostSharedPast word;
@@ -5830,6 +6187,7 @@ txn_memtable_table_cleared(const TxnMemtableTableTreeOps *tree, HostIoIo *io, co
 /* txn_memtable_table_closed_by closes the record a guard holds exclusively when it is still open. */
 static void
 txn_memtable_table_closed_by(const TxnMemtableIndexClosesOps *closes, HostSharedGuard *guard)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableIndexOpen open;
 
@@ -5880,6 +6238,7 @@ txn_memtable_table_retired_pad_0(void *frame_)
 	}
 	if (frame->hold_live)
 	{
+		host_delta_Hold_held(&frame->hold);
 		frame->hold_live = false;
 		host_delta_Hold_drop(&frame->hold);
 	}
@@ -5888,14 +6247,15 @@ txn_memtable_table_retired_pad_0(void *frame_)
 /* txn_memtable_table_retired_ranges gathers the memtable's ranges and closes it, under its exclusive guard. */
 static bool
 txn_memtable_table_retired_ranges(txn_memtable_table_retired_frame_0_t *frame)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
-	HostSharedRecord memtable;
+	HostDeltaRecord memtable;
 	HostDeltaListListView view;
 
 	if (!host_delta_Hold_record(&frame->hold, &TXN_MEMTABLE_RANGE_MEMTABLE_AGED_OPS, frame->location, &memtable,
 								frame->error) ||
-		!host_shared_Record_lock(memtable, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_RANGE_MEMTABLE_LOCK,
-								 &frame->guard, frame->error))
+		!host_delta_Record_lock(memtable, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_RANGE_MEMTABLE_LOCK,
+								&frame->guard, frame->error))
 		return false;
 	frame->guard_live = true;
 	view = host_delta_list_Guard_list(&frame->guard, &TXN_MEMTABLE_RANGE_MEMTABLE_AGED_OPS.shape,
@@ -5917,15 +6277,16 @@ txn_memtable_table_retired_ranges(txn_memtable_table_retired_frame_0_t *frame)
 /* txn_memtable_table_retired_gathered closes each of the memtable's ranges and gathers it, then the memtable. */
 static bool
 txn_memtable_table_retired_gathered(txn_memtable_table_retired_frame_0_t *frame)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	for (size_t k = 0; k < frame->ranges.len; k++)
 	{
 		uint64		range = STD_VEC_AT(&frame->ranges, uint64, k);
-		HostSharedRecord record;
+		HostDeltaRecord record;
 
 		if (!host_delta_Hold_record(&frame->hold, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS, range, &record, frame->error) ||
-			!host_shared_Record_lock(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_RANGE_RANGE_LOCK,
-									 &frame->guard, frame->error))
+			!host_delta_Record_lock(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_RANGE_RANGE_LOCK,
+									&frame->guard, frame->error))
 			return false;
 		frame->guard_live = true;
 		txn_memtable_table_closed_by(&TXN_MEMTABLE_RANGE_RANGE_KEYED_OPS.closes, &frame->guard);
@@ -5954,6 +6315,8 @@ txn_memtable_table_retired_body_0(void *frame_)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	std_vec_new(&frame->ranges, sizeof(uint64), _Alignof(uint64));
 	frame->ranges_live = true;
 	txn_memtable_table_Gathered_new(&frame->gathered);
@@ -6051,6 +6414,7 @@ txn_memtable_table_chained_pad_0(void *frame_)
 /* txn_memtable_table_chained_body_0 is chained's body. */
 static void
 txn_memtable_table_chained_body_0(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_table_chained_frame_0_t *frame = frame_;
 	StdBytes	bytes;
@@ -6091,6 +6455,7 @@ txn_memtable_table_chained_body_0(void *frame_)
 static bool
 txn_memtable_table_chained(const HostSharedGuard *guard, const HostDeltaHold *hold, TxnMemtableIndexNode node,
 						   bool *some, txn_TupleVecU8VecVersion_t *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_table_chained_frame_0_t frame = {.guard = guard, .hold = hold, .node = node, .some = some,
 	.result = result, .error = error};
@@ -6112,6 +6477,7 @@ typedef struct txn_memtable_table_nearest_t
 static bool
 txn_memtable_table_forward_reading(void *captures, const HostDeltaHold *hold, const HostSharedGuard *guard,
 								   bool has_stop, const uint8 *stop, size_t stop_len, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_table_nearest_t *nearest = captures;
 	bool		some;
@@ -6148,6 +6514,7 @@ txn_memtable_table_forward_reading(void *captures, const HostDeltaHold *hold, co
 static bool
 txn_memtable_table_backward_reading(void *captures, const HostDeltaHold *hold, const HostSharedGuard *guard,
 									bool has_stop, const uint8 *stop, size_t stop_len, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_table_nearest_t *nearest = captures;
 	bool		some;
@@ -6233,6 +6600,7 @@ txn_memtable_table_nearest_pad_0(void *frame_)
 /* txn_memtable_table_nearest_body_0 is nearest's body. */
 static void
 txn_memtable_table_nearest_body_0(void *frame_)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_table_nearest_frame_0_t *frame = frame_;
 	bool		forward = frame->way == TXN_MEMTABLE_TABLE_DIRECTION_FORWARD;
@@ -6300,6 +6668,7 @@ static bool
 txn_memtable_table_nearest(HostIoIo *io, const HostDeltaHold *hold, HostSharedRecord state, bool has_after,
 						   const uint8 *after, size_t after_len, TxnMemtableTableDirection way, bool *some,
 						   txn_TupleVecU8VecVersion_t *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_table_nearest_frame_0_t frame = {.io = io, .hold = hold, .state = state, .has_after = has_after,
 	.after = after, .after_len = after_len, .way = way, .some = some, .result = result, .error = error};
@@ -6347,6 +6716,7 @@ txn_memtable_table_next_dropped(void *captures)
  */
 static bool
 txn_memtable_table_next_read(void *captures, uint64 *listed, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	txn_memtable_table_next_read_t *c = captures;
 	HostIoIo   *io = c->io;
@@ -6571,6 +6941,7 @@ txn_memtable_table_tests_holder_pad_0(void *frame_)
 	}
 	if (frame->hold_live)
 	{
+		host_delta_Hold_held(&frame->hold);
 		frame->hold_live = false;
 		host_delta_Hold_drop(&frame->hold);
 	}
@@ -6581,13 +6952,15 @@ static void
 txn_memtable_table_tests_holder_body_0(void *frame_)
 {
 	txn_memtable_table_tests_holder_frame_0_t *frame = frame_;
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	TxnMemtableIndexNode node;
 	bool		some;
 
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	if (!txn_memtable_table_found(&TXN_MEMTABLE_TABLE_ROWS_TREE_OPS, frame->io, &frame->hold, frame->state,
 								  frame->key.ptr, frame->key.len, NULL, &some, frame->at, frame->error))
 	{
@@ -6602,8 +6975,8 @@ txn_memtable_table_tests_holder_body_0(void *frame_)
 	}
 	if (!host_delta_Hold_record(&frame->hold, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS, frame->at->range, &record,
 								frame->error) ||
-		!host_shared_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_RANGE_RANGE_LOCK,
-										&frame->guard, frame->error))
+		!host_delta_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_RANGE_RANGE_LOCK,
+									   &frame->guard, frame->error))
 	{
 		txn_memtable_table_tests_holder_pad_0(frame);
 		return;
@@ -6678,6 +7051,7 @@ txn_memtable_table_tests_firsts_pad_0(void *frame_)
 	}
 	if (frame->hold_live)
 	{
+		host_delta_Hold_held(&frame->hold);
 		frame->hold_live = false;
 		host_delta_Hold_drop(&frame->hold);
 	}
@@ -6693,12 +7067,14 @@ txn_memtable_table_tests_firsts_body_0(void *frame_)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	std_vec_with_capacity_Checked(frame->result, frame->ranges_len, sizeof(txn_TupleU64VecU8_t),
 								  _Alignof(txn_TupleU64VecU8_t));
 	frame->result_live = true;
 	for (size_t k = 0; k < frame->ranges_len; k++)
 	{
-		HostSharedRecord record;
+		HostDeltaRecord record;
 		HostDeltaLent key;
 		StdBytes	bytes;
 		txn_TupleU64VecU8_t entry;
@@ -6709,7 +7085,7 @@ txn_memtable_table_tests_firsts_body_0(void *frame_)
 			txn_memtable_table_tests_firsts_pad_0(frame);
 			return;
 		}
-		entry.f0 = host_shared_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_FIRST, load);
+		entry.f0 = host_delta_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_FIRST, load);
 		if (!txn_memtable_table_first_key(&frame->hold, frame->ranges[k], &key, frame->error))
 		{
 			txn_memtable_table_tests_firsts_pad_0(frame);
@@ -6877,6 +7253,7 @@ txn_memtable_table_tests_has_memtable(HostSharedRecord state, uint64 *location)
 /* txn_memtable_table_tests_version_handle reads each version a chain lends to its handle, as the chain's map to each version's unwrap's handle does at its place. */
 static void
 txn_memtable_table_tests_version_handle(uint32 line, uint32 col, TxnMemtableVersionChain *chain, StdVec *result)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	TxnMemtableVersionVersion version;
 	HostError	error;
@@ -6933,8 +7310,8 @@ test_txn_memtable_table_tests_a_first_writer_makes_a_memtable_whose_first_key_is
 	TxnMemtableVersionHandle handle;
 	TxnMemtableTableAt at;
 	HostDeltaHold hold;
-	HostSharedRecord memtable;
-	HostSharedRecord record;
+	HostDeltaRecord memtable;
+	HostDeltaRecord record;
 	HostSharedGuard guard;
 	HostDeltaListListView list;
 	HostDeltaLent first;
@@ -6992,8 +7369,8 @@ test_txn_memtable_table_tests_a_first_writer_makes_a_memtable_whose_first_key_is
 	if (!host_delta_Hold_record(&hold, &TXN_MEMTABLE_RANGE_MEMTABLE_AGED_OPS, at.memtable, &memtable, &error))
 		STD_RESULT_EXPECT_FAILED(1994, 61, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
-	if (!host_shared_Record_lock_shared(memtable, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_MEMTABLE_LOCK, &guard,
-										&error))
+	if (!host_delta_Record_lock_shared(memtable, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_MEMTABLE_LOCK, &guard,
+									   &error))
 		STD_RESULT_EXPECT_FAILED(1995, 61, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	list = host_delta_list_Guard_list(&guard, &TXN_MEMTABLE_RANGE_MEMTABLE_AGED_OPS.shape, TXN_MEMTABLE_RANGE_RANGES);
@@ -7010,18 +7387,18 @@ test_txn_memtable_table_tests_a_first_writer_makes_a_memtable_whose_first_key_is
 	if (!host_delta_Hold_record(&hold, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS, at.range, &record, &error))
 		STD_RESULT_EXPECT_FAILED(1997, 53, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
-	if (!host_shared_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard,
-										&error))
+	if (!host_delta_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard,
+									   &error))
 		STD_RESULT_EXPECT_FAILED(1998, 57, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
-	start = host_shared_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_START, load);
+	start = host_delta_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_START, load);
 	list = host_delta_list_Guard_list(&guard, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS.shape, TXN_MEMTABLE_INDEX_PAGES);
 	if (!host_delta_list_ListView_get(&list, &hold, 0, &page, &error))
 		STD_RESULT_EXPECT_FAILED(1999, 95, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	STD_ASSERT_EQ(1999, 9, start == page, &start, std_u64_Debug_fmt, &page, std_u64_Debug_fmt);
-	counts[0] = host_shared_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_KEYS, load);
-	counts[1] = host_shared_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_BYTES, load);
+	counts[0] = host_delta_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_KEYS, load);
+	counts[1] = host_delta_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_BYTES, load);
 	left_counts = STD_TUPLE(2, STD_ITEM(&counts[0], std_u64_Debug_fmt), STD_ITEM(&counts[1], std_u64_Debug_fmt));
 	right_counts = STD_TUPLE(2, STD_ITEM(&wanted_counts[0], std_u64_Debug_fmt),
 							 STD_ITEM(&wanted_counts[1], std_u64_Debug_fmt));
@@ -7179,6 +7556,7 @@ txn_memtable_table_tests_closed_pad_0(void *frame_)
 	}
 	if (frame->hold_live)
 	{
+		host_delta_Hold_held(&frame->hold);
 		frame->hold_live = false;
 		host_delta_Hold_drop(&frame->hold);
 	}
@@ -7189,13 +7567,15 @@ static void
 txn_memtable_table_tests_closed_body_0(void *frame_)
 {
 	txn_memtable_table_tests_closed_frame_0_t *frame = frame_;
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	TxnMemtableIndexOpen open;
 	bool		some;
 
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	if (!txn_memtable_table_found(&TXN_MEMTABLE_TABLE_ROWS_TREE_OPS, frame->io, &frame->hold, frame->state,
 								  (const uint8 *) "", 0, NULL, &some, frame->result, frame->error))
 	{
@@ -7210,8 +7590,8 @@ txn_memtable_table_tests_closed_body_0(void *frame_)
 	}
 	if (!host_delta_Hold_record(&frame->hold, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS, frame->result->range, &record,
 								frame->error) ||
-		!host_shared_Record_lock(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_RANGE_RANGE_LOCK,
-								 &frame->guard, frame->error))
+		!host_delta_Record_lock(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_RANGE_RANGE_LOCK,
+								&frame->guard, frame->error))
 	{
 		txn_memtable_table_tests_closed_pad_0(frame);
 		return;
@@ -7366,7 +7746,7 @@ test_txn_memtable_table_tests_a_closed_range_found_is_taken_out_and_the_writer_s
 	TxnMemtableTableAt old;
 	TxnMemtableTableAt at;
 	HostDeltaHold hold;
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	HostError	error;
 	bool		holds;
 	bool		reached;
@@ -7571,7 +7951,7 @@ test_txn_memtable_table_tests_a_long_keys_version_goes_on_a_page_that_holds_it(v
 	static uint8 key[8192];
 	TxnMemtableTableAt at;
 	HostDeltaHold hold;
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	HostSharedGuard guard;
 	HostDeltaListListView list;
 	HostError	error;
@@ -7590,8 +7970,8 @@ test_txn_memtable_table_tests_a_long_keys_version_goes_on_a_page_that_holds_it(v
 	if (!host_delta_Hold_record(&hold, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS, at.range, &record, &error))
 		STD_RESULT_EXPECT_FAILED(2230, 53, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
-	if (!host_shared_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard,
-										&error))
+	if (!host_delta_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard,
+									   &error))
 		STD_RESULT_EXPECT_FAILED(2231, 57, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	list = host_delta_list_Guard_list(&guard, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS.shape, TXN_MEMTABLE_INDEX_PAGES);
@@ -7655,6 +8035,7 @@ txn_memtable_table_tests_closing_pad_0(void *frame_)
 	}
 	if (frame->hold_live)
 	{
+		host_delta_Hold_held(&frame->hold);
 		frame->hold_live = false;
 		host_delta_Hold_drop(&frame->hold);
 	}
@@ -7668,16 +8049,17 @@ txn_memtable_table_tests_closing_pad_0(void *frame_)
 /* txn_memtable_table_tests_closing_unlisted takes the closed range out of its memtable and retires what the gathering holds, under the frame's hold. */
 static bool
 txn_memtable_table_tests_closing_unlisted(txn_memtable_table_tests_closing_frame_0_t *frame, TxnMemtableTableAt at)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
-	HostSharedRecord memtable;
+	HostDeltaRecord memtable;
 	TxnMemtableIndexOpen open;
 	bool		unlisted;
 
 	if (!txn_memtable_table_Gathered_range(&frame->gathered, frame->io, &frame->hold, at.range, frame->error) ||
 		!host_delta_Hold_record(&frame->hold, &TXN_MEMTABLE_RANGE_MEMTABLE_AGED_OPS, at.memtable, &memtable,
 								frame->error) ||
-		!host_shared_Record_lock(memtable, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_RANGE_MEMTABLE_LOCK,
-								 &frame->guard, frame->error))
+		!host_delta_Record_lock(memtable, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_RANGE_MEMTABLE_LOCK,
+								&frame->guard, frame->error))
 		return false;
 	frame->guard_live = true;
 	if (!txn_memtable_index_open(&TXN_MEMTABLE_RANGE_MEMTABLE_CLOSES_OPS, &frame->guard, &open))
@@ -7710,6 +8092,8 @@ txn_memtable_table_tests_closing_body_0(void *frame_)
 		return;
 	}
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	txn_memtable_table_Gathered_new(&frame->gathered);
 	frame->gathered_live = true;
 	if (!txn_memtable_table_tests_closing_unlisted(frame, at))
@@ -7876,7 +8260,7 @@ test_txn_memtable_table_tests_two_finders_of_a_closed_range_take_out_only_that_r
 	StdBytes	firsts[3] = {{(const uint8 *) "g", 1}, {(const uint8 *) "p", 1}, {(const uint8 *) "pa", 2}};
 	StdVec		ranges;
 	HostDeltaHold hold;
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	HostSharedGuard guard;
 	TxnMemtableIndexOpen open;
 	SimcRun		run;
@@ -7902,7 +8286,7 @@ test_txn_memtable_table_tests_two_finders_of_a_closed_range_take_out_only_that_r
 								&error))
 		STD_RESULT_EXPECT_FAILED(2253, 58, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
-	if (!host_shared_Record_lock(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard, &error))
+	if (!host_delta_Record_lock(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard, &error))
 		STD_RESULT_EXPECT_FAILED(2254, 58, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	if (!txn_memtable_index_open(&TXN_MEMTABLE_RANGE_RANGE_KEYED_OPS.closes, &guard, &open))
@@ -7930,8 +8314,8 @@ test_txn_memtable_table_tests_two_finders_of_a_closed_range_take_out_only_that_r
 	if (!host_delta_Hold_record(&hold, &TXN_MEMTABLE_RANGE_MEMTABLE_AGED_OPS, location, &record, &error))
 		STD_RESULT_EXPECT_FAILED(2271, 58, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
-	if (!host_shared_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_MEMTABLE_LOCK, &guard,
-										&error))
+	if (!host_delta_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_MEMTABLE_LOCK, &guard,
+									   &error))
 		STD_RESULT_EXPECT_FAILED(2273, 66, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	view = host_delta_list_Guard_list(&guard, &TXN_MEMTABLE_RANGE_MEMTABLE_AGED_OPS.shape, TXN_MEMTABLE_RANGE_RANGES);
@@ -7990,7 +8374,7 @@ test_txn_memtable_table_tests_two_writers_that_find_a_closed_memtable_clear_it_o
 	TxnMemtableTableGathered gathered;
 	TxnMemtableIndexOpen open;
 	HostDeltaHold hold;
-	HostSharedRecord memtable;
+	HostDeltaRecord memtable;
 	HostSharedGuard guard;
 	SimcRun		run;
 	SimcStep	steps[2] = {{"first", 5, PG_UINT64_MAX}, {"second", 6, PG_UINT64_MAX}};
@@ -8019,7 +8403,7 @@ test_txn_memtable_table_tests_two_writers_that_find_a_closed_memtable_clear_it_o
 	if (!host_delta_Hold_record(&hold, &TXN_MEMTABLE_RANGE_MEMTABLE_AGED_OPS, at.memtable, &memtable, &error))
 		STD_RESULT_EXPECT_FAILED(2303, 65, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
-	if (!host_shared_Record_lock(memtable, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_MEMTABLE_LOCK, &guard, &error))
+	if (!host_delta_Record_lock(memtable, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_MEMTABLE_LOCK, &guard, &error))
 		STD_RESULT_EXPECT_FAILED(2304, 63, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	if (!txn_memtable_index_open(&TXN_MEMTABLE_RANGE_MEMTABLE_CLOSES_OPS, &guard, &open))
@@ -8172,6 +8556,7 @@ txn_memtable_table_tests_listed_pad_0(void *frame_)
 	}
 	if (frame->hold_live)
 	{
+		host_delta_Hold_held(&frame->hold);
 		frame->hold_live = false;
 		host_delta_Hold_drop(&frame->hold);
 	}
@@ -8182,7 +8567,7 @@ static void
 txn_memtable_table_tests_listed_body_0(void *frame_)
 {
 	txn_memtable_table_tests_listed_frame_0_t *frame = frame_;
-	HostSharedRecord memtable;
+	HostDeltaRecord memtable;
 	HostSharedOp load = {.tag = HOST_SHARED_OP_LOAD};
 	HostDeltaListListView view;
 	uint64		location;
@@ -8190,6 +8575,8 @@ txn_memtable_table_tests_listed_body_0(void *frame_)
 	if (!host_delta_hold(frame->io, &frame->hold, frame->error))
 		return;
 	frame->hold_live = true;
+	host_delta_Hold_keep(&frame->hold);
+	host_delta_Hold_held(&frame->hold);
 	if (!txn_memtable_table_tests_has_memtable(frame->state, &location))
 	{
 		*frame->error = txn_memtable_testing_failed("no memtable");
@@ -8198,8 +8585,8 @@ txn_memtable_table_tests_listed_body_0(void *frame_)
 	}
 	if (!host_delta_Hold_record(&frame->hold, &TXN_MEMTABLE_RANGE_MEMTABLE_AGED_OPS, location, &memtable,
 								frame->error) ||
-		!host_shared_Record_lock_shared(memtable, HOST_IO_IO_TAKES_SHORT(frame->io),
-										TXN_MEMTABLE_RANGE_MEMTABLE_LOCK, &frame->guard, frame->error))
+		!host_delta_Record_lock_shared(memtable, HOST_IO_IO_TAKES_SHORT(frame->io),
+									   TXN_MEMTABLE_RANGE_MEMTABLE_LOCK, &frame->guard, frame->error))
 	{
 		txn_memtable_table_tests_listed_pad_0(frame);
 		return;
@@ -8220,8 +8607,8 @@ txn_memtable_table_tests_listed_body_0(void *frame_)
 		}
 		std_vec_push_Checked(frame->ranges, &range, sizeof(range), _Alignof(uint64));
 	}
-	*frame->kept = host_shared_Record_atomic(host_shared_Guard_record(&frame->guard), TXN_MEMTABLE_RANGE_MEMTABLE_KEPT,
-											 load);
+	*frame->kept = host_delta_Record_atomic(host_delta_Guard_record(&frame->guard), TXN_MEMTABLE_RANGE_MEMTABLE_KEPT,
+											load);
 	frame->ranges_live = false;
 	frame->ok = true;
 	txn_memtable_table_tests_listed_pad_0(frame);
@@ -8288,6 +8675,7 @@ txn_memtable_table_tests_numbered_at(uint32 unwrap_line, uint32 unwrap_col, uint
 static void
 txn_memtable_table_tests_pages_of(uint32 line, uint32 col, const HostSharedGuard *guard, const HostDeltaHold *hold,
 								  StdVec *result)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostDeltaListListView view = host_delta_list_Guard_list(guard, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS.shape,
 															TXN_MEMTABLE_INDEX_PAGES);
@@ -8310,6 +8698,7 @@ static uint64
 txn_memtable_table_tests_head_of(uint32 find_line, uint32 find_col, uint32 some_line, uint32 some_col,
 								 uint32 head_line, uint32 head_col, const HostSharedGuard *guard,
 								 const HostDeltaHold *hold, uint64 number)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	StdVec		key;
 	TxnMemtableIndexNode node;
@@ -8391,7 +8780,7 @@ test_txn_memtable_table_tests_a_range_past_split_splits_at_its_middle_key(void)
 	HostSharedOp load = {.tag = HOST_SHARED_OP_LOAD};
 	TxnMemtableTableAt old;
 	HostDeltaHold hold;
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	HostSharedGuard guard;
 	HostError	error;
 	StdVec		old_pages;
@@ -8412,8 +8801,8 @@ test_txn_memtable_table_tests_a_range_past_split_splits_at_its_middle_key(void)
 	if (!host_delta_Hold_record(&hold, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS, old.range, &record, &error))
 		STD_RESULT_EXPECT_FAILED(2388, 58, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
-	if (!host_shared_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard,
-										&error))
+	if (!host_delta_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard,
+									   &error))
 		STD_RESULT_EXPECT_FAILED(2389, 61, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	txn_memtable_table_tests_pages_of(2391, 86, &guard, &hold, &old_pages);
@@ -8455,8 +8844,8 @@ test_txn_memtable_table_tests_a_range_past_split_splits_at_its_middle_key(void)
 									&error))
 			STD_RESULT_EXPECT_FAILED(2402, 54, "called `Result::unwrap()` on an `Err` value", &error,
 									 host_Error_Debug_fmt);
-		if (!host_shared_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard,
-											&error))
+		if (!host_delta_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard,
+										   &error))
 			STD_RESULT_EXPECT_FAILED(2403, 61, "called `Result::unwrap()` on an `Err` value", &error,
 									 host_Error_Debug_fmt);
 		txn_memtable_table_tests_pages_of(2405, 86, &guard, &hold, &pages);
@@ -8502,7 +8891,7 @@ test_txn_memtable_table_tests_a_range_past_split_splits_at_its_middle_key(void)
 			STD_OPTION_UNWRAP_FAILED(2412, 46);
 		page = txn_memtable_index_Node_page(first);
 		STD_ASSERT_EQ(2413, 13, page == old_len, &page, std_u64_Debug_fmt, &old_len, std_u64_Debug_fmt);
-		halves[k].keys = host_shared_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_KEYS, load);
+		halves[k].keys = host_delta_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_KEYS, load);
 		if (!txn_memtable_index_key(&TXN_MEMTABLE_RANGE_RANGE_KEYED_OPS, &guard, &hold, first, &key, &error))
 			STD_RESULT_EXPECT_FAILED(2414, 97, "called `Result::unwrap()` on an `Err` value", &error,
 									 host_Error_Debug_fmt);
@@ -8544,8 +8933,8 @@ test_txn_memtable_table_tests_a_range_past_split_splits_at_its_middle_key(void)
 								txn_memtable_table_tests_range_at(&ranges, 1, 2424, 47), &record, &error))
 		STD_RESULT_EXPECT_FAILED(2424, 58, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
-	if (!host_shared_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard,
-										&error))
+	if (!host_delta_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard,
+									   &error))
 		STD_RESULT_EXPECT_FAILED(2425, 61, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	again = txn_memtable_table_tests_head_of(2426, 70, 2426, 79, 2427, 57, &guard, &hold,
@@ -8761,6 +9150,7 @@ txn_memtable_table_tests_raw_pad_0(void *frame_)
 	}
 	if (frame->hold_live)
 	{
+		host_delta_Hold_held(&frame->hold);
 		frame->hold_live = false;
 		host_delta_Hold_drop(&frame->hold);
 	}
@@ -8820,7 +9210,7 @@ txn_memtable_table_tests_raw_body_0(void *frame_)
 
 	for (;;)
 	{
-		HostSharedRecord record;
+		HostDeltaRecord record;
 		TxnMemtableIndexKeyedOpen open;
 		TxnMemtableVersionChange change = {.writer = txn_memtable_testing_writer(7),
 		.lock = TXN_MEMTABLE_LOCK_MODE_UPDATE, .shown = {.tag = TXN_MEMTABLE_VERSION_SHOWN_COMMAND}};
@@ -8842,10 +9232,12 @@ txn_memtable_table_tests_raw_body_0(void *frame_)
 			return;
 		}
 		frame->hold_live = true;
+		host_delta_Hold_keep(&frame->hold);
+		host_delta_Hold_held(&frame->hold);
 		if (!host_delta_Hold_record(&frame->hold, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS, frame->range, &record,
 									frame->error) ||
-			!host_shared_Record_lock(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_RANGE_RANGE_LOCK,
-									 &frame->guard, frame->error))
+			!host_delta_Record_lock(record, HOST_IO_IO_TAKES_SHORT(frame->io), TXN_MEMTABLE_RANGE_RANGE_LOCK,
+									&frame->guard, frame->error))
 		{
 			txn_memtable_table_tests_raw_pad_0(frame);
 			return;
@@ -8978,7 +9370,7 @@ test_txn_memtable_table_tests_a_split_short_at_every_take_gives_up_and_leaves_it
 	SimcReport	report;
 	TxnMemtableTableAt at;
 	HostDeltaHold hold;
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	HostError	error;
 	StdVec		ranges;
 	StdVec		wanted_ranges;
@@ -9034,7 +9426,7 @@ test_txn_memtable_table_tests_a_split_short_at_every_take_gives_up_and_leaves_it
 	if (!host_delta_Hold_record(&hold, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS, range, &record, &error))
 		STD_RESULT_EXPECT_FAILED(2572, 54, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
-	range_kept = host_shared_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_KEPT, load);
+	range_kept = host_delta_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_KEPT, load);
 	STD_ASSERT_EQ(2573, 13, range_kept == 1, &range_kept, std_u64_Debug_fmt, &one, std_u64_Debug_fmt);
 	host_delta_Hold_drop(&hold);
 	for (size_t k = 0; k < lengthof(numbers); k++)
@@ -9088,7 +9480,7 @@ test_txn_memtable_table_tests_a_split_whose_half_fails_to_build_leaves_the_range
 	HostSharedRecord state = host_shared_Held_record(&held);
 	TxnMemtableTableAt at;
 	HostDeltaHold hold;
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	HostSharedGuard guard;
 	HostDeltaListListView view;
 	HostError	error;
@@ -9145,8 +9537,8 @@ test_txn_memtable_table_tests_a_split_whose_half_fails_to_build_leaves_the_range
 	if (!host_delta_Hold_record(&hold, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS, range, &record, &error))
 		STD_RESULT_EXPECT_FAILED(2602, 54, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
-	if (!host_shared_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard,
-										&error))
+	if (!host_delta_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard,
+									   &error))
 		STD_RESULT_EXPECT_FAILED(2603, 61, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	STD_ASSERT(2604, 13, !txn_memtable_index_closed(&TXN_MEMTABLE_RANGE_RANGE_KEYED_OPS.closes, &guard),
@@ -9257,7 +9649,7 @@ test_txn_memtable_table_tests_a_retirement_that_cannot_open_a_page_leaves_the_ra
 	SimcReport	report;
 	HostDeltaPagePage last;
 	HostDeltaHold hold;
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	HostSharedGuard guard;
 	HostDeltaListListView view;
 	HostError	error;
@@ -9282,8 +9674,8 @@ test_txn_memtable_table_tests_a_retirement_that_cannot_open_a_page_leaves_the_ra
 	if (!host_delta_Hold_record(&hold, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS, range, &record, &error))
 		STD_RESULT_EXPECT_FAILED(2636, 54, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
-	if (!host_shared_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard,
-										&error))
+	if (!host_delta_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard,
+									   &error))
 		STD_RESULT_EXPECT_FAILED(2637, 61, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	view = host_delta_list_Guard_list(&guard, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS.shape, TXN_MEMTABLE_INDEX_PAGES);
@@ -9335,7 +9727,7 @@ txn_memtable_table_tests_oversized(HostIoIo *io, HostSharedRecord owner, TxnMemt
 	HostSharedOp load = {.tag = HOST_SHARED_OP_LOAD};
 	TxnMemtableTableAt at;
 	HostDeltaHold hold;
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	HostSharedGuard guard;
 	HostDeltaListListView view;
 	HostError	error;
@@ -9359,12 +9751,12 @@ txn_memtable_table_tests_oversized(HostIoIo *io, HostSharedRecord owner, TxnMemt
 	if (!host_delta_Hold_record(&hold, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS, at.range, &record, &error))
 		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
-	if (!host_shared_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard,
-										&error))
+	if (!host_delta_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard,
+									   &error))
 		STD_RESULT_EXPECT_FAILED(__LINE__, 0, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
-	seen->keys = host_shared_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_KEYS, load);
-	seen->bytes = host_shared_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_BYTES, load);
+	seen->keys = host_delta_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_KEYS, load);
+	seen->bytes = host_delta_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_BYTES, load);
 	view = host_delta_list_Guard_list(&guard, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS.shape, TXN_MEMTABLE_INDEX_PAGES);
 	seen->pages = host_delta_list_ListView_len(&view);
 	seen->longest = key.len;
@@ -9393,7 +9785,7 @@ test_txn_memtable_table_tests_a_split_that_fails_before_its_kept_leaves_its_entr
 	TxnMemtableTableAt at;
 	TxnMemtableSplitSeen seen;
 	HostDeltaHold hold;
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	HostSharedGuard guard;
 	HostError	error;
 	StdVec		key;
@@ -9442,10 +9834,10 @@ test_txn_memtable_table_tests_a_split_that_fails_before_its_kept_leaves_its_entr
 	if (!host_delta_Hold_record(&hold, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS, at.range, &record, &error))
 		STD_RESULT_EXPECT_FAILED(2701, 57, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
-	kept = host_shared_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_KEPT, load);
+	kept = host_delta_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_KEPT, load);
 	STD_ASSERT_EQ(2702, 13, kept == 0, &kept, std_u64_Debug_fmt, &zero, std_u64_Debug_fmt);
-	if (!host_shared_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard,
-										&error))
+	if (!host_delta_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard,
+									   &error))
 		STD_RESULT_EXPECT_FAILED(2703, 73, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	STD_ASSERT(2703, 13, !txn_memtable_index_closed(&TXN_MEMTABLE_RANGE_RANGE_KEYED_OPS.closes, &guard),
@@ -9526,7 +9918,7 @@ test_txn_memtable_table_tests_a_rows_version_reads_back_its_records_lsn(void)
 		TxnMemtableVersionHandle handle;
 		HostDeltaHold hold;
 		TxnMemtableTableAt at;
-		HostSharedRecord record;
+		HostDeltaRecord record;
 		HostSharedGuard guard;
 		TxnMemtableIndexNode node;
 		TxnMemtableVersionChain chain;
@@ -9550,8 +9942,8 @@ test_txn_memtable_table_tests_a_rows_version_reads_back_its_records_lsn(void)
 		if (!host_delta_Hold_record(&hold, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS, at.range, &record, &error))
 			STD_RESULT_EXPECT_FAILED(2728, 57, "called `Result::unwrap()` on an `Err` value", &error,
 									 host_Error_Debug_fmt);
-		if (!host_shared_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard,
-											&error))
+		if (!host_delta_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard,
+										   &error))
 			STD_RESULT_EXPECT_FAILED(2729, 61, "called `Result::unwrap()` on an `Err` value", &error,
 									 host_Error_Debug_fmt);
 		if (!txn_memtable_index_find(&TXN_MEMTABLE_RANGE_RANGE_KEYED_OPS, &guard, &hold, key, key_len, &some, &node,
@@ -9625,6 +10017,7 @@ txn_memtable_table_tests_windowed_pad_0(void *frame_)
 static bool
 txn_memtable_table_tests_windowed_closure_0(void *captures, HostIoIo *io, TxnMemtableTablePreparedState *prepared,
 											TxnMemtableVersionHandle *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	const TxnMemtableVersionChange *change = captures;
 	TxnStatusRoomed roomed = {0};
@@ -9972,6 +10365,7 @@ static bool
 txn_memtable_table_tests_first_insert_inside(void *captures, HostIoIo *io, TxnMemtableTablePreparedState *prepared,
 											 bool *result_0, bool *result_1, TxnMemtableMapTaken *result_2,
 											 bool *result_3, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	const txn_memtable_table_tests_first_insert_t *c = captures;
 	TxnStatusRoomed roomed = {0};
@@ -10551,6 +10945,7 @@ test_txn_memtable_table_tests_a_rows_hand_off_that_meets_linked_maps_marks_a_fol
 static bool
 txn_memtable_table_tests_longer(void *captures, HostIoIo *io, TxnMemtableTablePreparedState *prepared,
 								TxnMemtableVersionHandle *result, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	const TxnMemtableVersionChange *change = captures;
 	TxnStatusRoomed roomed = {0};
@@ -10887,6 +11282,7 @@ txn_memtable_table_tests_lent_free(StdVec *lent)
 static void
 txn_memtable_table_tests_lent(uint32 line, uint32 col, HostIoIo *io, const HostDeltaHold *hold, HostSharedRecord state,
 							  const uint8 *key, size_t key_len, StdVec *result)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	HostError	error;
 
@@ -11653,7 +12049,7 @@ txn_memtable_table_tests_range_keys(HostIoIo *io, HostSharedRecord state, uint64
 {
 	HostSharedOp load = {.tag = HOST_SHARED_OP_LOAD};
 	HostDeltaHold hold;
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	TxnMemtableTableAt at;
 	StdVec		starts;
 	bool		some;
@@ -11676,7 +12072,7 @@ txn_memtable_table_tests_range_keys(HostIoIo *io, HostSharedRecord state, uint64
 		host_delta_Hold_drop(&hold);
 		return false;
 	}
-	*result = host_shared_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_KEYS, load);
+	*result = host_delta_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_KEYS, load);
 	host_delta_Hold_drop(&hold);
 	return true;
 }
@@ -11989,7 +12385,7 @@ test_txn_memtable_table_tests_an_abort_leaves_its_transactions_versions_for_a_fo
 	STD_ASSERT(3500, 9, handles.len == 1, "the subtransaction's abort leaves its version");
 	std_vec_free_Checked(&handles, sizeof(TxnMemtableVersionHandle), _Alignof(TxnMemtableVersionHandle));
 	simc_abort(top);
-	if (!txn_written_aborted(io, 0, &error))
+	if (!txn_written_aborted(io, &error))
 		STD_RESULT_EXPECT_FAILED(3503, 37, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	txn_memtable_table_tests_handles_of(3497, 40, 45, io, state, (const uint8 *) "a", 1, &handles);
@@ -12313,7 +12709,7 @@ static uint64
 txn_memtable_table_tests_entry(HostIoIo *io, uint64 location, uint64 index)
 {
 	HostDeltaHold hold;
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	HostSharedGuard guard;
 	HostDeltaListListView view;
 	HostError	error;
@@ -12325,8 +12721,8 @@ txn_memtable_table_tests_entry(HostIoIo *io, uint64 location, uint64 index)
 	if (!host_delta_Hold_record(&hold, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS, location, &record, &error))
 		STD_RESULT_EXPECT_FAILED(3679, 53, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
-	if (!host_shared_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard,
-										&error))
+	if (!host_delta_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard,
+									   &error))
 		STD_RESULT_EXPECT_FAILED(3680, 57, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	view = host_delta_list_Guard_list(&guard, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS.shape, TXN_MEMTABLE_INDEX_PAGES);
@@ -12343,7 +12739,7 @@ static void
 txn_memtable_table_tests_listed_pages(HostIoIo *io, uint64 range, StdVec *result)
 {
 	HostDeltaHold hold;
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	HostSharedGuard guard;
 	HostError	error;
 
@@ -12353,8 +12749,8 @@ txn_memtable_table_tests_listed_pages(HostIoIo *io, uint64 range, StdVec *result
 	if (!host_delta_Hold_record(&hold, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS, range, &record, &error))
 		STD_RESULT_EXPECT_FAILED(4361, 50, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
-	if (!host_shared_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard,
-										&error))
+	if (!host_delta_Record_lock_shared(record, HOST_IO_IO_TAKES_SHORT(io), TXN_MEMTABLE_RANGE_RANGE_LOCK, &guard,
+									   &error))
 		STD_RESULT_EXPECT_FAILED(4362, 57, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	txn_memtable_table_tests_pages_of(4364, 60, &guard, &hold, result);
@@ -13944,7 +14340,7 @@ txn_memtable_table_tests_swept(uint32 line, uint32 hold_col, uint32 col, HostIoI
 {
 	HostSharedOp load = {.tag = HOST_SHARED_OP_LOAD};
 	HostDeltaHold hold;
-	HostSharedRecord record;
+	HostDeltaRecord record;
 	HostError	error;
 	uint64		swept;
 
@@ -13954,7 +14350,7 @@ txn_memtable_table_tests_swept(uint32 line, uint32 hold_col, uint32 col, HostIoI
 	if (!host_delta_Hold_record(&hold, &TXN_MEMTABLE_RANGE_RANGE_AGED_OPS, range, &record, &error))
 		STD_RESULT_EXPECT_FAILED(line, col, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
-	swept = host_shared_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_SWEPT, load);
+	swept = host_delta_Record_atomic(record, TXN_MEMTABLE_RANGE_RANGE_SWEPT, load);
 	host_delta_Hold_drop(&hold);
 	return swept;
 }
@@ -14401,8 +14797,10 @@ test_txn_memtable_table_tests_a_moved_only_page_stays_for_an_older_hold_and_take
 	range = txn_memtable_table_tests_range_at(&ranges, 0, __LINE__, 9);
 	std_vec_free_Checked(&ranges, sizeof(uint64), _Alignof(uint64));
 	old = txn_memtable_table_tests_entry(io, range, 0);
-	if (!host_delta_hold(io, &hold, &error) ||
-		!host_delta_Hold_page(&hold, host_delta_page_Page_named(old), &page, &error))
+	if (!host_delta_hold(io, &hold, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	if (!host_delta_Hold_page(&hold, host_delta_page_Page_named(old), &page, &error))
 		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
 								 host_Error_Debug_fmt);
 	mover_captures.range = reader_captures.range = range;
@@ -14441,6 +14839,7 @@ test_txn_memtable_table_tests_a_moved_only_page_stays_for_an_older_hold_and_take
 static bool
 txn_memtable_table_tests_unread(void *captures, const HostDeltaHold *hold, const HostSharedGuard *guard,
 								bool has_stop, const uint8 *stop, size_t stop_len, HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
 {
 	(void) captures;
 	(void) hold;
@@ -14470,8 +14869,10 @@ test_txn_memtable_table_tests_a_step_with_no_memtable_answers_no_stop(void)
 	bool		has_stop = true;
 
 	std_vec_new(&stop, 1, 1);
-	if (!host_delta_hold(io, &hold, &error) ||
-		!txn_memtable_table_stepped(&TXN_MEMTABLE_TABLE_ROWS_TREE_OPS, io, &hold, host_shared_Held_record(&held), false,
+	if (!host_delta_hold(io, &hold, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	if (!txn_memtable_table_stepped(&TXN_MEMTABLE_TABLE_ROWS_TREE_OPS, io, &hold, host_shared_Held_record(&held), false,
 									NULL, 0, TXN_MEMTABLE_TABLE_DIRECTION_FORWARD, txn_memtable_table_tests_unread, NULL,
 									&some, &has_stop, &stop, &error))
 		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
@@ -14482,6 +14883,269 @@ test_txn_memtable_table_tests_a_step_with_no_memtable_answers_no_stop(void)
 	std_vec_free_Checked(&stop, 1, 1);
 	host_shared_Held_drop(&held);
 	simc_TestIo_drop(&test_io);
+}
+
+/* txn_memtable_table_tests_range_count returns how many ranges a storage's memtable lists. */
+static size_t
+txn_memtable_table_tests_range_count(HostIoIo *io, HostSharedRecord state)
+{
+	HostError	error;
+	StdVec		starts;
+	size_t		len;
+
+	if (!txn_memtable_table_range_starts(io, state, &starts, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	len = starts.len;
+	txn_memtable_table_tests_keys_free(&starts);
+	return len;
+}
+
+/*
+ * A page a split's halves share, compacted by the half left once the other
+ * retired, is the compacting half's own, so that half's split seals it, and
+ * the removal that empties it in either new half drops it under that half's
+ * lock (bugs row 473).
+ */
+void
+test_txn_memtable_table_tests_a_shared_page_a_half_compacted_is_sealed_by_that_halfs_split(void)
+{
+	SimcTestIo	test_io = simc_io();
+	HostIoIo   *io = &test_io.io;
+	uint64		start = host_delta_used();
+	HostSharedHeld held = txn_memtable_testing_created(io, 4730);
+	HostSharedRecord state = host_shared_Held_record(&held);
+	HostError	error;
+	StdVec		ranges;
+	StdVec		keys;
+	StdVec		left;
+	uint64		listed_kept;
+	uint64		shared;
+	uint64		copy;
+	uint64		lists;
+	uint64		one = 1;
+	uint64		number = TXN_MEMTABLE_SPLIT_SPLIT + 1;
+	size_t		len;
+	size_t		two = 2;
+
+	txn_memtable_table_tests_prefills(__LINE__, 9, io, state);
+	txn_memtable_table_tests_numbered_writes(__LINE__, 9, io, state, TXN_MEMTABLE_SPLIT_SPLIT);
+	len = txn_memtable_table_tests_range_count(io, state);
+	STD_ASSERT_EQ(__LINE__, 5, len == 2, &len, std_usize_Debug_fmt, &two, std_usize_Debug_fmt);
+	for (uint64 upper = 16383; upper <= TXN_MEMTABLE_SPLIT_SPLIT; upper++)
+		txn_memtable_table_tests_removes_all(__LINE__, __LINE__, io, state, upper);
+	if (!txn_memtable_table_tests_listed(io, state, &ranges, &listed_kept, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	len = ranges.len;
+	STD_ASSERT(__LINE__, 5, len == 1, "the upper half closed and retired");
+	shared = txn_memtable_table_tests_entry(io, txn_memtable_table_tests_range_at(&ranges, 0, __LINE__, 9), 1);
+	lists = txn_memtable_table_tests_lists(io, shared);
+	STD_ASSERT_EQ(__LINE__, 5, lists == 1, &lists, std_u64_Debug_fmt, &one, std_u64_Debug_fmt);
+	txn_memtable_table_tests_on_page(io, state, 1, &keys);
+	STD_ASSERT(__LINE__, 5, keys.len > 8, "the shared page holds the lower half's keys");
+	for (size_t k = 0; k < keys.len; k++)
+		if (STD_REM_FOLDED(usize, k, 4) != 0)
+			txn_memtable_table_tests_taken_out(io, state, STD_VEC_AT(&keys, txn_memtable_table_tests_read_t, k).key.ptr,
+											   STD_VEC_AT(&keys, txn_memtable_table_tests_read_t, k).key.len);
+	STD_ASSERT(__LINE__, 5, txn_memtable_table_tests_compacts(__LINE__, 9, io), "the lower half compacts");
+	copy = txn_memtable_table_tests_entry(io, txn_memtable_table_tests_range_at(&ranges, 0, __LINE__, 9), 1);
+	STD_ASSERT(__LINE__, 5, copy != shared, "the shared page was copied");
+	std_vec_free_Checked(&ranges, sizeof(uint64), _Alignof(uint64));
+	while (txn_memtable_table_tests_range_count(io, state) < 2)
+		txn_memtable_table_tests_numbered_writes(__LINE__, 9, io, state, number++);
+	for (size_t k = 0; k < keys.len; k += 4)
+		txn_memtable_table_tests_taken_out(io, state, STD_VEC_AT(&keys, txn_memtable_table_tests_read_t, k).key.ptr,
+										   STD_VEC_AT(&keys, txn_memtable_table_tests_read_t, k).key.len);
+	txn_memtable_table_tests_on_page(io, state, 1, &left);
+	STD_ASSERT(__LINE__, 5, left.len == 0, "no key is left on the copy");
+	txn_memtable_table_tests_reads_free(&left);
+	txn_memtable_table_tests_reads_free(&keys);
+	host_shared_Held_drop(&held);
+	txn_memtable_table_tests_unlinks(__LINE__, 9, io, 4730);
+	txn_memtable_table_tests_used_is(__LINE__, 9, io, start);
+	simc_TestIo_drop(&test_io);
+}
+
+/*
+ * Bugs row 557: a take-out above a tuple id's version names it gone for every
+ * reader, and for a fold's view only at a point at or past its LSN, while a
+ * version of another tuple id stays (PLAN's take-out versions).
+ */
+void
+test_txn_memtable_table_tests_a_take_out_names_its_tuple_id_gone_from_its_lsn(void)
+{
+	SimcTestIo	test_io = simc_io();
+	HostIoIo   *io = &test_io.io;
+	HostSharedHeld held = txn_memtable_testing_created(io, 4731);
+	HostSharedRecord state = host_shared_Held_record(&held);
+	TxnMemtableOp put = txn_memtable_testing_put((const uint8 *) "v", 1);
+	TxnMemtableOp out = {.tag = TXN_MEMTABLE_OP_TAKE_OUT, .u.take_out = {5}};
+	TxnMemtableVersionChange wrote = {.writer = txn_memtable_testing_writer(7), .op = &put,
+	.lock = TXN_MEMTABLE_LOCK_MODE_UPDATE, .shown = {.tag = TXN_MEMTABLE_VERSION_SHOWN_COMMAND}};
+	TxnMemtableVersionChange taken = {.writer = TXN_MEMTABLE_VERSION_NO_TRANSACTION, .op = &out,
+		.lock = TXN_MEMTABLE_LOCK_MODE_UPDATE, .shown = {.tag = TXN_MEMTABLE_VERSION_SHOWN_COMMAND}, .has_lsn = true,
+	.lsn = 100};
+	TxnMemtableVersionHandle handle;
+	HostDeltaHold hold;
+	StdVec		chain;
+	HostError	error;
+	HostRow		five = {5};
+	HostRow		six = {6};
+
+	put.u.put.tuple = five;
+	if (!txn_memtable_table_push(io, state, (const uint8 *) "k", 1, &wrote, &handle, &error) ||
+		!txn_memtable_table_push(io, state, (const uint8 *) "k", 1, &taken, &handle, &error) ||
+		!host_delta_hold(io, &hold, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	if (!txn_memtable_table_versions(io, &hold, state, (const uint8 *) "k", 1, &chain, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	STD_ASSERT(__LINE__, 5, chain.len == 2, "the chain holds the put and the take-out");
+	STD_ASSERT(__LINE__, 5, txn_memtable_table_taken_out(chain.ptr, 1, five, false, 0),
+			   "every reader reads the taken-out tuple id gone");
+	STD_ASSERT(__LINE__, 5, !txn_memtable_table_taken_out(chain.ptr, 1, five, true, 99),
+			   "a fold before the take-out's LSN reads it there");
+	STD_ASSERT(__LINE__, 5, txn_memtable_table_taken_out(chain.ptr, 1, five, true, 100),
+			   "a fold at the take-out's LSN reads it gone");
+	STD_ASSERT(__LINE__, 5, !txn_memtable_table_taken_out(chain.ptr, 1, six, false, 0),
+			   "another tuple id stays");
+	txn_memtable_version_versions_drop(&chain, 0);
+	host_delta_Hold_drop(&hold);
+	txn_memtable_Op_drop(&put);
+	host_shared_Held_drop(&held);
+	simc_TestIo_drop(&test_io);
+}
+
+/* txn_memtable_table_tests_grouped_t is the paired grouping case's captures: each group's first aim and length. */
+typedef struct txn_memtable_table_tests_grouped_t
+{
+	size_t		first[16];
+	size_t		len[16];
+	size_t		count;
+} txn_memtable_table_tests_grouped_t;
+
+/* txn_memtable_table_tests_grouped_inside records a group of the prepare and pushes nothing, which its settle gives back. */
+static bool
+txn_memtable_table_tests_grouped_inside(void *captures, HostIoIo *io, TxnMemtableTablePreparedState *prepared,
+										HostError *error)
+STD_REQUIRES_SHARED(HOST_DELTA_HOLDING)
+{
+	txn_memtable_table_tests_grouped_t *grouped = captures;
+
+	STD_ASSERT(__LINE__, 5, grouped->count < lengthof(grouped->first), "at most sixteen groups");
+	grouped->first[grouped->count] = prepared->first;
+	grouped->len[grouped->count] = prepared->aims_len;
+	grouped->count++;
+	return true;
+}
+
+/*
+ * txn_memtable_table_tests_grouped_with prepares ten aims of a whole block
+ * each, five pairs, with the given count of the delta's blocks free, records
+ * its groups, and reports whether the prepare was taken.
+ */
+static bool
+txn_memtable_table_tests_grouped_with(size_t free, const TxnMemtableTableAim *shape, size_t len,
+									  txn_memtable_table_tests_grouped_t *grouped)
+{
+	SimcTestIo	test_io = simc_io();
+	HostIoIo   *io = &test_io.io;
+	HostSharedHeld held;
+	HostDeltaPageSize block = {.bytes = (64 << 10) - 8, .words = 1};
+	TxnMemtableTableAim aims[10];
+	TxnMemtableTableReservation none = {0};
+	TxnMemtableTableReservation unstored = {0};
+	TxnMemtableTableRefusal refusal = {0};
+	StdVec		filler;
+	HostError	error;
+	bool		has_unstored = false;
+
+	simc_size_delta(UINT64CONST(16) << 16);
+	held = txn_memtable_testing_created(io, 9796);
+	for (size_t i = 0; i < len; i++)
+	{
+		aims[i] = shape[i];
+		aims[i].owner = host_shared_Held_record(&held);
+	}
+	std_vec_new(&filler, sizeof(HostDeltaOwned), _Alignof(HostDeltaOwned));
+	for (;;)
+	{
+		StdVec		pages;
+		HostDeltaFull full;
+		bool		allocated;
+
+		if (!host_delta_alloc(io, &block, 1, &allocated, &pages, &full, &error))
+			STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
+									 host_Error_Debug_fmt);
+		if (!allocated)
+			break;
+		std_vec_push_Checked(&filler, &STD_VEC_AT(&pages, HostDeltaOwned, 0), sizeof(HostDeltaOwned),
+							 _Alignof(HostDeltaOwned));
+		std_vec_free_Checked(&pages, sizeof(HostDeltaOwned), _Alignof(HostDeltaOwned));
+	}
+	STD_ASSERT(__LINE__, 9, filler.len >= free, "the delta held the free blocks");
+	for (size_t k = 0; k < free; k++)
+	{
+		filler.len--;
+		host_delta_Owned_drop(&STD_VEC_AT(&filler, HostDeltaOwned, filler.len));
+	}
+	*grouped = (txn_memtable_table_tests_grouped_t)
+	{
+		0
+	};
+	if (!txn_memtable_table_prepared(io, aims, len, false, none, txn_memtable_table_tests_grouped_inside, grouped,
+									 NULL, &has_unstored, &unstored, &refusal, &error))
+		STD_RESULT_EXPECT_FAILED(__LINE__, 9, "called `Result::unwrap()` on an `Err` value", &error,
+								 host_Error_Debug_fmt);
+	std_vec_clear(&filler, sizeof(HostDeltaOwned), host_delta_Owned_drop);
+	std_vec_free_Checked(&filler, sizeof(HostDeltaOwned), _Alignof(HostDeltaOwned));
+	host_shared_Held_drop(&held);
+	simc_TestIo_drop(&test_io);
+	return !refusal.refused;
+}
+
+/*
+ * Bugs row 557: a prepare the budget splits into groups never ends a group
+ * between paired aims. Ten aims of a whole block each, five pairs, are
+ * prepared with three to eight blocks of the delta free; each prepare taken is
+ * grouped in order over every aim, each group ending on an aim no pair joins
+ * to the next, and some count splits it.
+ */
+void
+test_txn_memtable_table_tests_a_split_prepare_never_parts_a_pair(void)
+{
+	static const char keys[] = "abcdefghij";
+	TxnMemtableTableAim shape[10];
+	bool		split = false;
+
+	for (size_t i = 0; i < lengthof(shape); i++)
+		shape[i] = (TxnMemtableTableAim)
+	{
+		.tree = &TXN_MEMTABLE_TABLE_ROWS_TREE_OPS, .key =
+		{
+			(const uint8 *) &keys[i], 1
+		}, .need = 40000, .paired = i % 2 == 0
+	};
+	for (size_t free = 3; free <= 8; free++)
+	{
+		txn_memtable_table_tests_grouped_t grouped;
+		size_t		next = 0;
+
+		if (!txn_memtable_table_tests_grouped_with(free, shape, lengthof(shape), &grouped))
+			continue;
+		split |= grouped.count > 1;
+		for (size_t g = 0; g < grouped.count; g++)
+		{
+			STD_ASSERT_EQ_U64(__LINE__, 9, grouped.first[g], next);
+			STD_ASSERT(__LINE__, 9, grouped.len[g] > 0 && !shape[grouped.first[g] + grouped.len[g] - 1].paired,
+					   "a group ends on an aim no pair joins to the next");
+			next += grouped.len[g];
+		}
+		STD_ASSERT_EQ_U64(__LINE__, 9, next, lengthof(shape));
+	}
+	STD_ASSERT(__LINE__, 9, split, "some free count split the prepare");
 }
 
 #endif							/* DOLTGRES_TEST_TXN */

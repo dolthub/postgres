@@ -115,6 +115,9 @@ extern bool host_owned_live(HostOwnedRecords *records, const HostOwnedOwnedOps *
 extern HostOwnedSlotOption *host_owned_found(HostOwnedRecords *records, const HostOwnedOwnedOps *r,
 											 HostOwnedHandle handle);
 extern void host_owned_remembered(uint64 datum, uint8 *out_0, uint32 *out_1);
+#ifdef USE_INJECTION_POINTS
+extern uint64 host_owned_entered;
+#endif
 
 /* HOST_OWNED_RUST_FILE is owned.rs, which the instances' panics name, as Rust's monomorphized code reports them. */
 #define HOST_OWNED_RUST_FILE "host" STD_SEP "src" STD_SEP "owned.rs"

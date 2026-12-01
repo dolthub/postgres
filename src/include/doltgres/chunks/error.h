@@ -91,6 +91,24 @@ typedef struct ChunksErrorError
 	}			u;
 } ChunksErrorError;
 
+/*
+ * ChunksErrorWhere is where bytes a reader checks came from, which its damage
+ * errors name (I12): a file's path, or the name of a test's bytes no file
+ * holds, and base, one of the bytes, with its offset there.
+ */
+typedef struct ChunksErrorWhere
+{
+	const char *name;
+	size_t		name_len;
+	bool		memory;
+	const uint8 *base;
+	uint64		at;
+} ChunksErrorWhere;
+
+/* CHUNKS_ERROR_IN_MEMORY is where a test's bytes no file holds came from, by a name for them, base their first. */
+#define CHUNKS_ERROR_IN_MEMORY(name, base) \
+	(&(const ChunksErrorWhere) {(name), sizeof(name) - 1, true, (const uint8 *) (base), 0})
+
 /* ChunksErrorActionTag is Action's variants: what a file operation did. */
 typedef enum ChunksErrorActionTag
 {
@@ -164,6 +182,12 @@ extern void chunks_error_Action_describe(const ChunksErrorAction *self,
 										 StdString *result);
 extern ChunksErrorError chunks_error_Error_corrupt(StdString *message);
 extern ChunksErrorError chunks_error_Error_corrupt_RefStr(const char *message, size_t message_len);
+extern ChunksErrorWhere chunks_error_Where_file(const char *path, size_t path_len, const void *base, uint64 at);
+extern ChunksErrorError chunks_error_Where_damaged(const ChunksErrorWhere *self, const uint8 *byte, StdStr what);
+extern ChunksErrorError chunks_error_Where_renamed(const ChunksErrorWhere *self, const uint8 *byte,
+												   ChunksErrorError *error);
+extern ChunksErrorError chunks_error_Error_damaged(const char *path, size_t path_len, uint64 offset, const void *what,
+												   StdFmtFn what_fmt);
 extern ChunksErrorError chunks_error_Error_refused(StdString *message);
 extern void chunks_error_Error_into_finding(ChunksErrorError *self,
 											StdString *result);
@@ -199,5 +223,6 @@ extern void test_chunks_error_tests_a_failed_allocation_in_a_lossy_sqlstate_leak
 
 extern void test_chunks_error_tests_file_actions_read_as_postgres_messages_do(void);
 extern void test_chunks_error_tests_a_seams_failure_reads_as_its_message(void);
+extern void test_chunks_error_tests_a_paths_display_has_slashes_between_its_parts(void);
 
 #endif							/* DOLTGRES_CHUNKS_ERROR_H */

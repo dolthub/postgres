@@ -2095,4 +2095,46 @@ test_chunks_packs_check_tests_a_tablespace_whose_directory_is_missing_is_noted(v
 	simc_TestIo_drop(&test_io);
 }
 
+/*
+ * Bugs row 540's case: a pack table whose newest generation is damaged past
+ * its first record, with whole records after the damage, is found damaged at
+ * an offset, its path shown with '/' between its parts on every platform; the
+ * test IO's root, an absolute path that differs by run, ends before
+ * "/pg_versioned".
+ */
+void
+test_chunks_packs_check_tests_a_damaged_pack_tables_finding_shows_its_path_with_slashes(void)
+{
+	SimcTestIo	test_io = simc_io();
+	HostIoIo   *io = &test_io.io;
+	chunks_TupleAddressLocator_t placed[2];
+	StdPathBuf	dir = chunks_packs_check_tests_made(io, 106, placed);
+	StdPathBuf	table;
+	ChunksPacksCheckChecked checked;
+	StdVec		bytes;
+	StdStr		got = {"", 0};
+	StdStr		want = STD_STR("/pg_versioned/106/table\" is damaged at offset 64, so the 1 whole record after it is "
+							   "lost until the WAL restores it");
+
+	std_path_join(dir.bytes.ptr, dir.bytes.len, CHUNKS_PACKS_TABLE, strlen(CHUNKS_PACKS_TABLE), &table);
+	bytes = chunks_packs_check_tests_read_file(&table, __LINE__, 9);
+	((uint8 *) bytes.ptr)[bytes.len / 2] ^= 0xff;
+	chunks_packs_check_tests_write_file(&table, bytes.ptr, bytes.len, __LINE__, 9);
+	std_vec_free_Checked(&bytes, 1, 1);
+	chunks_packs_check_tests_checking(io, 106, &checked);
+	if (checked.found.len == 1)
+	{
+		got.ptr = STD_VEC_AT(&checked.found, StdString, 0).ptr;
+		got.len = STD_VEC_AT(&checked.found, StdString, 0).len;
+	}
+	STD_ASSERT_EQ(__LINE__, 9,
+				  got.len > want.len && got.ptr[0] == '"' && memchr(got.ptr, '\\', got.len) == NULL &&
+				  memcmp(got.ptr + got.len - want.len, want.ptr, want.len) == 0,
+				  &got, std_str_Debug_fmt, &want, std_str_Debug_fmt);
+	chunks_packs_check_Checked_drop(&checked);
+	std_vec_free_Checked(&table.bytes, 1, 1);
+	std_vec_free_Checked(&dir.bytes, 1, 1);
+	simc_TestIo_drop(&test_io);
+}
+
 #endif							/* DOLTGRES_TEST_CHUNKS */

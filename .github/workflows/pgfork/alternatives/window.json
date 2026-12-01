@@ -1,0 +1,83 @@
+[
+ {
+  "before": "SELECT sum(unique1) over (rows between current row and unbounded following),",
+  "table": "tenk1",
+  "order": "unique1"
+ },
+ {
+  "before": "select id, f_time, first_value(id) over w, last_value(id) over w",
+  "table": "datetimes",
+  "order": "array_position(ARRAY[0, 1, 2, 3, 4, 6, 5, 7, 8, 9, 10, 11], id)"
+ },
+ {
+  "before": "select id, f_time, first_value(id) over w, last_value(id) over w",
+  "table": "datetimes",
+  "order": "array_position(ARRAY[11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0], id)",
+  "occurrence": 2
+ },
+ {
+  "before": "select id, f_time, first_value(id) over w, last_value(id) over w",
+  "table": "datetimes",
+  "order": "array_position(ARRAY[0, 1, 2, 3, 4, 6, 5, 7, 8, 9, 10, 11], id)",
+  "occurrence": 4
+ },
+ {
+  "before": "select id, f_timetz, first_value(id) over w, last_value(id) over w",
+  "table": "datetimes",
+  "order": "array_position(ARRAY[11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0], id)",
+  "occurrence": 2
+ },
+ {
+  "before": "select id, f_timetz, first_value(id) over w, last_value(id) over w",
+  "table": "datetimes",
+  "order": "array_position(ARRAY[0, 1, 2, 3, 4, 6, 5, 7, 8, 9, 10, 11], id)",
+  "occurrence": 4
+ },
+ {
+  "before": "select id, f_interval, first_value(id) over w, last_value(id) over w",
+  "table": "datetimes",
+  "order": "array_position(ARRAY[11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0], id)",
+  "occurrence": 2
+ },
+ {
+  "before": "select id, f_interval, first_value(id) over w, last_value(id) over w",
+  "table": "datetimes",
+  "order": "array_position(ARRAY[0, 1, 2, 3, 4, 6, 5, 7, 8, 9, 10, 11], id)",
+  "occurrence": 4
+ },
+ {
+  "before": "select id, f_timestamptz, first_value(id) over w, last_value(id) over w",
+  "table": "datetimes",
+  "order": "array_position(ARRAY[11, 10, 9, 8, 7, 6, 5, 4, 2, 3, 1, 0], id)",
+  "occurrence": 2
+ },
+ {
+  "before": "select id, f_timestamptz, first_value(id) over w, last_value(id) over w",
+  "table": "datetimes",
+  "order": "array_position(ARRAY[0, 1, 2, 3, 4, 6, 5, 7, 8, 9, 10, 11], id)",
+  "occurrence": 4
+ },
+ {
+  "before": "select id, f_timestamp, first_value(id) over w, last_value(id) over w",
+  "table": "datetimes",
+  "order": "array_position(ARRAY[11, 10, 9, 8, 7, 6, 5, 4, 2, 3, 1, 0], id)",
+  "occurrence": 2
+ },
+ {
+  "before": "select id, f_timestamp, first_value(id) over w, last_value(id) over w",
+  "table": "datetimes",
+  "order": "array_position(ARRAY[0, 1, 2, 3, 4, 6, 5, 7, 8, 9, 10, 11], id)",
+  "occurrence": 4
+ },
+ {
+  "before": "-- Ensure we correctly filter out all of the run conditions from each window",
+  "table": "empsalary",
+  "order": "depname, empno = 2, empno"
+ },
+ {
+  "before": "SELECT * FROM",
+  "occurrence": 43,
+  "table": "empsalary",
+  "order": "depname, empno"
+ }
+]
