@@ -353,7 +353,8 @@ jobs:
       # imports, built against the fork's form of its harness and run against the fork's server as Doltgrust runs them
       # against a real Postgres. Every test runs: the ones Doltgrust marks ignored, since its server fails them and
       # Postgres' shouldn't, and the scripts, assertions, and wire tests it marks to skip, which this job's copy of the
-      # harness runs instead of passing over.
+      # harness runs instead of passing over. An EXPLAIN (not ANALYZE) passes whatever its plan lines, which differ by
+      # design since the fork costs plans to its own storage; its column, tag, error, and notices are still checked.
       - name: Run Doltgrust's tests
         if: >-
           steps.build.outputs.cache-hit == 'true' && contains(fromJSON('["scripts", "dumps"]'), matrix.run.group) &&
@@ -372,6 +373,12 @@ jobs:
           sed -i -e 's/if assertion\.skip\.is_some() {/if false \&\& assertion.skip.is_some() {/' \
             -e 's/if script\.skip\.is_some() {/if false \&\& script.skip.is_some() {/' crates/harness/src/script.rs
           sed -i 's/if test\.skip\.is_some() {/if false \&\& test.skip.is_some() {/' crates/harness/src/wire.rs
+          sed -i 's/check_rows(rows, &observation\.rows, &order, &names, &mut problems);/if !(columns.len() == 1 \&\& columns[0].0 == "QUERY PLAN" \&\& !assertion.query.to_ascii_uppercase().contains("ANALYZE")) { check_rows(rows, \&observation.rows, \&order, \&names, \&mut problems); }/' \
+            crates/harness/src/script.rs
+          if ! grep -q '"QUERY PLAN"' crates/harness/src/script.rs; then
+            echo "::error::the harness's row check changed, so this step can't pass plan-only EXPLAIN differences"
+            exit 1
+          fi
           checks='skip\.is_some()\|skip\.is_none()\|Some(.*) = .*\.skip\b'
           if grep -rn "$checks" crates/harness/src | grep -v 'if false && '; then
             echo "::error::the harness has a skip check this step doesn't turn off"
